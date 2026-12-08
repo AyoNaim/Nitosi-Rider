@@ -1,0 +1,307 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, AppState, StyleSheet, Text, View } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import NetInfo from '@react-native-community/netinfo';
+import * as Location from 'expo-location';
+import { NITOSI_COLORS } from './src/theme/tokens';
+import { clearStoredRiderToken, getStoredRiderToken } from './src/lib/authClient';
+import { flushOfflineDeliveryActions, getOfflineQueueCount, riderApi } from './src/lib/api';
+import { setupAndroidNotificationChannels, triggerLocalOfferNotification } from './src/services/notifications';
+import { syncBackgroundLocationTracking } from './src/services/locationTask';
+import { RiderRealtimeClient } from './src/services/realtimeClient';
+import { AuthScreen } from './src/screens/AuthScreen';
+import { RegistrationScreen } from './src/screens/RegistrationScreen';
+import { VehicleVerificationScreen } from './src/screens/VehicleVerificationScreen';
+import { VerificationStateScreen } from './src/screens/VerificationStateScreen';
+import { PermissionOnboardingScreen } from './src/screens/PermissionOnboardingScreen';
+import { HomeMapScreen } from './src/screens/HomeMapScreen';
+import { OfferModal } from './src/screens/OfferModal';
+import { ActiveDeliveryScreen } from './src/screens/ActiveDeliveryScreen';
+import { EmergencySosModal } from './src/screens/EmergencySosModal';
+import { HistoryEarningsScreen } from './src/screens/HistoryEarningsScreen';
+import { ProfileSettingsScreen } from './src/screens/ProfileSettingsScreen';
+import type { ActiveDelivery, DeliveryOffer, RiderDocument, RiderProfile } from './src/types';
+
+type SubScreen = 'MAIN' | 'HISTORY' | 'PROFILE' | 'UPDATE_PHOTO';
+
+export default function App() {
+  const [booting, setBooting] = useState(true);
+  const [authMode, setAuthMode] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
+  const [rider, setRider] = useState<RiderProfile | null>(null);
+  const [documents, setDocuments] = useState<RiderDocument[]>([]);
+  const [activeDelivery, setActiveDelivery] = useState<ActiveDelivery | null>(null);
+  const [pendingOffers, setPendingOffers] = useState<DeliveryOffer[]>([]);
+  const [permissionsReady, setPermissionsReady] = useState(false);
+  const [subScreen, setSubScreen] = useState<SubScreen>('MAIN');
+  const [activeOfferModal, setActiveOfferModal] = useState<DeliveryOffer | null>(null);
+  const [sosOpen, setSosOpen] = useState(false);
+
+  const [networkConnected, setNetworkConnected] = useState(true);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [gpsAvailable, setGpsAvailable] = useState(true);
+  const [queuedActionCount, setQueuedActionCount] = useState(0);
+  const realtimeRef = useRef<RiderRealtimeClient | null>(null);
+
+  const checkLocationPermissions = useCallback(async () => {
+    const fg = await Location.getForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
+    const bg = await Location.getBackgroundPermissionsAsync().catch(() => ({ status: 'denied' }));
+    const servicesOn = await Location.hasServicesEnabledAsync().catch(() => true);
+    setGpsAvailable(Boolean(servicesOn));
+    const granted = fg.status === 'granted' && bg.status === 'granted';
+    setPermissionsReady(granted);
+    return granted;
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
+    const token = await getStoredRiderToken();
+    if (!token) {
+      setRider(null);
+      setActiveDelivery(null);
+      setPendingOffers([]);
+      setBooting(false);
+      return;
+    }
+
+    try {
+      const me = await riderApi.getMe();
+      setRider(me.rider);
+      setDocuments(me.documents);
+      setActiveDelivery(me.activeDelivery);
+      setPendingOffers(me.pendingOffers);
+      setQueuedActionCount(await getOfflineQueueCount());
+
+      if (me.pendingOffers.length > 0 && !me.activeDelivery) {
+        setActiveOfferModal(me.pendingOffers[0]);
+      } else if (me.activeDelivery || me.pendingOffers.length === 0) {
+        setActiveOfferModal(null);
+      }
+
+      if (me.rider.verificationStatus === 'APPROVED') {
+        const mode = me.activeDelivery
+          ? 'ACTIVE_DELIVERY'
+          : me.rider.availabilityStatus === 'ONLINE'
+            ? 'IDLE_ONLINE'
+            : 'OFFLINE';
+        await syncBackgroundLocationTracking(mode).catch(() => {});
+      } else {
+        await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
+      }
+    } catch {
+      await clearStoredRiderToken();
+      setRider(null);
+    } finally {
+      setBooting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setupAndroidNotificationChannels().catch(() => {});
+    checkLocationPermissions().catch(() => {});
+    refreshWorkspace().catch(() => {});
+  }, [checkLocationPermissions, refreshWorkspace]);
+
+  // Network reconnection & offline queue flush
+  useEffect(() => {
+    const unsub = NetInfo.addEventListener((state) => {
+      const online = Boolean(state.isConnected && state.isInternetReachable !== false);
+      setNetworkConnected(online);
+      if (online) {
+        flushOfflineDeliveryActions()
+          .then(async (flushed) => {
+            setQueuedActionCount(await getOfflineQueueCount());
+            if (flushed > 0) await refreshWorkspace();
+          })
+          .catch(() => {});
+      }
+    });
+    return () => unsub();
+  }, [refreshWorkspace]);
+
+  // Foreground resume check
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        checkLocationPermissions().catch(() => {});
+        refreshWorkspace().catch(() => {});
+      }
+    });
+    return () => sub.remove();
+  }, [checkLocationPermissions, refreshWorkspace]);
+
+  // Private Realtime WebSocket subscription for approved riders
+  useEffect(() => {
+    if (!rider || rider.verificationStatus !== 'APPROVED') {
+      realtimeRef.current?.disconnect();
+      realtimeRef.current = null;
+      return;
+    }
+
+    const client = new RiderRealtimeClient(
+      (msg) => {
+        if (msg.event === 'offer:received' && msg.data?.offer) {
+          const offer = msg.data.offer as DeliveryOffer;
+          setPendingOffers((prev) => [offer, ...prev.filter((o) => o.id !== offer.id)]);
+          setActiveOfferModal(offer);
+          triggerLocalOfferNotification({
+            offerId: offer.id,
+            orderNumber: offer.orderNumber,
+            businessName: offer.pickupBusinessName,
+            pickupMinutes: Math.max(1, Math.round(offer.estimatedPickupSeconds / 60)),
+            isEmergencyRescue: offer.isEmergencyRescue,
+          }).catch(() => {});
+        } else if (
+          msg.event === 'offer:cancelled' ||
+          msg.event === 'offer:expired' ||
+          msg.event === 'delivery:updated' ||
+          msg.event === 'emergency:sos'
+        ) {
+          refreshWorkspace().catch(() => {});
+        }
+      },
+      setRealtimeConnected,
+    );
+
+    realtimeRef.current = client;
+    client.connect().catch(() => {});
+
+    const fallbackPoll = setInterval(() => {
+      refreshWorkspace().catch(() => {});
+    }, 15_000);
+
+    return () => {
+      clearInterval(fallbackPoll);
+      client.disconnect();
+    };
+  }, [rider?.id, rider?.verificationStatus, refreshWorkspace]);
+
+  const handleLogout = async () => {
+    await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
+    realtimeRef.current?.disconnect();
+    await riderApi.logout();
+    setRider(null);
+    setActiveDelivery(null);
+    setPendingOffers([]);
+    setSubScreen('MAIN');
+  };
+
+  if (booting) {
+    return (
+      <SafeAreaProvider>
+        <SafeAreaView style={styles.center}>
+          <StatusBar style="dark" />
+          <ActivityIndicator size="large" color={NITOSI_COLORS.obsidian} />
+          <Text style={styles.bootText}>Connecting Nítòsí Rider...</Text>
+        </SafeAreaView>
+      </SafeAreaProvider>
+    );
+  }
+
+  return (
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.safeRoot}>
+        <StatusBar style="dark" />
+        {!rider ? (
+          authMode === 'LOGIN' ? (
+            <AuthScreen
+              onSignedIn={refreshWorkspace}
+              onNavigateRegister={() => setAuthMode('REGISTER')}
+            />
+          ) : (
+            <RegistrationScreen
+              onRegistered={refreshWorkspace}
+              onBackToLogin={() => setAuthMode('LOGIN')}
+            />
+          )
+        ) : rider.verificationStatus === 'NOT_SUBMITTED' || subScreen === 'UPDATE_PHOTO' ? (
+          <VehicleVerificationScreen
+            rider={rider}
+            documents={documents}
+            onRefresh={async () => {
+              await refreshWorkspace();
+              setSubScreen('MAIN');
+            }}
+            onLogout={handleLogout}
+          />
+        ) : rider.verificationStatus !== 'APPROVED' ? (
+          <VerificationStateScreen
+            rider={rider}
+            onRefresh={refreshWorkspace}
+            onResubmit={() => setSubScreen('UPDATE_PHOTO')}
+            onLogout={handleLogout}
+          />
+        ) : !permissionsReady ? (
+          <PermissionOnboardingScreen
+            onPermissionsReady={() => {
+              setPermissionsReady(true);
+              refreshWorkspace().catch(() => {});
+            }}
+          />
+        ) : subScreen === 'HISTORY' ? (
+          <HistoryEarningsScreen onBack={() => setSubScreen('MAIN')} />
+        ) : subScreen === 'PROFILE' ? (
+          <ProfileSettingsScreen
+            rider={rider}
+            onBack={() => setSubScreen('MAIN')}
+            onUpdated={refreshWorkspace}
+            onUpdatePhoto={() => setSubScreen('UPDATE_PHOTO')}
+            onLogout={handleLogout}
+          />
+        ) : activeDelivery ? (
+          <ActiveDeliveryScreen
+            delivery={activeDelivery}
+            networkConnected={networkConnected}
+            onRefresh={refreshWorkspace}
+            onOpenSos={() => setSosOpen(true)}
+          />
+        ) : (
+          <HomeMapScreen
+            rider={rider}
+            pendingOffers={pendingOffers}
+            networkConnected={networkConnected}
+            realtimeConnected={realtimeConnected}
+            queuedActionCount={queuedActionCount}
+            gpsAvailable={gpsAvailable}
+            onRefresh={refreshWorkspace}
+            onOpenOffer={(offer) => setActiveOfferModal(offer)}
+            onOpenSos={() => setSosOpen(true)}
+            onOpenHistory={() => setSubScreen('HISTORY')}
+            onOpenProfile={() => setSubScreen('PROFILE')}
+          />
+        )}
+
+        <OfferModal
+          offer={activeOfferModal}
+          onDismiss={() => setActiveOfferModal(null)}
+          onAccepted={async () => {
+            setActiveOfferModal(null);
+            await refreshWorkspace();
+          }}
+          onDeclined={async () => {
+            setActiveOfferModal(null);
+            await refreshWorkspace();
+          }}
+        />
+
+        <EmergencySosModal
+          visible={sosOpen}
+          deliveryId={activeDelivery?.deliveryId ?? null}
+          onClose={() => setSosOpen(false)}
+          onTriggered={refreshWorkspace}
+        />
+      </SafeAreaView>
+    </SafeAreaProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeRoot: { flex: 1, backgroundColor: NITOSI_COLORS.bone },
+  center: {
+    flex: 1,
+    backgroundColor: NITOSI_COLORS.bone,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 12,
+  },
+  bootText: { fontSize: 14, fontWeight: '600', color: NITOSI_COLORS.charcoal },
+});

@@ -1,0 +1,158 @@
+import type { Request, Response, NextFunction, RequestHandler } from 'express';
+import { ZodError } from 'zod';
+import { emitStructuredLog, getRequestId } from './requestLogger';
+
+export class AppError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export class UnauthorizedError extends AppError {
+  constructor(message = 'Authentication required.') {
+    super(401, 'UNAUTHORIZED', message);
+  }
+}
+
+export class ForbiddenError extends AppError {
+  constructor(message = 'Forbidden.') {
+    super(403, 'FORBIDDEN', message);
+  }
+}
+
+export class NotFoundError extends AppError {
+  constructor(message = 'Resource not found.') {
+    super(404, 'NOT_FOUND', message);
+  }
+}
+
+export class ConflictError extends AppError {
+  constructor(message = 'Action violates current workflow state.') {
+    super(409, 'CONFLICT', message);
+  }
+}
+
+export class ServiceUnavailableError extends AppError {
+  constructor(code = 'SERVICE_UNAVAILABLE', message = 'Service temporarily unavailable. Please try again.') {
+    super(503, code, message);
+  }
+}
+
+export function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown> | unknown,
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+export function isDatabaseConnectivityError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  const pgConnectivityCodes = new Set([
+    'ECONNREFUSED',
+    'ENOTFOUND',
+    'ETIMEDOUT',
+    'ECONNRESET',
+    'EHOSTUNREACH',
+    '08000',
+    '08001',
+    '08003',
+    '08004',
+    '08006',
+    '57P01',
+    '57P02',
+    '57P03',
+    '53300',
+  ]);
+  if (e.code && pgConnectivityCodes.has(e.code)) return true;
+  const msg = String(e.message || '').toLowerCase();
+  return (
+    msg.includes('connection terminated') ||
+    msg.includes('timeout exceeded when trying to connect') ||
+    msg.includes('connect econnrefused') ||
+    msg.includes('the database system is starting up')
+  );
+}
+
+export function logObservedError(context: string, err: unknown, requestId?: string): void {
+  emitStructuredLog('error', 'observed_error', {
+    requestId,
+    context,
+    errorCategory: err instanceof AppError ? err.code : 'UNHANDLED_ERROR',
+    message: err instanceof Error ? err.message : String(err),
+    stack: process.env.NODE_ENV !== 'production' && err instanceof Error ? err.stack : undefined,
+  });
+}
+
+export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction): void {
+  const requestId = getRequestId(req);
+
+  if (err instanceof ZodError) {
+    res.locals.errorCode = 'VALIDATION_ERROR';
+    res.status(400).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: err.issues[0]?.message || 'Invalid request input.',
+        requestId,
+        issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      },
+    });
+    return;
+  }
+
+  if (err instanceof AppError) {
+    res.locals.errorCode = err.code;
+    if (err.statusCode >= 500) {
+      logObservedError(`${req.method} ${req.path}`, err, requestId);
+    }
+    res.status(err.statusCode).json({
+      error: {
+        code: err.code,
+        message: err.message,
+        requestId,
+      },
+    });
+    return;
+  }
+
+  if (isDatabaseConnectivityError(err)) {
+    res.locals.errorCode = 'DATABASE_UNAVAILABLE';
+    logObservedError(`${req.method} ${req.path}`, err, requestId);
+    res.status(503).json({
+      error: {
+        code: 'DATABASE_UNAVAILABLE',
+        message: 'Temporary database connectivity issue. Please try again shortly.',
+        requestId,
+      },
+    });
+    return;
+  }
+
+  if (err && typeof err === 'object' && (err as { code?: string }).code === '23505') {
+    res.locals.errorCode = 'CONFLICT';
+    res.status(409).json({
+      error: {
+        code: 'CONFLICT',
+        message: 'A record with this identifier or email already exists.',
+        requestId,
+      },
+    });
+    return;
+  }
+
+  res.locals.errorCode = 'INTERNAL_ERROR';
+  logObservedError(`${req.method} ${req.path}`, err, requestId);
+  res.status(500).json({
+    error: {
+      code: 'INTERNAL_ERROR',
+      message: 'An unexpected error occurred while processing your request.',
+      requestId,
+    },
+  });
+}

@@ -1,0 +1,725 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { getDb, toBool, toInt, withTransaction } from '../db/client';
+import { AppError, ConflictError, ForbiddenError, NotFoundError } from '../middleware/errorHandler';
+import { hashPassword, revokeAllUserSessions } from '../middleware/auth';
+import { validateVerificationImageBuffer } from './storageService';
+import { createNotificationSafe } from './jobScheduler';
+import { recordAuditLogSafe } from './adminService';
+import { resolveOrLinkUserForRiderRegistration } from './betterAuthBridge';
+import { validateIncomingGpsPoint } from './locationService';
+import { publishRealtimeEvent } from './realtimeService';
+import type {
+  AuthUser,
+  RiderProfileRecord,
+  RiderVerificationDocumentRecord,
+  RiderVerificationStatus,
+} from '../../shared/types';
+import { canTransitionRiderVerification } from '../../shared/stateMachines';
+
+function sanitizeFilename(name: string): string {
+  const base = path.basename(name || 'motorcycle-photo.jpg');
+  return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'motorcycle-photo.jpg';
+}
+
+export function mapRiderProfileRow(row: Record<string, unknown>, emailOverride?: string): RiderProfileRecord {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    fullName: String(row.full_name),
+    email: String(emailOverride ?? row.email ?? ''),
+    phone: String(row.phone),
+    residentialAddress: String(row.residential_address || ''),
+    operatingArea: String(row.operating_area),
+    vehicleType: 'MOTORCYCLE',
+    plateNumber: String(row.plate_number || ''),
+    vehicleModel: String(row.vehicle_model || 'Motorcycle'),
+    emergencyContactName: String(row.emergency_contact_name || ''),
+    emergencyContactPhone: String(row.emergency_contact_phone || ''),
+    verificationStatus: row.verification_status as RiderVerificationStatus,
+    availabilityStatus: row.availability_status as RiderProfileRecord['availabilityStatus'],
+    operationalState: row.operational_state as RiderProfileRecord['operationalState'],
+    locationPermissionGranted: toBool(row.location_permission_granted),
+    approvedAt: row.approved_at ? String(row.approved_at) : null,
+    approvedBy: row.approved_by ? String(row.approved_by) : null,
+    rejectedAt: row.rejected_at ? String(row.rejected_at) : null,
+    rejectionReason: row.rejection_reason ? String(row.rejection_reason) : null,
+    suspendedAt: row.suspended_at ? String(row.suspended_at) : null,
+    suspensionReason: row.suspension_reason ? String(row.suspension_reason) : null,
+    lastActiveAt: row.last_active_at ? String(row.last_active_at) : null,
+    idleSinceAt: row.idle_since_at ? String(row.idle_since_at) : null,
+    completedDeliveriesCount: toInt(row.completed_deliveries_count),
+    declinedOffersCount: toInt(row.declined_offers_count),
+    expiredOffersCount: toInt(row.expired_offers_count),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function mapRiderDocRow(row: Record<string, unknown>): RiderVerificationDocumentRecord {
+  return {
+    id: String(row.id),
+    riderId: String(row.rider_id),
+    documentType: row.document_type as RiderVerificationDocumentRecord['documentType'],
+    originalFilename: String(row.original_filename),
+    mimeType: row.mime_type as RiderVerificationDocumentRecord['mimeType'],
+    sizeBytes: toInt(row.size_bytes),
+    storagePath: String(row.storage_path),
+    verificationStatus: row.verification_status as RiderVerificationStatus,
+    reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
+    reviewedAt: row.reviewed_at ? String(row.reviewed_at) : null,
+    rejectionReason: row.rejection_reason ? String(row.rejection_reason) : null,
+    createdAt: String(row.created_at),
+  };
+}
+
+export async function registerRiderAccount(input: {
+  fullName: string;
+  email: string;
+  phone: string;
+  password?: string;
+  residentialAddress: string;
+  operatingArea: string;
+  vehicleType: 'MOTORCYCLE';
+  plateNumber: string;
+  vehicleModel: string;
+  emergencyContactName: string;
+  emergencyContactPhone: string;
+}): Promise<{ user: AuthUser; token: string; rider: RiderProfileRecord }> {
+  const passwordHash = input.password
+    ? hashPassword(input.password)
+    : `!OAUTH_OR_MOBILE_${crypto.randomBytes(16).toString('hex')}`;
+
+  let bridgeResult: { user: AuthUser; token: string; linkedExisting: boolean };
+  try {
+    bridgeResult = await resolveOrLinkUserForRiderRegistration({
+      email: input.email,
+      fullName: input.fullName,
+      phone: input.phone,
+      passwordHash,
+      defaultArea: input.operatingArea,
+      residentialAddress: input.residentialAddress,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) {
+      throw new ConflictError(err.message.slice('CONFLICT:'.length));
+    }
+    throw err;
+  }
+
+  const nowIso = new Date().toISOString();
+  const riderId = crypto.randomUUID();
+  const db = getDb();
+
+  await db.execute(
+    `INSERT INTO rider_profiles (
+       id, user_id, full_name, phone, residential_address, operating_area,
+       vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
+       verification_status, availability_status, operational_state, location_permission_granted,
+       created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $11, $12)`,
+    [
+      riderId,
+      bridgeResult.user.id,
+      input.fullName,
+      input.phone,
+      input.residentialAddress,
+      input.operatingArea,
+      input.plateNumber.toUpperCase(),
+      input.vehicleModel,
+      input.emergencyContactName,
+      input.emergencyContactPhone,
+      nowIso,
+      nowIso,
+    ],
+  );
+
+  await createNotificationSafe({
+    userId: bridgeResult.user.id,
+    title: 'Rider Profile Created',
+    message: 'Upload a clear photograph of your motorcycle to submit for Nítòsí verification.',
+    category: 'SYSTEM',
+  });
+
+  const riderRow = (await db.queryOne(
+    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+    [riderId],
+  ))!;
+
+  return {
+    user: bridgeResult.user,
+    token: bridgeResult.token,
+    rider: mapRiderProfileRow(riderRow),
+  };
+}
+
+export async function getRiderWorkspaceByUserId(userId: string): Promise<{
+  rider: RiderProfileRecord;
+  documents: RiderVerificationDocumentRecord[];
+}> {
+  const db = getDb();
+  const riderRow = await db.queryOne(
+    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.user_id = $1 LIMIT 1`,
+    [userId],
+  );
+  if (!riderRow) {
+    throw new ForbiddenError('Rider profile not found for this account.');
+  }
+  const docsRes = await db.query(
+    'SELECT * FROM rider_verification_documents WHERE rider_id = $1 ORDER BY created_at DESC',
+    [String(riderRow.id)],
+  );
+  return {
+    rider: mapRiderProfileRow(riderRow),
+    documents: docsRes.rows.map(mapRiderDocRow),
+  };
+}
+
+export async function updateRiderProfile(
+  riderId: string,
+  userId: string,
+  patch: {
+    fullName?: string;
+    phone?: string;
+    residentialAddress?: string;
+    operatingArea?: string;
+    plateNumber?: string;
+    vehicleModel?: string;
+    emergencyContactName?: string;
+    emergencyContactPhone?: string;
+  },
+): Promise<RiderProfileRecord> {
+  const nowIso = new Date().toISOString();
+  await withTransaction(async (tx) => {
+    const current = await tx.queryOne<{
+      id: string;
+      full_name: string;
+      phone: string;
+      residential_address: string;
+      operating_area: string;
+      plate_number: string;
+      vehicle_model: string;
+      emergency_contact_name: string;
+      emergency_contact_phone: string;
+      verification_status: RiderVerificationStatus;
+    }>('SELECT * FROM rider_profiles WHERE id = $1 LIMIT 1', [riderId]);
+    if (!current) throw new NotFoundError('Rider profile not found.');
+
+    const vehicleChanged =
+      (patch.plateNumber && patch.plateNumber.toUpperCase() !== current.plate_number) ||
+      (patch.vehicleModel && patch.vehicleModel !== current.vehicle_model);
+
+    // Changing motorcycle details on an already approved account requires reapproval
+    const nextStatus =
+      vehicleChanged && current.verification_status === 'APPROVED'
+        ? 'PENDING_REVIEW'
+        : current.verification_status;
+    const nextAvailability = vehicleChanged && current.verification_status === 'APPROVED' ? 'OFFLINE' : undefined;
+
+    await tx.execute(
+      `UPDATE rider_profiles
+       SET full_name = $1,
+           phone = $2,
+           residential_address = $3,
+           operating_area = $4,
+           plate_number = $5,
+           vehicle_model = $6,
+           emergency_contact_name = $7,
+           emergency_contact_phone = $8,
+           verification_status = $9,
+           availability_status = COALESCE($10, availability_status),
+           updated_at = $11
+       WHERE id = $12`,
+      [
+        patch.fullName ?? current.full_name,
+        patch.phone ?? current.phone,
+        patch.residentialAddress ?? current.residential_address,
+        patch.operatingArea ?? current.operating_area,
+        patch.plateNumber ? patch.plateNumber.toUpperCase() : current.plate_number,
+        patch.vehicleModel ?? current.vehicle_model,
+        patch.emergencyContactName ?? current.emergency_contact_name,
+        patch.emergencyContactPhone ?? current.emergency_contact_phone,
+        nextStatus,
+        nextAvailability ?? null,
+        nowIso,
+        riderId,
+      ],
+    );
+
+    await tx.execute(
+      `UPDATE users SET full_name = $1, phone = $2, default_area = $3, updated_at = $4 WHERE id = $5`,
+      [
+        patch.fullName ?? current.full_name,
+        patch.phone ?? current.phone,
+        patch.operatingArea ?? current.operating_area,
+        nowIso,
+        userId,
+      ],
+    );
+  });
+
+  const updated = (await getDb().queryOne(
+    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+    [riderId],
+  ))!;
+  return mapRiderProfileRow(updated);
+}
+
+export async function uploadRiderVehiclePhoto(params: {
+  riderId: string;
+  buffer: Buffer;
+  declaredMimeType?: string;
+  originalFilename: string;
+}): Promise<{ document: RiderVerificationDocumentRecord; reapprovalTriggered: boolean }> {
+  const validated = validateVerificationImageBuffer({
+    buffer: params.buffer,
+    declaredMimeType: params.declaredMimeType,
+  });
+
+  const docId = crypto.randomUUID();
+  const storagePath = `private/riders/${params.riderId}/${validated.storageKey}`;
+  const cleanName = sanitizeFilename(params.originalFilename);
+  const nowIso = new Date().toISOString();
+
+  const reapprovalTriggered = await withTransaction(async (tx) => {
+    const rider = await tx.queryOne<{
+      id: string;
+      verification_status: RiderVerificationStatus;
+      availability_status: string;
+    }>('SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1', [
+      params.riderId,
+    ]);
+    if (!rider) throw new NotFoundError('Rider profile not found.');
+    if (rider.verification_status === 'SUSPENDED') {
+      throw new ForbiddenError('Suspended rider accounts cannot upload verification documents.');
+    }
+    if (rider.availability_status === 'ON_DELIVERY') {
+      throw new ConflictError('Cannot replace vehicle ownership photograph during an active delivery.');
+    }
+
+    await tx.execute(
+      `INSERT INTO rider_verification_documents (
+         id, rider_id, document_type, original_filename, mime_type, size_bytes,
+         storage_path, verification_status, created_at
+       ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
+      [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso],
+    );
+
+    await tx.execute(
+      `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [storagePath, validated.mimeType, validated.sizeBytes, params.buffer, nowIso],
+    );
+
+    const wasApproved = rider.verification_status === 'APPROVED';
+    if (wasApproved) {
+      await tx.execute(
+        `UPDATE rider_profiles
+         SET verification_status = 'PENDING_REVIEW',
+             availability_status = 'OFFLINE',
+             operational_state = 'OFFLINE',
+             updated_at = $1
+         WHERE id = $2`,
+        [nowIso, params.riderId],
+      );
+    }
+
+    return wasApproved;
+  });
+
+  const docRow = (await getDb().queryOne('SELECT * FROM rider_verification_documents WHERE id = $1', [docId]))!;
+  return {
+    document: mapRiderDocRow(docRow),
+    reapprovalTriggered,
+  };
+}
+
+export async function submitRiderVerification(riderId: string, userId: string): Promise<RiderProfileRecord> {
+  const nowIso = new Date().toISOString();
+  await withTransaction(async (tx) => {
+    const rider = await tx.queryOne<{
+      id: string;
+      verification_status: RiderVerificationStatus;
+    }>('SELECT id, verification_status FROM rider_profiles WHERE id = $1 LIMIT 1', [riderId]);
+    if (!rider) throw new NotFoundError('Rider profile not found.');
+
+    if (rider.verification_status === 'SUSPENDED') {
+      throw new ForbiddenError('Suspended rider accounts must contact operations.');
+    }
+    if (rider.verification_status === 'APPROVED') {
+      throw new ConflictError('Your rider profile is already approved.');
+    }
+
+    const docsCount = await tx.queryOne<{ c: number | string }>(
+      `SELECT COUNT(*)::int AS c FROM rider_verification_documents
+       WHERE rider_id = $1 AND document_type = 'MOTORCYCLE_OWNERSHIP'`,
+      [riderId],
+    );
+    if (Number(docsCount?.c ?? 0) === 0) {
+      throw new AppError(
+        400,
+        'VEHICLE_PHOTO_REQUIRED',
+        'Upload photographic proof of motorcycle ownership before submitting for review.',
+      );
+    }
+
+    await tx.execute(
+      `UPDATE rider_profiles
+       SET verification_status = 'PENDING_REVIEW',
+           rejection_reason = NULL,
+           updated_at = $1
+       WHERE id = $2`,
+      [nowIso, riderId],
+    );
+  });
+
+  await createNotificationSafe({
+    userId,
+    title: 'Verification Submitted',
+    message: 'Your motorcycle ownership document is queued for Nítòsí operations review.',
+    category: 'SYSTEM',
+  });
+
+  publishRealtimeEvent('ops:dispatch', 'rider:verification_submitted', { riderId });
+
+  const updated = (await getDb().queryOne(
+    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+    [riderId],
+  ))!;
+  return mapRiderProfileRow(updated);
+}
+
+export async function getAuthorizedRiderDocumentBlob(
+  actor: AuthUser,
+  docId: string,
+): Promise<{ buffer: Buffer; mimeType: string; filename: string }> {
+  const db = getDb();
+  const row = await db.queryOne<{
+    id: string;
+    rider_id: string;
+    user_id: string;
+    original_filename: string;
+    mime_type: string;
+    data: Buffer | Uint8Array;
+  }>(
+    `SELECT d.id, d.rider_id, rp.user_id, d.original_filename, d.mime_type, b.data
+     FROM rider_verification_documents d
+     JOIN rider_profiles rp ON rp.id = d.rider_id
+     JOIN rider_verification_photo_blobs b ON b.storage_path = d.storage_path
+     WHERE d.id = $1
+     LIMIT 1`,
+    [docId],
+  );
+  if (!row) {
+    throw new NotFoundError('Verification document not found.');
+  }
+  if (actor.role !== 'ADMIN' && row.user_id !== actor.id) {
+    throw new ForbiddenError('You do not have permission to view this private verification document.');
+  }
+  return {
+    buffer: Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data),
+    mimeType: row.mime_type,
+    filename: row.original_filename,
+  };
+}
+
+export async function reviewRiderVerification(
+  admin: AuthUser,
+  riderId: string,
+  decision: 'APPROVED' | 'REJECTED' | 'SUSPENDED',
+  reason: string,
+  requestId?: string,
+): Promise<RiderProfileRecord> {
+  const nowIso = new Date().toISOString();
+  const targetUserId = await withTransaction(async (tx) => {
+    const rider = await tx.queryOne<{
+      id: string;
+      user_id: string;
+      verification_status: RiderVerificationStatus;
+      availability_status: string;
+    }>('SELECT id, user_id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1', [
+      riderId,
+    ]);
+    if (!rider) throw new NotFoundError('Rider profile not found.');
+
+    if (
+      rider.verification_status !== decision &&
+      !canTransitionRiderVerification(rider.verification_status, decision)
+    ) {
+      throw new ConflictError(
+        `Cannot transition rider verification from ${rider.verification_status} to ${decision}.`,
+      );
+    }
+
+    if (decision === 'APPROVED') {
+      await tx.execute(
+        `UPDATE rider_profiles
+         SET verification_status = 'APPROVED',
+             approved_at = $1,
+             approved_by = $2,
+             rejection_reason = NULL,
+             suspension_reason = NULL,
+             updated_at = $1
+         WHERE id = $3`,
+        [nowIso, admin.id, riderId],
+      );
+    } else if (decision === 'REJECTED') {
+      await tx.execute(
+        `UPDATE rider_profiles
+         SET verification_status = 'REJECTED',
+             availability_status = 'OFFLINE',
+             operational_state = 'OFFLINE',
+             rejected_at = $1,
+             rejection_reason = $2,
+             updated_at = $1
+         WHERE id = $3`,
+        [nowIso, reason, riderId],
+      );
+    } else {
+      await tx.execute(
+        `UPDATE rider_profiles
+         SET verification_status = 'SUSPENDED',
+             availability_status = 'OFFLINE',
+             operational_state = 'OFFLINE',
+             suspended_at = $1,
+             suspension_reason = $2,
+             updated_at = $1
+         WHERE id = $3`,
+        [nowIso, reason, riderId],
+      );
+      // Cancel any pending delivery offers immediately when suspended
+      await tx.execute(
+        `UPDATE delivery_offers
+         SET status = 'CANCELLED', responded_at = $1
+         WHERE rider_id = $2 AND status = 'PENDING'`,
+        [nowIso, riderId],
+      );
+    }
+
+    await tx.execute(
+      `UPDATE rider_verification_documents
+       SET verification_status = $1, reviewed_by = $2, reviewed_at = $3,
+           rejection_reason = $4
+       WHERE id = (
+         SELECT id FROM rider_verification_documents
+         WHERE rider_id = $5
+         ORDER BY created_at DESC LIMIT 1
+       )`,
+      [decision, admin.id, nowIso, decision === 'APPROVED' ? null : reason, riderId],
+    );
+
+    return rider.user_id;
+  });
+
+  if (decision === 'SUSPENDED') {
+    await revokeAllUserSessions(targetUserId);
+  }
+
+  await createNotificationSafe({
+    userId: targetUserId,
+    title:
+      decision === 'APPROVED'
+        ? 'Rider Account Approved'
+        : decision === 'REJECTED'
+          ? 'Verification Requires Resubmission'
+          : 'Rider Account Suspended',
+    message:
+      decision === 'APPROVED'
+        ? 'You are approved to go online and accept Osogbo delivery offers.'
+        : reason,
+    category: 'SYSTEM',
+  });
+
+  await recordAuditLogSafe({
+    actor: admin,
+    action: `RIDER_${decision}`,
+    entityType: 'RIDER',
+    entityId: riderId,
+    requestId,
+    details: `Admin set rider verification to ${decision}: ${reason}`,
+  });
+
+  publishRealtimeEvent(`rider:${riderId}`, 'rider:verification_updated', {
+    verificationStatus: decision,
+    reason,
+  });
+  publishRealtimeEvent('ops:dispatch', 'rider:verification_updated', {
+    riderId,
+    verificationStatus: decision,
+  });
+
+  const updated = (await getDb().queryOne(
+    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+    [riderId],
+  ))!;
+  return mapRiderProfileRow(updated);
+}
+
+export async function setRiderOnline(
+  riderId: string,
+  input: {
+    locationPermissionGranted: boolean;
+    latitude?: number;
+    longitude?: number;
+    accuracyMeters?: number;
+  },
+): Promise<RiderProfileRecord> {
+  if (!input.locationPermissionGranted) {
+    throw new AppError(
+      400,
+      'LOCATION_PERMISSION_REQUIRED',
+      'Foreground and background location permission must be granted before going online.',
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const db = getDb();
+  const rider = await db.queryOne<{
+    id: string;
+    verification_status: RiderVerificationStatus;
+    availability_status: string;
+  }>('SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1', [riderId]);
+
+  if (!rider) throw new NotFoundError('Rider profile not found.');
+  if (rider.verification_status !== 'APPROVED') {
+    throw new ForbiddenError('Only administratively approved riders can go online.');
+  }
+
+  if (input.latitude !== undefined && input.longitude !== undefined) {
+    validateIncomingGpsPoint({
+      latitude: input.latitude,
+      longitude: input.longitude,
+      accuracyMeters: input.accuracyMeters ?? 15,
+    });
+    await db.execute(
+      `INSERT INTO rider_latest_location (
+         rider_id, latitude, longitude, accuracy_meters, heading_degrees, speed_mps, recorded_at, received_at
+       ) VALUES ($1, $2, $3, $4, NULL, NULL, $5, $5)
+       ON CONFLICT (rider_id) DO UPDATE SET
+         latitude = EXCLUDED.latitude,
+         longitude = EXCLUDED.longitude,
+         accuracy_meters = EXCLUDED.accuracy_meters,
+         recorded_at = EXCLUDED.recorded_at,
+         received_at = EXCLUDED.received_at`,
+      [riderId, input.latitude, input.longitude, input.accuracyMeters ?? 15, nowIso],
+    );
+  }
+
+  const nextAvailability = rider.availability_status === 'ON_DELIVERY' ? 'ON_DELIVERY' : 'ONLINE';
+  await db.execute(
+    `UPDATE rider_profiles
+     SET availability_status = $1,
+         operational_state = CASE WHEN $1 = 'ON_DELIVERY' THEN operational_state ELSE 'ONLINE_AVAILABLE' END,
+         location_permission_granted = TRUE,
+         idle_since_at = COALESCE(idle_since_at, $2),
+         last_active_at = $2,
+         updated_at = $2
+     WHERE id = $3`,
+    [nextAvailability, nowIso, riderId],
+  );
+
+  publishRealtimeEvent('ops:dispatch', 'rider:availability', {
+    riderId,
+    availabilityStatus: nextAvailability,
+  });
+
+  const updated = (await db.queryOne(
+    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+    [riderId],
+  ))!;
+  return mapRiderProfileRow(updated);
+}
+
+export async function setRiderOffline(riderId: string): Promise<RiderProfileRecord> {
+  const nowIso = new Date().toISOString();
+  const db = getDb();
+
+  const activeDelivery = await db.queryOne<{ id: string }>(
+    `SELECT id FROM delivery_requests
+     WHERE rider_id = $1 AND status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+     LIMIT 1`,
+    [riderId],
+  );
+  if (activeDelivery) {
+    throw new ConflictError(
+      'You cannot go offline while committed to an active delivery. Complete the delivery or report an emergency.',
+    );
+  }
+
+  await db.execute(
+    `UPDATE rider_profiles
+     SET availability_status = 'OFFLINE',
+         operational_state = 'OFFLINE',
+         idle_since_at = NULL,
+         updated_at = $1
+     WHERE id = $2`,
+    [nowIso, riderId],
+  );
+
+  // Expire/cancel any pending unaccepted offers for this rider
+  await db.execute(
+    `UPDATE delivery_offers
+     SET status = 'CANCELLED', responded_at = $1
+     WHERE rider_id = $2 AND status = 'PENDING'`,
+    [nowIso, riderId],
+  );
+
+  publishRealtimeEvent('ops:dispatch', 'rider:availability', {
+    riderId,
+    availabilityStatus: 'OFFLINE',
+  });
+
+  const updated = (await db.queryOne(
+    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+    [riderId],
+  ))!;
+  return mapRiderProfileRow(updated);
+}
+
+export async function listRiderDeliveriesAndEarnings(riderId: string) {
+  const db = getDb();
+  const res = await db.query(
+    `SELECT dr.id AS delivery_id, dr.order_id, dr.status AS delivery_status,
+            dr.estimated_earnings_kobo, dr.accepted_at, dr.picked_up_at, dr.completed_at,
+            dr.proof_note, dr.issue_report,
+            o.order_number, o.order_category, o.delivery_area, o.delivery_address,
+            b.name AS business_name, b.area AS business_area
+     FROM delivery_requests dr
+     JOIN orders o ON o.id = dr.order_id
+     JOIN businesses b ON b.id = o.business_id
+     WHERE dr.rider_id = $1
+     ORDER BY dr.updated_at DESC
+     LIMIT 50`,
+    [riderId],
+  );
+
+  const completedDeliveries = res.rows.filter((r) => r.delivery_status === 'DELIVERED');
+  const totalEarningsKobo = completedDeliveries.reduce(
+    (sum, r) => sum + toInt(r.estimated_earnings_kobo, 60000),
+    0,
+  );
+
+  return {
+    deliveries: res.rows.map((r) => ({
+      deliveryId: String(r.delivery_id),
+      orderId: String(r.order_id),
+      orderNumber: String(r.order_number),
+      orderCategory: String(r.order_category),
+      businessName: String(r.business_name),
+      businessArea: String(r.business_area),
+      deliveryArea: String(r.delivery_area),
+      deliveryAddress: String(r.delivery_address),
+      status: String(r.delivery_status),
+      earningsKobo: toInt(r.estimated_earnings_kobo, 60000),
+      acceptedAt: r.accepted_at ? String(r.accepted_at) : null,
+      pickedUpAt: r.picked_up_at ? String(r.picked_up_at) : null,
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+      proofNote: r.proof_note ? String(r.proof_note) : null,
+    })),
+    earnings: {
+      completedCount: completedDeliveries.length,
+      totalEarningsKobo,
+      currency: 'NGN',
+    },
+  };
+}

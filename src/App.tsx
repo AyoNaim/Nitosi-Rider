@@ -1,0 +1,334 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { NitosiMark } from './client/components/NitosiLogo';
+import { AdminLoginGate } from './client/components/AdminLoginGate';
+import { LiveDispatchMapTab } from './client/components/LiveDispatchMapTab';
+import { RiderVerificationTab } from './client/components/RiderVerificationTab';
+import { DispatchObservabilityTab } from './client/components/DispatchObservabilityTab';
+import { ArchitectureApkTab } from './client/components/ArchitectureApkTab';
+import type { OpsDispatchOverview } from './client/types';
+
+type ConsoleTab = 'MAP' | 'RIDERS' | 'DISPATCH' | 'APK';
+
+export default function App() {
+  const [loadingAuth, setLoadingAuth] = useState(true);
+  const [hasClaimedAdmin, setHasClaimedAdmin] = useState(true);
+  const [passcodeConfigured, setPasscodeConfigured] = useState(false);
+  const [sessionUser, setSessionUser] = useState<{
+    id: string;
+    email: string;
+    fullName: string;
+    role: string;
+  } | null>(null);
+
+  const [tab, setTab] = useState<ConsoleTab>('MAP');
+  const [overview, setOverview] = useState<OpsDispatchOverview | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const loadSessionAndOverview = useCallback(async () => {
+    try {
+      const [statusRes, sessionRes] = await Promise.all([
+        fetch('/api/auth/admin/status', { credentials: 'include' }),
+        fetch('/api/auth/session', { credentials: 'include' }),
+      ]);
+      const statusData = await statusRes.json().catch(() => ({}));
+      const sessionData = await sessionRes.json().catch(() => ({}));
+
+      setHasClaimedAdmin(Boolean(statusData.hasClaimedAdmin));
+      setPasscodeConfigured(Boolean(statusData.passcodeConfigured));
+      setSessionUser(sessionData.user ?? null);
+
+      if (sessionData.user?.role === 'ADMIN') {
+        const ovRes = await fetch('/api/admin/dispatch/overview', { credentials: 'include' });
+        if (ovRes.ok) {
+          setOverview((await ovRes.json()) as OpsDispatchOverview);
+        }
+      } else {
+        setOverview(null);
+      }
+    } finally {
+      setLoadingAuth(false);
+    }
+  }, []);
+
+  const refreshOverview = useCallback(async () => {
+    const res = await fetch('/api/admin/dispatch/overview', { credentials: 'include' });
+    if (res.ok) {
+      setOverview((await res.json()) as OpsDispatchOverview);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSessionAndOverview().catch(() => setLoadingAuth(false));
+  }, [loadSessionAndOverview]);
+
+  // Live SSE telemetry stream for Operations Console
+  useEffect(() => {
+    if (sessionUser?.role !== 'ADMIN') return;
+    const es = new EventSource('/api/realtime/stream?channel=ops:dispatch');
+    const onLiveUpdate = () => {
+      refreshOverview().catch(() => {});
+    };
+    es.addEventListener('rider:location', onLiveUpdate);
+    es.addEventListener('dispatch:cycle_updated', onLiveUpdate);
+    es.addEventListener('delivery:updated', onLiveUpdate);
+    es.addEventListener('emergency:sos', onLiveUpdate);
+    es.addEventListener('emergency:updated', onLiveUpdate);
+    es.addEventListener('message', onLiveUpdate);
+
+    const poll = setInterval(() => {
+      refreshOverview().catch(() => {});
+    }, 10_000);
+
+    return () => {
+      clearInterval(poll);
+      es.close();
+    };
+  }, [sessionUser?.role, refreshOverview]);
+
+  const handleSignOut = async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    setSessionUser(null);
+    setOverview(null);
+    await loadSessionAndOverview();
+  };
+
+  const runAction = async (key: string, fn: () => Promise<string | void>) => {
+    setBusyAction(key);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+    try {
+      const msg = await fn();
+      await refreshOverview();
+      if (msg) setFeedbackBanner(msg);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Operation failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  if (loadingAuth) {
+    return (
+      <div className="min-h-screen bg-[#EDE9DF] flex items-center justify-center text-sm font-medium text-[#45443F]">
+        Loading Nítòsí Operations Console...
+      </div>
+    );
+  }
+
+  if (!sessionUser || sessionUser.role !== 'ADMIN') {
+    return (
+      <AdminLoginGate
+        hasClaimedAdmin={hasClaimedAdmin}
+        passcodeConfigured={passcodeConfigured}
+        currentUserEmail={sessionUser?.email ?? null}
+        currentUserRole={sessionUser?.role ?? null}
+        onAuthenticated={loadSessionAndOverview}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#EDE9DF] text-[#22221F]">
+      {/* Strict 3-Zone Top Bar Contract */}
+      <header className="border-b border-[#22221F]/12 bg-[#F5F2EA]">
+        <div className="max-w-[1440px] mx-auto px-6 py-3.5 flex items-center justify-between gap-8">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setTab('MAP');
+            }}
+            className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0"
+          >
+            <NitosiMark size={28} />
+            <span className="font-editorial text-2xl tracking-tight text-[#22221F] whitespace-nowrap shrink-0">
+              Nítòsí
+            </span>
+          </a>
+
+          <nav className="flex items-center gap-6 overflow-x-auto text-sm font-medium text-[#45443F]">
+            <button
+              type="button"
+              onClick={() => setTab('MAP')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'MAP'
+                  ? 'text-[#22221F] font-semibold border-b-2 border-[#B86B49]'
+                  : 'hover:text-[#22221F]'
+              }`}
+            >
+              Live Map &amp; SOS
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('RIDERS')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'RIDERS'
+                  ? 'text-[#22221F] font-semibold border-b-2 border-[#B86B49]'
+                  : 'hover:text-[#22221F]'
+              }`}
+            >
+              Rider Queue
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('DISPATCH')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'DISPATCH'
+                  ? 'text-[#22221F] font-semibold border-b-2 border-[#B86B49]'
+                  : 'hover:text-[#22221F]'
+              }`}
+            >
+              Dispatch Engine
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('APK')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'APK'
+                  ? 'text-[#22221F] font-semibold border-b-2 border-[#B86B49]'
+                  : 'hover:text-[#22221F]'
+              }`}
+            >
+              Android APK
+            </button>
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="px-4 py-2 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded-md hover:bg-[#3A3A35] transition-colors whitespace-nowrap shrink-0"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main id="top" className="max-w-[1440px] mx-auto px-6 py-6 space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h1 className="font-editorial text-3xl text-[#22221F]">
+              Osogbo Rider Operations &amp; Emergency Dispatch
+            </h1>
+            <p className="text-sm text-[#45443F] mt-1">
+              Authoritative fleet control for Nítòsí food and pharmacy deliveries · Signed in as {sessionUser.email}
+            </p>
+          </div>
+        </div>
+
+        {errorBanner && (
+          <div className="bg-[#FBE8E6] border border-[#B8332A]/40 rounded-lg px-4 py-3 text-xs font-semibold text-[#B8332A]">
+            {errorBanner}
+          </div>
+        )}
+
+        {feedbackBanner && (
+          <div className="bg-[#EEF3E8] border border-[#3F6232]/30 rounded-lg px-4 py-3 text-xs font-semibold text-[#3F6232]">
+            {feedbackBanner}
+          </div>
+        )}
+
+        {!overview ? (
+          <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-8 text-sm text-[#45443F]">
+            Loading Osogbo fleet overview...
+          </div>
+        ) : tab === 'MAP' ? (
+          <LiveDispatchMapTab
+            overview={overview}
+            busyAction={busyAction}
+            onSimulateOrder={(category, deliveryArea) =>
+              runAction('simulate-order', async () => {
+                const res = await fetch('/api/admin/dispatch/orders/simulate', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  credentials: 'include',
+                  body: JSON.stringify({ category, deliveryArea }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Could not simulate dispatch order.');
+                return `Dispatched ${data.orderNumber} (Wave ${data.cycle?.currentWave ?? 1}).`;
+              })
+            }
+            onTriggerSosDrill={(incidentType) =>
+              runAction('sos-drill', async () => {
+                const res = await fetch('/api/admin/emergencies/simulate-sos', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  credentials: 'include',
+                  body: JSON.stringify({ incidentType }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Could not trigger SOS rescue drill.');
+                return 'SOS emergency incident created and rescue wave dispatched to backup couriers.';
+              })
+            }
+            onAcknowledgeSos={(incidentId) =>
+              runAction(`ack-${incidentId}`, async () => {
+                const res = await fetch(`/api/admin/emergencies/${incidentId}/acknowledge`, {
+                  method: 'POST',
+                  credentials: 'include',
+                });
+                if (!res.ok) throw new Error('Could not acknowledge incident.');
+                return 'Emergency incident acknowledged.';
+              })
+            }
+            onResolveSos={(incidentId, resolutionNote) =>
+              runAction(`res-${incidentId}`, async () => {
+                const res = await fetch(`/api/admin/emergencies/${incidentId}/resolve`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  credentials: 'include',
+                  body: JSON.stringify({ resolutionNote }),
+                });
+                if (!res.ok) throw new Error('Could not resolve incident.');
+                return 'Emergency incident resolved.';
+              })
+            }
+          />
+        ) : tab === 'RIDERS' ? (
+          <RiderVerificationTab
+            riders={overview.riders}
+            busyAction={busyAction}
+            onReviewRider={(riderId, decision, reason) =>
+              runAction(`review-${riderId}`, async () => {
+                const res = await fetch(`/api/admin/riders/${riderId}/review`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  credentials: 'include',
+                  body: JSON.stringify({ decision, reason }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Could not update rider verification.');
+                return `Rider ${decision.toLowerCase()} completed.`;
+              })
+            }
+          />
+        ) : tab === 'DISPATCH' ? (
+          <DispatchObservabilityTab
+            cycles={overview.cycles}
+            orders={overview.orders}
+            auditEvents={overview.auditEvents}
+            busyAction={busyAction}
+            onTriggerOrderDispatch={(orderId) =>
+              runAction(`trigger-${orderId}`, async () => {
+                const res = await fetch(`/api/admin/dispatch/orders/${orderId}/trigger`, {
+                  method: 'POST',
+                  credentials: 'include',
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Order not eligible for dispatch.');
+                return `Dispatch wave triggered for order (${data.cycle?.status ?? 'SEARCHING'}).`;
+              })
+            }
+          />
+        ) : (
+          <ArchitectureApkTab />
+        )}
+      </main>
+    </div>
+  );
+}

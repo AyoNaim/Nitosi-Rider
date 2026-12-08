@@ -1,0 +1,83 @@
+{
+  "expo": {
+    "name": "Nítòsí Rider",
+    "slug": "nitosi-rider",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "nitosi-rider",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "backgroundColor": "#EDE9DF",
+      "resizeMode": "contain"
+    },
+    "android": {
+      "package": "com.nitosi.rider",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#22221F"
+      },
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION",
+        "POST_NOTIFICATIONS",
+        "CAMERA",
+        "READ_MEDIA_IMAGES"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "data": [
+            {
+              "scheme": "nitosi-rider",
+              "host": "auth"
+            }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
+      ]
+    },
+    "ios": {
+      "bundleIdentifier": "com.nitosi.rider",
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Nítòsí Rider uses your location to route motorcycle pickups and deliveries across Osogbo.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Nítòsí Rider updates your delivery location in the background so customers and dispatch see live progress.",
+        "NSCameraUsageDescription": "Capture a clear photograph of your motorcycle for Nítòsí ownership verification."
+      }
+    },
+    "plugins": [
+      "@maplibre/maplibre-react-native",
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Nítòsí Rider to track your location during online shifts and active deliveries in Osogbo.",
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#B86B49"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Select your motorcycle ownership photograph for Nítòsí operations review.",
+          "cameraPermission": "Take a photograph of your motorcycle for Nítòsí operations review."
+        }
+      ],
+      "expo-secure-store"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "00000000-0000-4000-8000-000000000000"
+      }
+    }
+  }
+}

@@ -1,0 +1,357 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import MapLibreGL from '@maplibre/maplibre-react-native';
+import * as Location from 'expo-location';
+import { AlertTriangle, WifiOff, Navigation2, Clock, User } from 'lucide-react-native';
+import { MAPLIBRE_STYLE_URL, NITOSI_COLORS, OSOGBO_DEFAULT_CENTER } from '../theme/tokens';
+import { riderApi } from '../lib/api';
+import type { DeliveryOffer, RiderProfile } from '../types';
+
+MapLibreGL.setAccessToken(null);
+
+interface HomeMapScreenProps {
+  rider: RiderProfile;
+  pendingOffers: DeliveryOffer[];
+  networkConnected: boolean;
+  realtimeConnected: boolean;
+  queuedActionCount: number;
+  gpsAvailable: boolean;
+  onRefresh: () => Promise<void>;
+  onOpenOffer: (offer: DeliveryOffer) => void;
+  onOpenSos: () => void;
+  onOpenHistory: () => void;
+  onOpenProfile: () => void;
+}
+
+export function HomeMapScreen({
+  rider,
+  pendingOffers,
+  networkConnected,
+  realtimeConnected,
+  queuedActionCount,
+  gpsAvailable,
+  onRefresh,
+  onOpenOffer,
+  onOpenSos,
+  onOpenHistory,
+  onOpenProfile,
+}: HomeMapScreenProps) {
+  const [coords, setCoords] = useState<[number, number]>(OSOGBO_DEFAULT_CENTER);
+  const [toggling, setToggling] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+
+  const isOnline = rider.availabilityStatus === 'ONLINE';
+  const hasActiveDelivery = rider.availabilityStatus === 'ON_DELIVERY';
+
+  useEffect(() => {
+    let active = true;
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced })
+      .then((pos) => {
+        if (!active) return;
+        setCoords([pos.coords.longitude, pos.coords.latitude]);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleToggleAvailability = async () => {
+    setStatusError(null);
+    if (hasActiveDelivery) {
+      setStatusError('You cannot switch offline while assigned to an active delivery.');
+      return;
+    }
+
+    setToggling(true);
+    try {
+      if (isOnline) {
+        await riderApi.goOffline();
+      } else {
+        const fg = await Location.getForegroundPermissionsAsync();
+        const bg = await Location.getBackgroundPermissionsAsync();
+        if (fg.status !== 'granted' || bg.status !== 'granted') {
+          setStatusError('Foreground and background location permissions are required before going online.');
+          return;
+        }
+        const current = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        }).catch(() => null);
+
+        const lat = current?.coords.latitude ?? coords[1];
+        const lng = current?.coords.longitude ?? coords[0];
+        if (current) {
+          setCoords([lng, lat]);
+        }
+
+        await riderApi.goOnline({
+          locationPermissionGranted: true,
+          latitude: lat,
+          longitude: lng,
+          accuracyMeters: current?.coords.accuracy ?? 18,
+        });
+      }
+      await onRefresh();
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to change availability status.');
+    } finally {
+      setToggling(false);
+    }
+  };
+
+  return (
+    <View style={styles.root}>
+      <MapLibreGL.MapView
+        style={styles.map}
+        mapStyle={MAPLIBRE_STYLE_URL}
+        attributionEnabled
+        attributionPosition={{ bottom: 8, left: 8 }}
+        logoEnabled={false}
+      >
+        <MapLibreGL.Camera
+          zoomLevel={13.5}
+          centerCoordinate={coords}
+          animationMode="flyTo"
+          animationDuration={700}
+        />
+        <MapLibreGL.UserLocation visible androidRenderMode="gps" />
+        <MapLibreGL.PointAnnotation id="rider-current" coordinate={coords}>
+          <View style={[styles.riderMarker, isOnline ? styles.riderMarkerOnline : styles.riderMarkerOffline]} />
+        </MapLibreGL.PointAnnotation>
+      </MapLibreGL.MapView>
+
+      {/* Top Operational Status Header */}
+      <View style={styles.topOverlay}>
+        <View style={styles.statusHeaderCard}>
+          <View style={styles.headerRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.kicker}>OSOGBO DISPATCH · {rider.operatingArea.toUpperCase()}</Text>
+              <Text style={styles.stateTitle}>
+                {isOnline ? 'Online & Listening for Orders' : 'Currently Offline'}
+              </Text>
+              <Text style={styles.metaText}>
+                {rider.fullName} · {rider.plateNumber} · {realtimeConnected ? 'Live Dispatch Connected' : 'Polling Mode'}
+              </Text>
+            </View>
+            <TouchableOpacity style={styles.sosBtn} onPress={onOpenSos} accessibilityLabel="Emergency SOS Beacon">
+              <AlertTriangle size={18} color={NITOSI_COLORS.white} />
+              <Text style={styles.sosBtnText}>SOS</Text>
+            </TouchableOpacity>
+          </View>
+
+          {(!networkConnected || !gpsAvailable || queuedActionCount > 0) && (
+            <View style={styles.alertStrip}>
+              <WifiOff size={15} color={NITOSI_COLORS.red} />
+              <Text style={styles.alertStripText}>
+                {!networkConnected
+                  ? 'No mobile data — preserving rider state for automatic reconnect.'
+                  : !gpsAvailable
+                    ? 'GPS signal weak or disabled — enable location services to stay eligible.'
+                    : `${queuedActionCount} offline action(s) queued to sync with server.`}
+              </Text>
+            </View>
+          )}
+
+          {statusError ? (
+            <View style={styles.errorBox}>
+              <Text style={styles.errorText}>{statusError}</Text>
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      {/* Bottom Operational Control Sheet */}
+      <View style={styles.bottomSheet}>
+        {pendingOffers.length > 0 ? (
+          <TouchableOpacity
+            style={[
+              styles.offerBanner,
+              pendingOffers[0].isEmergencyRescue && styles.offerBannerRescue,
+            ]}
+            onPress={() => onOpenOffer(pendingOffers[0])}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={styles.offerBannerKicker}>
+                {pendingOffers[0].isEmergencyRescue ? 'EMERGENCY RESCUE OFFER' : `WAVE ${pendingOffers[0].dispatchWave} DELIVERY OFFER`}
+              </Text>
+              <Text style={styles.offerBannerTitle}>
+                {pendingOffers[0].pickupBusinessName} → {pendingOffers[0].dropoffArea}
+              </Text>
+              <Text style={styles.offerBannerMeta}>
+                {Math.max(1, Math.round(pendingOffers[0].estimatedPickupSeconds / 60))} min pickup · ₦
+                {Math.round(pendingOffers[0].estimatedEarningsKobo / 100).toLocaleString()}
+              </Text>
+            </View>
+            <Text style={styles.offerReviewCta}>Review</Text>
+          </TouchableOpacity>
+        ) : (
+          <View style={styles.waitingCard}>
+            <Navigation2 size={16} color={NITOSI_COLORS.charcoal} />
+            <Text style={styles.waitingText}>
+              {isOnline
+                ? 'Road-ETA dispatch active across Osogbo. Offers appear automatically when a kitchen or verified pharmacy releases an order.'
+                : 'Go online when ready to share live GPS and receive nearby Osogbo delivery offers.'}
+            </Text>
+          </View>
+        )}
+
+        <TouchableOpacity
+          style={[
+            styles.toggleBtn,
+            isOnline ? styles.toggleBtnOffline : styles.toggleBtnOnline,
+            toggling && { opacity: 0.65 },
+          ]}
+          onPress={handleToggleAvailability}
+          disabled={toggling}
+        >
+          {toggling ? (
+            <ActivityIndicator color={NITOSI_COLORS.bone} />
+          ) : (
+            <Text style={styles.toggleBtnText}>
+              {isOnline ? 'Go Offline (Pause Location & Offers)' : 'Go Online & Start Shift'}
+            </Text>
+          )}
+        </TouchableOpacity>
+
+        <View style={styles.quickNavRow}>
+          <TouchableOpacity style={styles.quickNavBtn} onPress={onOpenHistory}>
+            <Clock size={16} color={NITOSI_COLORS.obsidian} />
+            <Text style={styles.quickNavText}>Deliveries & Earnings</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.quickNavBtn} onPress={onOpenProfile}>
+            <User size={16} color={NITOSI_COLORS.obsidian} />
+            <Text style={styles.quickNavText}>Rider Profile</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: NITOSI_COLORS.bone },
+  map: { flex: 1 },
+  riderMarker: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    borderWidth: 3,
+    borderColor: NITOSI_COLORS.white,
+  },
+  riderMarkerOnline: { backgroundColor: NITOSI_COLORS.sageDark },
+  riderMarkerOffline: { backgroundColor: NITOSI_COLORS.charcoal },
+  topOverlay: { position: 'absolute', top: 12, left: 14, right: 14 },
+  statusHeaderCard: {
+    backgroundColor: NITOSI_COLORS.boneElevated,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.border,
+    borderRadius: 10,
+    padding: 14,
+  },
+  headerRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  kicker: { fontSize: 10, fontWeight: '700', letterSpacing: 1.1, color: NITOSI_COLORS.terracotta },
+  stateTitle: { fontSize: 18, fontWeight: '700', color: NITOSI_COLORS.obsidian, marginTop: 2 },
+  metaText: { fontSize: 12, color: NITOSI_COLORS.charcoal, marginTop: 2 },
+  sosBtn: {
+    backgroundColor: NITOSI_COLORS.red,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  sosBtnText: { color: NITOSI_COLORS.white, fontWeight: '800', fontSize: 13 },
+  alertStrip: {
+    marginTop: 10,
+    backgroundColor: NITOSI_COLORS.redBg,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.red,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  alertStripText: { flex: 1, fontSize: 12, color: NITOSI_COLORS.red, fontWeight: '600' },
+  errorBox: {
+    marginTop: 10,
+    backgroundColor: NITOSI_COLORS.redBg,
+    borderRadius: 6,
+    padding: 8,
+  },
+  errorText: { fontSize: 12, color: NITOSI_COLORS.red, fontWeight: '600' },
+  bottomSheet: {
+    backgroundColor: NITOSI_COLORS.boneElevated,
+    borderTopWidth: 1,
+    borderTopColor: NITOSI_COLORS.border,
+    paddingHorizontal: 16,
+    paddingTop: 14,
+    paddingBottom: 18,
+    gap: 10,
+  },
+  waitingCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.border,
+    borderRadius: 8,
+    padding: 12,
+  },
+  waitingText: { flex: 1, fontSize: 12, lineHeight: 18, color: NITOSI_COLORS.charcoal },
+  offerBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: NITOSI_COLORS.obsidian,
+    borderRadius: 8,
+    padding: 14,
+  },
+  offerBannerRescue: {
+    backgroundColor: NITOSI_COLORS.red,
+  },
+  offerBannerKicker: { fontSize: 10, fontWeight: '700', letterSpacing: 1, color: NITOSI_COLORS.sage },
+  offerBannerTitle: { fontSize: 15, fontWeight: '700', color: NITOSI_COLORS.bone, marginTop: 2 },
+  offerBannerMeta: { fontSize: 12, color: NITOSI_COLORS.boneElevated, marginTop: 2 },
+  offerReviewCta: {
+    backgroundColor: NITOSI_COLORS.terracotta,
+    color: NITOSI_COLORS.white,
+    fontWeight: '700',
+    fontSize: 13,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 6,
+    overflow: 'hidden',
+  },
+  toggleBtn: {
+    borderRadius: 8,
+    paddingVertical: 15,
+    alignItems: 'center',
+  },
+  toggleBtnOnline: { backgroundColor: NITOSI_COLORS.obsidian },
+  toggleBtnOffline: { backgroundColor: NITOSI_COLORS.terracotta },
+  toggleBtnText: { color: NITOSI_COLORS.bone, fontSize: 15, fontWeight: '700' },
+  quickNavRow: { flexDirection: 'row', gap: 10 },
+  quickNavBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.border,
+    borderRadius: 8,
+    paddingVertical: 12,
+  },
+  quickNavText: { fontSize: 13, fontWeight: '700', color: NITOSI_COLORS.obsidian },
+});

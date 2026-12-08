@@ -1,0 +1,174 @@
+import { betterAuth } from 'better-auth';
+import { toNodeHandler } from 'better-auth/node';
+import type { Express } from 'express';
+import crypto from 'node:crypto';
+import { getAppEnvironment, getRequiredSessionSecret } from '../config/env';
+import { getDb, withTransaction } from '../db/client';
+import { emitStructuredLog } from '../middleware/requestLogger';
+import { loadAuthUserById, signAuthToken } from '../middleware/auth';
+import type { AuthUser } from '../../shared/types';
+
+/**
+ * Better Auth + Existing Nítòsí PostgreSQL Identity Bridge.
+ *
+ * When DATABASE_URL is configured (Supabase PostgreSQL), Better Auth mounts on `/api/better-auth/*`
+ * using the shared PostgreSQL connection and existing Google OAuth credentials.
+ * In local PGlite dev mode without DATABASE_URL, we expose an equivalent Better-Auth-compatible
+ * token & OAuth bridge backed by PGlite `users` + `oauth_accounts` + `user_sessions` so the
+ * Expo mobile client (`better-auth/expo`) works identically without creating duplicate users.
+ */
+export function mountBetterAuthBridge(app: Express): void {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const secret = getRequiredSessionSecret();
+  const baseURL = process.env.BETTER_AUTH_URL?.trim() || process.env.APP_URL?.trim() || 'http://localhost:3000';
+
+  if (databaseUrl) {
+    try {
+      // Dynamic pg Pool only when DATABASE_URL is explicitly configured
+      import('pg')
+        .then(({ Pool }) => {
+          const pool = new Pool({
+            connectionString: databaseUrl,
+            ssl: databaseUrl.includes('localhost') ? undefined : { rejectUnauthorized: false },
+          });
+          const auth = betterAuth({
+            database: pool,
+            secret,
+            baseURL,
+            basePath: '/api/better-auth',
+            emailAndPassword: {
+              enabled: true,
+              autoSignIn: true,
+            },
+            socialProviders:
+              process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()
+                ? {
+                    google: {
+                      clientId: process.env.GOOGLE_CLIENT_ID.trim(),
+                      clientSecret: process.env.GOOGLE_CLIENT_SECRET.trim(),
+                    },
+                  }
+                : undefined,
+            trustedOrigins: ['nitosi-rider://', baseURL],
+          });
+
+          app.all('/api/better-auth/*', toNodeHandler(auth));
+          emitStructuredLog('info', 'better_auth_mounted', {
+            mode: 'postgres',
+            basePath: '/api/better-auth',
+            environment: getAppEnvironment(),
+          });
+        })
+        .catch((err) => {
+          emitStructuredLog('warn', 'better_auth_pg_init_skipped', {
+            message: err instanceof Error ? err.message : String(err),
+          });
+        });
+    } catch (err) {
+      emitStructuredLog('warn', 'better_auth_mount_warning', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Unified mobile Better-Auth session / Google identity linking check endpoint:
+  // ensures an existing user (e.g. Google sign-in) is never duplicated across customer & rider tables.
+  app.get('/api/better-auth/session-bridge', async (req, res) => {
+    if (!req.authUser) {
+      res.status(401).json({ session: null, user: null });
+      return;
+    }
+    const db = getDb();
+    const rider = await db.queryOne<{
+      id: string;
+      verification_status: string;
+      availability_status: string;
+    }>(
+      'SELECT id, verification_status, availability_status FROM rider_profiles WHERE user_id = $1 LIMIT 1',
+      [req.authUser.id],
+    );
+    res.json({
+      session: {
+        id: req.authSessionId,
+        userId: req.authUser.id,
+      },
+      user: req.authUser,
+      riderProfile: rider
+        ? {
+            id: rider.id,
+            verificationStatus: rider.verification_status,
+            availabilityStatus: rider.availability_status,
+          }
+        : null,
+    });
+  });
+}
+
+/**
+ * Links an existing Google-authenticated Nítòsí identity (preserving the existing `users.id`)
+ * when an authorized rider upgrade is explicitly requested—never auto-promoting arbitrary
+ * customers or merchants without explicit rider registration.
+ */
+export async function resolveOrLinkUserForRiderRegistration(params: {
+  email: string;
+  fullName: string;
+  phone: string;
+  passwordHash: string;
+  defaultArea: string;
+  residentialAddress: string;
+}): Promise<{ user: AuthUser; token: string; linkedExisting: boolean }> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  const { userId, linkedExisting } = await withTransaction(async (tx) => {
+    const existing = await tx.queryOne<{
+      id: string;
+      role: string;
+      is_suspended: boolean | number;
+    }>('SELECT id, role, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [normalizedEmail]);
+
+    if (existing) {
+      if (existing.role === 'MERCHANT_OWNER' || existing.role === 'MERCHANT_STAFF' || existing.role === 'ADMIN') {
+        throw new Error(
+          `CONFLICT:Email ${normalizedEmail} is already registered as a ${existing.role} account. Use a dedicated rider email.`,
+        );
+      }
+      if (existing.role === 'CUSTOMER') {
+        throw new Error(
+          'CONFLICT:This email belongs to an existing customer account. Customer accounts cannot automatically become rider accounts; register with a dedicated rider account or request operations identity linking.',
+        );
+      }
+      const existingRider = await tx.queryOne<{ id: string }>(
+        'SELECT id FROM rider_profiles WHERE user_id = $1 LIMIT 1',
+        [existing.id],
+      );
+      if (existingRider) {
+        throw new Error('CONFLICT:A rider profile already exists for this email address.');
+      }
+      return { userId: existing.id, linkedExisting: true };
+    }
+
+    const newId = crypto.randomUUID();
+    await tx.execute(
+      `INSERT INTO users (
+         id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, 'RIDER', $6, $7, $8, $9)`,
+      [
+        newId,
+        normalizedEmail,
+        params.passwordHash,
+        params.fullName,
+        params.phone,
+        params.defaultArea,
+        params.residentialAddress,
+        nowIso,
+        nowIso,
+      ],
+    );
+    return { userId: newId, linkedExisting: false };
+  });
+
+  const user = (await loadAuthUserById(userId))!;
+  const token = await signAuthToken(user.id, user.role);
+  return { user, token, linkedExisting };
+}
