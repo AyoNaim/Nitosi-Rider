@@ -1,8 +1,10 @@
 import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { getAllowedCorsOrigins } from './config/env';
+import { getAllowedCorsOrigins, isServerlessRuntime } from './config/env';
 import { attachOptionalAuth, requireAuth } from './middleware/auth';
-import { asyncHandler, errorHandler } from './middleware/errorHandler';
+import { asyncHandler, errorHandler, ForbiddenError, UnauthorizedError } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
 import { getAuthorizedVerificationPhoto } from './services/verificationService';
 import { authRouter } from './routes/authRoutes';
@@ -18,6 +20,7 @@ import { ussdRouter } from './routes/ussdRoutes';
 import { riderRouter } from './routes/riderRoutes';
 import { mountBetterAuthBridge } from './services/betterAuthBridge';
 import { canSubscribeToChannel, registerSseClient, type RealtimeChannel } from './services/realtimeService';
+import { runPendingBackgroundJobs } from './services/jobScheduler';
 import { getDb } from './db/client';
 
 function isAllowedOrigin(origin: string, req: express.Request, configuredOrigins: Set<string>): boolean {
@@ -111,13 +114,52 @@ export function createApiApp() {
   app.use('/api/purchase-intents', purchaseIntentRouter);
   app.use('/api/ussd', ussdRouter);
 
+  // Vercel Cron / Ops Dispatch & Expiry Sweep endpoint
+  app.get(
+    '/api/cron/dispatch-tick',
+    asyncHandler(async (req, res) => {
+      const cronSecret = process.env.CRON_SECRET?.trim() || '';
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+      let hasValidCronSecret = false;
+      if (cronSecret && bearerToken) {
+        const expected = Buffer.from(cronSecret, 'utf8');
+        const provided = Buffer.from(bearerToken, 'utf8');
+        hasValidCronSecret = expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+      }
+
+      if (!hasValidCronSecret) {
+        if (req.authUser) {
+          if (req.authUser.role !== 'ADMIN') {
+            throw new ForbiddenError('Admin role or valid CRON_SECRET required.');
+          }
+        } else {
+          throw new UnauthorizedError('Valid CRON_SECRET bearer token or ADMIN session is required.');
+        }
+      }
+
+      const summary = await runPendingBackgroundJobs();
+      res.json({
+        ok: true,
+        ...summary,
+        executedAt: new Date().toISOString(),
+      });
+    }),
+  );
+
   // Authenticated Server-Sent Events stream for real-time dispatch, rider offers, & live tracking
   app.get(
     '/api/realtime/stream',
     requireAuth,
     asyncHandler(async (req, res) => {
       const user = req.authUser!;
-      const rawChannels = typeof req.query.channels === 'string' ? req.query.channels : '';
+      const rawChannels =
+        typeof req.query.channels === 'string'
+          ? req.query.channels
+          : typeof req.query.channel === 'string'
+            ? req.query.channel
+            : '';
       const requested = rawChannels
         .split(',')
         .map((c) => c.trim())
@@ -143,6 +185,20 @@ export function createApiApp() {
 
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
+
+      if (isServerlessRuntime()) {
+        res.flushHeaders?.();
+        res.write(
+          `event: connected\ndata: ${JSON.stringify({
+            mode: 'serverless_poll',
+            pollIntervalMs: 4000,
+            subscribedChannels: Array.from(authorized),
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders?.();
 
@@ -153,7 +209,10 @@ export function createApiApp() {
       });
 
       res.write(
-        `event: connected\ndata: ${JSON.stringify({ subscribedChannels: Array.from(authorized) })}\n\n`,
+        `event: connected\ndata: ${JSON.stringify({
+          mode: 'sse',
+          subscribedChannels: Array.from(authorized),
+        })}\n\n`,
       );
 
       const keepalive = setInterval(() => {
@@ -185,9 +244,33 @@ export function createApiApp() {
     }),
   );
 
-  // Serve manifest cleanly
+  // Serve manifest cleanly (supports local disk & Vercel bundled lambdas)
   app.get('/manifest.webmanifest', (_req, res) => {
-    res.sendFile(path.resolve(process.cwd(), 'public/manifest.webmanifest'));
+    const candidates = [
+      path.resolve(process.cwd(), 'public/manifest.webmanifest'),
+      path.resolve(process.cwd(), 'dist/manifest.webmanifest'),
+    ];
+    for (const filePath of candidates) {
+      if (fs.existsSync(filePath)) {
+        res.sendFile(filePath);
+        return;
+      }
+    }
+    res.type('application/manifest+json').json({
+      name: 'Nítòsí — Osogbo Delivery & Emergency Dispatch',
+      short_name: 'Nítòsí Ops',
+      start_url: '/',
+      display: 'standalone',
+      background_color: '#EDE9DF',
+      theme_color: '#B86B49',
+      icons: [
+        {
+          src: '/favicon.svg',
+          sizes: 'any',
+          type: 'image/svg+xml',
+        },
+      ],
+    });
   });
 
   app.use(errorHandler);

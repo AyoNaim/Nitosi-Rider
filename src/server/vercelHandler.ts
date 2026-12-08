@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import type { Request, Response } from 'express';
 import { EnvConfigurationError, isProductionLikeRuntime, validateServerEnv } from './config/env';
-import { runMigrations } from './db/migrations';
+import { ensureOptionalPostGisSpatialIndex, runMigrations } from './db/migrations';
 import { seedInitialData } from './db/seed';
 import { isDatabaseConnectivityError } from './middleware/errorHandler';
 import { emitStructuredLog, getRequestId } from './middleware/requestLogger';
@@ -17,6 +17,7 @@ async function initializeServerlessApp(): Promise<ApiApp> {
     requireDatabase: isProductionLikeRuntime() || Boolean(process.env.DATABASE_URL?.trim()),
   });
   await runMigrations();
+  await ensureOptionalPostGisSpatialIndex();
   await seedInitialData();
   logGoogleOAuthStartupDiagnostics();
   // Note: Do NOT start setInterval background schedulers in serverless functions.

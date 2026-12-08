@@ -149,6 +149,34 @@ export async function runPendingBackgroundJobs(): Promise<{
   };
 }
 
+let lastOpportunisticTickAtMs = 0;
+let inFlightOpportunisticTick: Promise<void> | null = null;
+
+/**
+ * Throttled opportunistic background sweep for serverless environments (e.g., Vercel)
+ * where persistent `setInterval` schedulers do not exist. Deduplicates concurrent ticks.
+ */
+export async function runPendingBackgroundJobsThrottled(minIntervalMs = 4_000): Promise<void> {
+  const now = Date.now();
+  if (now - lastOpportunisticTickAtMs < minIntervalMs) {
+    return;
+  }
+  if (inFlightOpportunisticTick) {
+    await inFlightOpportunisticTick;
+    return;
+  }
+  lastOpportunisticTickAtMs = now;
+  inFlightOpportunisticTick = runPendingBackgroundJobs()
+    .then(() => {})
+    .catch((err) => {
+      logObservedError('serverless_opportunistic_tick', err);
+    })
+    .finally(() => {
+      inFlightOpportunisticTick = null;
+    });
+  await inFlightOpportunisticTick;
+}
+
 export function startBackgroundScheduler(): void {
   if (schedulerTimer) return;
   runPendingBackgroundJobs().catch((err) => {

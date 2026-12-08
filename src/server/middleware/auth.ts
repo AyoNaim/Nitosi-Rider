@@ -367,6 +367,15 @@ export async function attachOptionalAuth(req: Request, res: Response, next: Next
 
     const payload = await verifyAuthToken(token, req.requestId);
     if (!payload) {
+      const cronSecret = process.env.CRON_SECRET?.trim() || '';
+      const isCronRoute = `${req.baseUrl || ''}${req.path}` === '/api/cron/dispatch-tick';
+      let isCronBearer = false;
+      if (isCronRoute && !viaCookie && cronSecret && token) {
+        const expected = Buffer.from(cronSecret, 'utf8');
+        const provided = Buffer.from(token, 'utf8');
+        isCronBearer = expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+      }
+
       if (viaCookie) {
         clearSessionCookie(req, res);
         emitStructuredLog('info', 'stale_session_cookie_cleared', {
@@ -374,7 +383,7 @@ export async function attachOptionalAuth(req: Request, res: Response, next: Next
           route: `${req.baseUrl || ''}${req.path}`,
           errorCategory: 'INVALID_OR_EXPIRED_SESSION',
         });
-      } else {
+      } else if (!isCronBearer) {
         emitStructuredLog('warn', 'auth_token_rejected', {
           requestId: req.requestId,
           route: `${req.baseUrl || ''}${req.path}`,

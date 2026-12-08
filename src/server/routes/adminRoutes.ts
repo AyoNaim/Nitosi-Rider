@@ -17,7 +17,8 @@ import {
   reconcilePendingPayments,
   refundOrderPayment,
 } from '../services/paymentService';
-import { runPendingBackgroundJobs } from '../services/jobScheduler';
+import { runPendingBackgroundJobs, runPendingBackgroundJobsThrottled } from '../services/jobScheduler';
+import { isServerlessRuntime } from '../config/env';
 import { adminReviewRiderSchema } from '../../shared/validation';
 import { getAuthorizedRiderDocumentBlob, reviewRiderVerification } from '../services/riderService';
 import { dispatchOrderWave } from '../services/dispatchService';
@@ -42,6 +43,9 @@ adminRouter.get(
 adminRouter.get(
   '/dispatch/overview',
   asyncHandler(async (_req, res) => {
+    if (isServerlessRuntime()) {
+      await runPendingBackgroundJobsThrottled(4_000);
+    }
     res.json(await getAdminDispatchOverview());
   }),
 );

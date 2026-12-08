@@ -51,6 +51,9 @@ import { reportRiderEmergency } from '../services/emergencyService';
 import { estimateMotorcycleRoute } from '../services/routingService';
 import { MAX_VERIFICATION_IMAGE_BYTES } from '../services/storageService';
 import { recordAuditLogSafe } from '../services/adminService';
+import { issueRiderSupabaseRealtimeToken } from '../services/realtimeService';
+import { isServerlessRuntime } from '../config/env';
+import { runPendingBackgroundJobsThrottled } from '../services/jobScheduler';
 
 export const riderRouter = Router();
 
@@ -101,6 +104,9 @@ riderRouter.get(
   '/me',
   asyncHandler(async (req, res) => {
     const ctx = await requireRiderIdentity(req);
+    if (ctx.verificationStatus === 'APPROVED' && isServerlessRuntime()) {
+      await runPendingBackgroundJobsThrottled(4_000);
+    }
     const workspace = await getRiderWorkspaceByUserId(ctx.user.id);
     const [activeDelivery, pendingOffers] =
       ctx.verificationStatus === 'APPROVED'
@@ -135,6 +141,16 @@ riderRouter.post(
     await revokeAuthSession(req.authSessionId);
     clearSessionCookie(req, res);
     res.json({ ok: true });
+  }),
+);
+
+riderRouter.post(
+  '/realtime/token',
+  riderWriteLimiter,
+  asyncHandler(async (req, res) => {
+    const ctx = await requireApprovedRider(req);
+    const sessionInfo = issueRiderSupabaseRealtimeToken(ctx.user.id, ctx.riderId);
+    res.json(sessionInfo);
   }),
 );
 
@@ -321,6 +337,9 @@ riderRouter.get(
   '/jobs',
   asyncHandler(async (req, res) => {
     const ctx = await requireApprovedRider(req);
+    if (isServerlessRuntime()) {
+      await runPendingBackgroundJobsThrottled(4_000);
+    }
     const [offers, activeDelivery] = await Promise.all([
       listRiderPendingOffers(ctx.riderId),
       getRiderActiveDelivery(ctx.riderId),
@@ -339,6 +358,9 @@ riderRouter.get(
   '/offers',
   asyncHandler(async (req, res) => {
     const ctx = await requireApprovedRider(req);
+    if (isServerlessRuntime()) {
+      await runPendingBackgroundJobsThrottled(4_000);
+    }
     const offers = await listRiderPendingOffers(ctx.riderId);
     res.json({ offers });
   }),
@@ -348,6 +370,9 @@ riderRouter.get(
   '/offers/:offerId',
   asyncHandler(async (req, res) => {
     const ctx = await requireApprovedRider(req);
+    if (isServerlessRuntime()) {
+      await runPendingBackgroundJobsThrottled(4_000);
+    }
     const offers = await listRiderPendingOffers(ctx.riderId);
     const found = offers.find((o) => o.id === String(req.params.offerId));
     if (!found) {

@@ -63,13 +63,46 @@ export default function App() {
     loadSessionAndOverview().catch(() => setLoadingAuth(false));
   }, [loadSessionAndOverview]);
 
-  // Live SSE telemetry stream for Operations Console
+  // Live SSE telemetry stream for Operations Console (auto-adapts to serverless polling on Vercel)
   useEffect(() => {
     if (sessionUser?.role !== 'ADMIN') return;
-    const es = new EventSource('/api/realtime/stream?channel=ops:dispatch');
+    let pollIntervalMs = 10_000;
+    let poll: ReturnType<typeof setInterval> | null = null;
+
+    const schedulePoll = (intervalMs: number) => {
+      if (poll) clearInterval(poll);
+      poll = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        refreshOverview().catch(() => {});
+      }, intervalMs);
+    };
+
+    const es = new EventSource('/api/realtime/stream?channels=ops:dispatch');
     const onLiveUpdate = () => {
       refreshOverview().catch(() => {});
     };
+
+    es.addEventListener('connected', (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as {
+          mode?: string;
+          pollIntervalMs?: number;
+        };
+        if (payload.mode === 'serverless_poll') {
+          es.close();
+          pollIntervalMs =
+            typeof payload.pollIntervalMs === 'number' && payload.pollIntervalMs >= 2_000
+              ? payload.pollIntervalMs
+              : 4_000;
+          schedulePoll(pollIntervalMs);
+        }
+      } catch {
+        // Keep existing SSE stream + fallback polling
+      }
+    });
+
     es.addEventListener('rider:location', onLiveUpdate);
     es.addEventListener('dispatch:cycle_updated', onLiveUpdate);
     es.addEventListener('delivery:updated', onLiveUpdate);
@@ -77,12 +110,10 @@ export default function App() {
     es.addEventListener('emergency:updated', onLiveUpdate);
     es.addEventListener('message', onLiveUpdate);
 
-    const poll = setInterval(() => {
-      refreshOverview().catch(() => {});
-    }, 10_000);
+    schedulePoll(pollIntervalMs);
 
     return () => {
-      clearInterval(poll);
+      if (poll) clearInterval(poll);
       es.close();
     };
   }, [sessionUser?.role, refreshOverview]);

@@ -323,6 +323,10 @@ export function validatePostgresUrl(rawUrl: string | undefined, varName: string)
   return trimmed;
 }
 
+export function isServerlessRuntime(): boolean {
+  return Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
 export function getDatabaseConnectionConfig(overrideUrl?: string): DatabaseConnectionConfig {
   const connectionString = validatePostgresUrl(
     overrideUrl ?? process.env.DATABASE_URL,
@@ -350,7 +354,7 @@ export function getDatabaseConnectionConfig(overrideUrl?: string): DatabaseConne
     ssl = { rejectUnauthorized: strictVerify };
   }
 
-  const isServerless = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME);
+  const isServerless = isServerlessRuntime();
   return {
     connectionString,
     directConnectionString,

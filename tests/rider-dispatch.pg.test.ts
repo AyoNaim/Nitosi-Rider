@@ -48,7 +48,7 @@ async function api<T = unknown>(
   });
 
   const ct = res.headers.get('content-type') || '';
-  const data = ct.includes('application/json') ? ((await res.json()) as T) : ((await res.text()) as unknown as T);
+  const data = ct.includes('json') ? ((await res.json()) as T) : ((await res.text()) as unknown as T);
   return { status: res.status, data, headers: res.headers };
 }
 
@@ -729,5 +729,138 @@ describe('Nítòsí Rider Dispatch, Geospatial Routing & Emergency SOS Integrati
     );
     expect(resolveSos.status).toBe(200);
     expect(resolveSos.data.incident.status).toBe('RESOLVED');
+  });
+
+  it('7. Issues short-lived rider-scoped Supabase Realtime Broadcast JWTs only for approved riders', async () => {
+    // Customer must be blocked from minting a rider realtime token
+    const custAttempt = await api('/api/rider/realtime/token', {
+      method: 'POST',
+      token: customerToken,
+    });
+    expect(custAttempt.status).toBe(403);
+
+    const sadiq = await login('rider.sadiq@nitosi.ng', 'NitosiRider2026!');
+    const sadiqMe = await api<{ rider: { id: string } }>('/api/rider/me', { token: sadiq.token });
+    expect(sadiqMe.status).toBe(200);
+    const sadiqRiderId = sadiqMe.data.rider.id;
+
+    // Approved rider gets ws fallback when Supabase Realtime env vars are unset
+    const prevUrl = process.env.SUPABASE_URL;
+    const prevAnon = process.env.SUPABASE_ANON_KEY;
+    const prevSecret = process.env.SUPABASE_JWT_SECRET;
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_ANON_KEY;
+    delete process.env.SUPABASE_JWT_SECRET;
+
+    try {
+      const wsFallback = await api<{ mode: string; channel: string }>('/api/rider/realtime/token', {
+        method: 'POST',
+        token: sadiq.token,
+      });
+      expect(wsFallback.status).toBe(200);
+      expect(wsFallback.data.mode).toBe('ws');
+      expect(wsFallback.data.channel).toBe(`rider:${sadiqRiderId}`);
+
+      // When Supabase credentials + JWT secret are configured, mints a valid HS256 private channel token
+      process.env.SUPABASE_URL = 'https://nitosi-test-ref.supabase.co';
+      process.env.SUPABASE_ANON_KEY = 'anon-public-key-for-test';
+      process.env.SUPABASE_JWT_SECRET = 'test-supabase-jwt-secret-min-32-chars-ok';
+
+      const supaRes = await api<{
+        mode: string;
+        supabaseUrl: string;
+        supabaseAnonKey: string;
+        accessToken: string;
+        channel: string;
+      }>('/api/rider/realtime/token', {
+        method: 'POST',
+        token: sadiq.token,
+      });
+
+      expect(supaRes.status).toBe(200);
+      expect(supaRes.data.mode).toBe('supabase');
+      expect(supaRes.data.supabaseUrl).toBe('https://nitosi-test-ref.supabase.co');
+      expect(supaRes.data.supabaseAnonKey).toBe('anon-public-key-for-test');
+      expect(supaRes.data.channel).toBe(`rider:${sadiqRiderId}`);
+
+      const [headerB64, payloadB64, sig] = supaRes.data.accessToken.split('.');
+      const expectedSig = crypto
+        .createHmac('sha256', process.env.SUPABASE_JWT_SECRET)
+        .update(`${headerB64}.${payloadB64}`)
+        .digest('base64url');
+      expect(sig).toBe(expectedSig);
+
+      const claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        role: string;
+        rider_id: string;
+        nitosi_role: string;
+      };
+      expect(claims.role).toBe('authenticated');
+      expect(claims.rider_id).toBe(sadiqRiderId);
+      expect(claims.nitosi_role).toBe('RIDER');
+    } finally {
+      if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+      else delete process.env.SUPABASE_URL;
+      if (prevAnon !== undefined) process.env.SUPABASE_ANON_KEY = prevAnon;
+      else delete process.env.SUPABASE_ANON_KEY;
+      if (prevSecret !== undefined) process.env.SUPABASE_JWT_SECRET = prevSecret;
+      else delete process.env.SUPABASE_JWT_SECRET;
+    }
+  });
+
+  it('8. Secures Vercel cron dispatch-tick, closes SSE cleanly in serverless mode, and serves manifest fallback', async () => {
+    const prevCronSecret = process.env.CRON_SECRET;
+    const prevVercel = process.env.VERCEL;
+    process.env.CRON_SECRET = 'test-vercel-cron-secret-value-2026';
+
+    try {
+      // Unauthenticated request rejected (401)
+      const unauthCron = await api('/api/cron/dispatch-tick');
+      expect(unauthCron.status).toBe(401);
+
+      // Customer role rejected (403)
+      const custCron = await api('/api/cron/dispatch-tick', { token: customerToken });
+      expect(custCron.status).toBe(403);
+
+      // Wrong CRON_SECRET rejected (401)
+      const badSecretCron = await api('/api/cron/dispatch-tick', {
+        headers: { Authorization: 'Bearer wrong-secret-value' },
+      });
+      expect(badSecretCron.status).toBe(401);
+
+      // Valid CRON_SECRET Bearer executes dispatch tick (200)
+      const validCron = await api<{ ok: boolean; executedAt: string }>('/api/cron/dispatch-tick', {
+        headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },
+      });
+      expect(validCron.status).toBe(200);
+      expect(validCron.data.ok).toBe(true);
+      expect(typeof validCron.data.executedAt).toBe('string');
+
+      // Admin session also authorized (200)
+      const adminCron = await api<{ ok: boolean }>('/api/cron/dispatch-tick', {
+        token: adminToken,
+      });
+      expect(adminCron.status).toBe(200);
+      expect(adminCron.data.ok).toBe(true);
+
+      // Serverless SSE closes immediately with mode = serverless_poll
+      process.env.VERCEL = '1';
+      const sseRes = await api<string>('/api/realtime/stream?channels=ops:dispatch', {
+        token: adminToken,
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+      expect(sseRes.data).toContain('"mode":"serverless_poll"');
+
+      // Manifest endpoint returns valid JSON even inside serverless bundle without disk manifest
+      const manifestRes = await api<{ short_name: string }>('/manifest.webmanifest');
+      expect(manifestRes.status).toBe(200);
+      expect(manifestRes.data.short_name).toBe('Nítòsí Ops');
+    } finally {
+      if (prevCronSecret !== undefined) process.env.CRON_SECRET = prevCronSecret;
+      else delete process.env.CRON_SECRET;
+      if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+      else delete process.env.VERCEL;
+    }
   });
 });

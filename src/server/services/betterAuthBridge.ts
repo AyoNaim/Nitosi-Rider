@@ -2,17 +2,42 @@ import { betterAuth } from 'better-auth';
 import { toNodeHandler } from 'better-auth/node';
 import type { Express } from 'express';
 import crypto from 'node:crypto';
-import { getAppEnvironment, getRequiredSessionSecret } from '../config/env';
+import { Pool } from 'pg';
+import {
+  getAllowedCorsOrigins,
+  getAppBaseUrl,
+  getAppEnvironment,
+  getDatabaseConnectionConfig,
+  getRequiredSessionSecret,
+  isServerlessRuntime,
+} from '../config/env';
 import { getDb, withTransaction } from '../db/client';
 import { emitStructuredLog } from '../middleware/requestLogger';
 import { loadAuthUserById, signAuthToken } from '../middleware/auth';
 import type { AuthUser } from '../../shared/types';
 
+let betterAuthPool: Pool | null = null;
+
+function getBetterAuthPool(databaseUrl: string): Pool {
+  if (!betterAuthPool) {
+    const dbConfig = getDatabaseConnectionConfig(databaseUrl);
+    betterAuthPool = new Pool({
+      connectionString: dbConfig.connectionString,
+      ssl: dbConfig.ssl,
+      max: isServerlessRuntime() ? 3 : 6,
+      idleTimeoutMillis: isServerlessRuntime() ? 10_000 : 30_000,
+      connectionTimeoutMillis: dbConfig.connectionTimeoutMillis,
+      allowExitOnIdle: true,
+    });
+  }
+  return betterAuthPool;
+}
+
 /**
  * Better Auth + Existing Nítòsí PostgreSQL Identity Bridge.
  *
- * When DATABASE_URL is configured (Supabase PostgreSQL), Better Auth mounts on `/api/better-auth/*`
- * using the shared PostgreSQL connection and existing Google OAuth credentials.
+ * When DATABASE_URL is configured (Supabase PostgreSQL), Better Auth mounts synchronously
+ * on `/api/better-auth/*` using the shared PostgreSQL connection and existing Google OAuth credentials.
  * In local PGlite dev mode without DATABASE_URL, we expose an equivalent Better-Auth-compatible
  * token & OAuth bridge backed by PGlite `users` + `oauth_accounts` + `user_sessions` so the
  * Expo mobile client (`better-auth/expo`) works identically without creating duplicate users.
@@ -20,50 +45,39 @@ import type { AuthUser } from '../../shared/types';
 export function mountBetterAuthBridge(app: Express): void {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   const secret = getRequiredSessionSecret();
-  const baseURL = process.env.BETTER_AUTH_URL?.trim() || process.env.APP_URL?.trim() || 'http://localhost:3000';
+  const baseURL = process.env.BETTER_AUTH_URL?.trim() || getAppBaseUrl() || 'http://localhost:3000';
+  const trustedOrigins = Array.from(new Set(['nitosi-rider://', baseURL, ...getAllowedCorsOrigins()]));
 
   if (databaseUrl) {
     try {
-      // Dynamic pg Pool only when DATABASE_URL is explicitly configured
-      import('pg')
-        .then(({ Pool }) => {
-          const pool = new Pool({
-            connectionString: databaseUrl,
-            ssl: databaseUrl.includes('localhost') ? undefined : { rejectUnauthorized: false },
-          });
-          const auth = betterAuth({
-            database: pool,
-            secret,
-            baseURL,
-            basePath: '/api/better-auth',
-            emailAndPassword: {
-              enabled: true,
-              autoSignIn: true,
-            },
-            socialProviders:
-              process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()
-                ? {
-                    google: {
-                      clientId: process.env.GOOGLE_CLIENT_ID.trim(),
-                      clientSecret: process.env.GOOGLE_CLIENT_SECRET.trim(),
-                    },
-                  }
-                : undefined,
-            trustedOrigins: ['nitosi-rider://', baseURL],
-          });
+      const pool = getBetterAuthPool(databaseUrl);
+      const auth = betterAuth({
+        database: pool,
+        secret,
+        baseURL,
+        basePath: '/api/better-auth',
+        emailAndPassword: {
+          enabled: true,
+          autoSignIn: true,
+        },
+        socialProviders:
+          process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()
+            ? {
+                google: {
+                  clientId: process.env.GOOGLE_CLIENT_ID.trim(),
+                  clientSecret: process.env.GOOGLE_CLIENT_SECRET.trim(),
+                },
+              }
+            : undefined,
+        trustedOrigins,
+      });
 
-          app.all('/api/better-auth/*', toNodeHandler(auth));
-          emitStructuredLog('info', 'better_auth_mounted', {
-            mode: 'postgres',
-            basePath: '/api/better-auth',
-            environment: getAppEnvironment(),
-          });
-        })
-        .catch((err) => {
-          emitStructuredLog('warn', 'better_auth_pg_init_skipped', {
-            message: err instanceof Error ? err.message : String(err),
-          });
-        });
+      app.all('/api/better-auth/*', toNodeHandler(auth));
+      emitStructuredLog('info', 'better_auth_mounted', {
+        mode: 'postgres',
+        basePath: '/api/better-auth',
+        environment: getAppEnvironment(),
+      });
     } catch (err) {
       emitStructuredLog('warn', 'better_auth_mount_warning', {
         message: err instanceof Error ? err.message : String(err),
