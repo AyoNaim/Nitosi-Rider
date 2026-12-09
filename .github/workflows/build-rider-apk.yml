@@ -92,7 +92,14 @@ jobs:
 
       - name: Verify ExpoAssetPackage was compiled into ExpoModulesPackageList
         run: |
-          grep -rnq "expo.modules.asset.AssetPackage" android/app/build/generated/expo/
+          PKG_LIST=$(find android node_modules/expo/android -name "ExpoModulesPackageList.java" 2>/dev/null | head -n 1)
+          if [ -z "$PKG_LIST" ]; then
+            echo "ExpoModulesPackageList.java was not generated in android or node_modules/expo/android" >&2
+            exit 1
+          fi
+          echo "Found ExpoModulesPackageList at: $PKG_LIST"
+          grep -qn "expo.modules.asset.AssetPackage" "$PKG_LIST"
+          grep -n "AssetPackage" "$PKG_LIST"
 
       - name: Report APK sizes
         run: |
