@@ -5,7 +5,7 @@ import type http from 'node:http';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { assertSeedAllowed, getDemoDataConfig, isDemoDataEnabled } from '../src/server/config/demoConfig';
 import { createApiApp } from '../src/server/app';
-import { closeDb, setTestDb } from '../src/server/db/client';
+import { closeDb, setTestDb, type DbExecutor } from '../src/server/db/client';
 import { runMigrations } from '../src/server/db/migrations';
 import { createLocalDevPgExecutor } from '../src/server/db/localDevPg';
 import { seedInitialData } from '../src/server/db/seed';
@@ -462,5 +462,183 @@ describe('Centralized ENABLE_DEMO_DATA Isolation, Claim Console & Serverless Sta
     const supavisorErr = Object.assign(new Error('MaxClientsInSessionMode: max clients reached'), { code: 'XX000' });
     expect(isDatabaseConnectivityError(supavisorErr)).toBe(true);
     expect(extractSafeErrorCode(supavisorErr)).toBe('XX000');
+  });
+
+  it('8. Upgrades legacy pre-existing tables missing newer columns without 42703 undefined_column errors and reports safe migration diagnostics', async () => {
+    const { PGlite } = await import('@electric-sql/pglite');
+    const { pg_trgm } = await import('@electric-sql/pglite/contrib/pg_trgm');
+    const { MigrationExecutionError } = await import('../src/server/db/migrations');
+    const { extractSafeErrorCode, extractSafeSchemaErrorHint } = await import('../src/server/middleware/errorHandler');
+
+    const legacyPg = await PGlite.create({
+      extensions: { pg_trgm },
+    });
+
+    try {
+      // Simulate an older Supabase database missing newer columns (phone_normalized, is_demo, idempotency_key, request_id, etc.)
+      await legacyPg.exec(`
+        CREATE TABLE users (
+          id TEXT PRIMARY KEY,
+          email TEXT,
+          password_hash TEXT,
+          full_name TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          role TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE user_sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE organisations (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          slug TEXT NOT NULL UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE organisation_memberships (
+          id TEXT PRIMARY KEY,
+          organisation_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE businesses (
+          id TEXT PRIMARY KEY,
+          organisation_id TEXT NOT NULL,
+          slug TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL,
+          category_label TEXT NOT NULL,
+          tagline TEXT NOT NULL,
+          description TEXT NOT NULL,
+          verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+          area TEXT NOT NULL,
+          address TEXT NOT NULL,
+          latitude DOUBLE PRECISION NOT NULL,
+          longitude DOUBLE PRECISION NOT NULL,
+          phone TEXT NOT NULL,
+          email TEXT NOT NULL,
+          hero_image_url TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE orders (
+          id TEXT PRIMARY KEY,
+          order_number TEXT NOT NULL UNIQUE,
+          customer_id TEXT NOT NULL,
+          business_id TEXT NOT NULL,
+          fulfilment_method TEXT NOT NULL,
+          delivery_area TEXT NOT NULL,
+          delivery_address TEXT NOT NULL,
+          subtotal_kobo INTEGER NOT NULL,
+          delivery_fee_kobo INTEGER NOT NULL,
+          service_fee_kobo INTEGER NOT NULL,
+          total_kobo INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          payment_status TEXT NOT NULL DEFAULT 'PENDING',
+          payment_provider TEXT NOT NULL,
+          payment_reference TEXT NOT NULL UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE delivery_partners (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          zone TEXT NOT NULL,
+          is_active BOOLEAN NOT NULL DEFAULT TRUE
+        );
+        CREATE TABLE delivery_requests (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL UNIQUE,
+          partner_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE payments (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL UNIQUE,
+          provider TEXT NOT NULL,
+          reference TEXT NOT NULL UNIQUE,
+          amount_kobo INTEGER NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE payment_webhook_events (
+          id TEXT PRIMARY KEY,
+          provider TEXT NOT NULL,
+          event_id TEXT NOT NULL UNIQUE,
+          payload_json JSONB NOT NULL
+        );
+        CREATE TABLE audit_logs (
+          id TEXT PRIMARY KEY,
+          event_id TEXT NOT NULL UNIQUE,
+          actor_id TEXT NOT NULL,
+          actor_email TEXT NOT NULL,
+          actor_role TEXT NOT NULL,
+          action TEXT NOT NULL,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          details TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      const legacyExecutor: DbExecutor = {
+        async query<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params: unknown[] = []) {
+          const res = await legacyPg.query<T>(sql, params);
+          return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+        },
+        async queryOne<T extends Record<string, unknown> = Record<string, unknown>>(
+          sql: string,
+          params: unknown[] = [],
+        ) {
+          const res = await legacyPg.query<T>(sql, params);
+          return res.rows[0];
+        },
+        async execute(sql: string, params: unknown[] = []) {
+          const res = await legacyPg.query(sql, params);
+          return { rowCount: res.affectedRows ?? 0 };
+        },
+        async exec(sql: string) {
+          await legacyPg.exec(sql);
+        },
+        async withTransaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+          return fn(legacyExecutor);
+        },
+      };
+
+      const result = await runMigrations(legacyExecutor);
+      expect(result.applied).toContain('001_initial_nitosi_postgres');
+      expect(result.applied).toContain('005_schema_column_reconciliation');
+
+      // Re-checking when 001-003 were pre-marked should also reconcile cleanly via 004 + 005
+      const userCols = await legacyExecutor.query<{ column_name: string }>(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'users'",
+      );
+      const colNames = new Set(userCols.rows.map((r) => r.column_name));
+      expect(colNames.has('phone_normalized')).toBe(true);
+      expect(colNames.has('is_ussd_guest')).toBe(true);
+      expect(colNames.has('is_suspended')).toBe(true);
+      expect(colNames.has('is_demo')).toBe(true);
+
+      const bizCols = await legacyExecutor.query<{ column_name: string }>(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'businesses'",
+      );
+      expect(bizCols.rows.some((r) => r.column_name === 'is_demo')).toBe(true);
+
+      const migErr = new MigrationExecutionError(
+        '004_demo_record_isolation',
+        Object.assign(new Error('column "is_demo" of relation "businesses" does not exist'), { code: '42703' }),
+      );
+      expect(migErr.migrationId).toBe('004_demo_record_isolation');
+      expect(extractSafeErrorCode(migErr)).toBe('42703');
+      expect(extractSafeSchemaErrorHint(migErr)).toBe('column "is_demo" of relation "businesses" does not exist');
+    } finally {
+      await legacyPg.close();
+    }
   });
 });

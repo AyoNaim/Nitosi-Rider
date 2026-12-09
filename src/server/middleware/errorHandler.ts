@@ -52,8 +52,8 @@ export function asyncHandler(
 }
 
 export function extractSafeErrorCode(err: unknown, depth = 0): string | undefined {
-  if (!err || typeof err !== 'object' || depth > 3) return undefined;
-  const e = err as { code?: unknown; cause?: unknown; errors?: unknown[] };
+  if (!err || typeof err !== 'object' || depth > 4) return undefined;
+  const e = err as { code?: unknown; cause?: unknown; causeErr?: unknown; errors?: unknown[] };
   if (typeof e.code === 'string' && e.code.trim()) {
     return e.code.trim();
   }
@@ -64,14 +64,56 @@ export function extractSafeErrorCode(err: unknown, depth = 0): string | undefine
     }
   }
   if (e.cause) {
-    return extractSafeErrorCode(e.cause, depth + 1);
+    const code = extractSafeErrorCode(e.cause, depth + 1);
+    if (code) return code;
+  }
+  if (e.causeErr) {
+    const code = extractSafeErrorCode(e.causeErr, depth + 1);
+    if (code) return code;
+  }
+  return undefined;
+}
+
+export function extractSafeSchemaErrorHint(err: unknown, depth = 0): string | undefined {
+  if (!err || typeof err !== 'object' || depth > 4) return undefined;
+  const e = err as {
+    schemaHint?: unknown;
+    message?: unknown;
+    cause?: unknown;
+    causeErr?: unknown;
+    errors?: unknown[];
+  };
+  if (typeof e.schemaHint === 'string' && e.schemaHint.trim()) {
+    return e.schemaHint.trim();
+  }
+  if (typeof e.message === 'string') {
+    const match = e.message.match(
+      /(?:column\s+"?[a-zA-Z0-9_.]+"?(?:\s+of\s+relation\s+"?[a-zA-Z0-9_.]+"?)?\s+does\s+not\s+exist|relation\s+"?[a-zA-Z0-9_.]+"?\s+does\s+not\s+exist)/i,
+    );
+    if (match) {
+      return match[0];
+    }
+  }
+  if (e.causeErr) {
+    const hint = extractSafeSchemaErrorHint(e.causeErr, depth + 1);
+    if (hint) return hint;
+  }
+  if (e.cause) {
+    const hint = extractSafeSchemaErrorHint(e.cause, depth + 1);
+    if (hint) return hint;
+  }
+  if (Array.isArray(e.errors)) {
+    for (const inner of e.errors) {
+      const hint = extractSafeSchemaErrorHint(inner, depth + 1);
+      if (hint) return hint;
+    }
   }
   return undefined;
 }
 
 export function isDatabaseConnectivityError(err: unknown, depth = 0): boolean {
-  if (!err || typeof err !== 'object' || depth > 3) return false;
-  const e = err as { code?: string; message?: string; errors?: unknown[]; cause?: unknown };
+  if (!err || typeof err !== 'object' || depth > 4) return false;
+  const e = err as { code?: string; message?: string; errors?: unknown[]; cause?: unknown; causeErr?: unknown };
   const pgConnectivityCodes = new Set([
     'ECONNREFUSED',
     'ENOTFOUND',
@@ -102,6 +144,9 @@ export function isDatabaseConnectivityError(err: unknown, depth = 0): boolean {
     return true;
   }
   if (e.cause && isDatabaseConnectivityError(e.cause, depth + 1)) {
+    return true;
+  }
+  if (e.causeErr && isDatabaseConnectivityError(e.causeErr, depth + 1)) {
     return true;
   }
 

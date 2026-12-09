@@ -2,8 +2,12 @@ import 'dotenv/config';
 import type { Request, Response } from 'express';
 import { getDemoDataConfig } from './config/demoConfig';
 import { EnvConfigurationError, getAppEnvironment, isProductionLikeRuntime, validateServerEnv } from './config/env';
-import { ensureOptionalPostGisSpatialIndex, runMigrations } from './db/migrations';
-import { extractSafeErrorCode, isDatabaseConnectivityError } from './middleware/errorHandler';
+import { ensureOptionalPostGisSpatialIndex, MigrationExecutionError, runMigrations } from './db/migrations';
+import {
+  extractSafeErrorCode,
+  extractSafeSchemaErrorHint,
+  isDatabaseConnectivityError,
+} from './middleware/errorHandler';
 import { emitStructuredLog, getRequestId } from './middleware/requestLogger';
 import { logGoogleOAuthStartupDiagnostics } from './services/googleAuthService';
 import { createApiApp } from './app';
@@ -148,6 +152,8 @@ export default async function handler(req: Request, res: Response) {
     const isConfigErr = rootErr instanceof EnvConfigurationError;
     const isDbErr = isDatabaseConnectivityError(rootErr);
     const reasonCode = extractSafeErrorCode(rootErr);
+    const migrationId = rootErr instanceof MigrationExecutionError ? rootErr.migrationId : undefined;
+    const schemaHint = extractSafeSchemaErrorHint(rootErr);
     const statusCode = isDbErr ? 503 : 500;
     const errorCode = isConfigErr
       ? rootErr.code
@@ -162,6 +168,8 @@ export default async function handler(req: Request, res: Response) {
       method: req.method,
       errorCategory: errorCode,
       reasonCode,
+      ...(migrationId ? { migrationId } : {}),
+      ...(schemaHint ? { schemaHint } : {}),
       durationMs: Date.now() - startedAt,
       message: rootErr instanceof Error ? rootErr.message : String(rootErr),
     });
@@ -172,6 +180,8 @@ export default async function handler(req: Request, res: Response) {
           code: errorCode,
           stage,
           ...(reasonCode ? { reasonCode } : {}),
+          ...(migrationId ? { migrationId } : {}),
+          ...(schemaHint ? { schemaHint } : {}),
           message: isConfigErr
             ? rootErr.message
             : isDbErr

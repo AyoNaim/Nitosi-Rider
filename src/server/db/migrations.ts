@@ -1,10 +1,33 @@
 import { getDb, getDirectDb, type DbExecutor } from './client';
-import { extractSafeErrorCode, isDatabaseConnectivityError } from '../middleware/errorHandler';
+import {
+  extractSafeErrorCode,
+  extractSafeSchemaErrorHint,
+  isDatabaseConnectivityError,
+} from '../middleware/errorHandler';
 import { emitStructuredLog } from '../middleware/requestLogger';
 
 export interface PostgresMigration {
   id: string;
   sql: string;
+}
+
+export class MigrationExecutionError extends Error {
+  readonly migrationId: string;
+  readonly code?: string;
+  readonly schemaHint?: string;
+  readonly causeErr: unknown;
+
+  constructor(migrationId: string, causeErr: unknown) {
+    const code = extractSafeErrorCode(causeErr);
+    const schemaHint = extractSafeSchemaErrorHint(causeErr);
+    super(
+      `Migration ${migrationId} failed${code ? ` (${code})` : ''}${schemaHint ? `: ${schemaHint}` : ''}`,
+    );
+    this.migrationId = migrationId;
+    this.code = code;
+    this.schemaHint = schemaHint;
+    this.causeErr = causeErr;
+  }
 }
 
 /**
@@ -38,6 +61,22 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_normalized TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_ussd_guest BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS saved_address TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_sms BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_email BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower
   ON users (LOWER(email))
   WHERE email IS NOT NULL;
@@ -54,6 +93,12 @@ CREATE TABLE IF NOT EXISTS user_sessions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active
   ON user_sessions (user_id, revoked_at, expires_at);
 
@@ -64,6 +109,10 @@ CREATE TABLE IF NOT EXISTS organisations (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE organisations ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE organisations ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE organisations ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE TABLE IF NOT EXISTS organisation_memberships (
   id TEXT PRIMARY KEY,
   organisation_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
@@ -72,6 +121,11 @@ CREATE TABLE IF NOT EXISTS organisation_memberships (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (organisation_id, user_id)
 );
+
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS organisation_id TEXT;
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'MERCHANT_STAFF';
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_org_memberships_user_unique
   ON organisation_memberships (user_id);
@@ -106,6 +160,31 @@ CREATE TABLE IF NOT EXISTS businesses (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS organisation_id TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'LOCAL_BUSINESS';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS category_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS tagline TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS pcn_license_ref TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS superintendent_pharmacist TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS address TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS landmark TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 7.771;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 4.556;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hero_image_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hours_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS average_response_minutes INTEGER;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_businesses_type_area ON businesses (type, area);
 CREATE INDEX IF NOT EXISTS idx_businesses_org ON businesses (organisation_id);
@@ -148,6 +227,11 @@ CREATE TABLE IF NOT EXISTS business_verifications (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ;
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_business_verifications_biz
   ON business_verifications (business_id, reviewed_at DESC, submitted_at DESC, created_at DESC);
 
@@ -162,6 +246,9 @@ CREATE TABLE IF NOT EXISTS business_verification_photos (
   uploaded_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS verification_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_verification_photos_biz
   ON business_verification_photos (business_id, verification_id);
@@ -206,6 +293,26 @@ CREATE TABLE IF NOT EXISTS pharmacy_products (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS brand TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS generic_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS strength_or_pack TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS requires_pharmacist_review BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS requires_prescription BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS regulatory_classification TEXT NOT NULL DEFAULT 'NOT_APPROVED';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS listing_status TEXT NOT NULL DEFAULT 'PENDING_ADMIN_APPROVAL';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS availability_confidence TEXT NOT NULL DEFAULT 'UNVERIFIED';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS indicative_price_kobo INTEGER;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS stock_quantity INTEGER NOT NULL DEFAULT 15;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS last_confirmed_at TIMESTAMPTZ;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_pharmacy_products_biz ON pharmacy_products (business_id);
 CREATE INDEX IF NOT EXISTS idx_pharmacy_products_fts ON pharmacy_products USING GIN (
   to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(brand, '') || ' ' || coalesce(generic_name, '') || ' ' || coalesce(category, ''))
@@ -230,6 +337,10 @@ CREATE TABLE IF NOT EXISTS availability_enquiries (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE availability_enquiries ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE availability_enquiries ADD COLUMN IF NOT EXISTS customer_id TEXT;
+ALTER TABLE availability_enquiries ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
 
 CREATE INDEX IF NOT EXISTS idx_enquiries_biz_status ON availability_enquiries (business_id, status);
 CREATE INDEX IF NOT EXISTS idx_enquiries_customer ON availability_enquiries (customer_id);
@@ -262,6 +373,17 @@ CREATE TABLE IF NOT EXISTS menu_items (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS menu_category TEXT NOT NULL DEFAULT '';
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS prep_time_minutes INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS is_available BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS dietary_note TEXT;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_menu_items_biz ON menu_items (business_id);
 CREATE INDEX IF NOT EXISTS idx_menu_items_fts ON menu_items USING GIN (
@@ -315,6 +437,24 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_number TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_category TEXT NOT NULL DEFAULT 'RESTAURANT';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS requires_pharmacist_confirmation BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS requires_prescription_validation BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS prescription_reference TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS prescription_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reference TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_channel TEXT NOT NULL DEFAULT 'WEB';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS ussd_session_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_orders_biz_status ON orders (business_id, status);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders (customer_id);
@@ -401,6 +541,10 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, is_read);
 
 CREATE TABLE IF NOT EXISTS support_tickets (
@@ -432,6 +576,13 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS actor_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT 'SUCCESS';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs (action, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs (actor_id, created_at DESC);
@@ -455,6 +606,9 @@ CREATE TABLE IF NOT EXISTS background_jobs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE background_jobs ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE background_jobs ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_run ON background_jobs (status, run_at);
 
@@ -593,6 +747,8 @@ ALTER TABLE ussd_callback_events ENABLE ROW LEVEL SECURITY;
 `;
 
 export const PAYMENT_INTEGRITY_MIGRATION_SQL = `
+ALTER TABLE payment_webhook_events ADD COLUMN IF NOT EXISTS reference TEXT NOT NULL DEFAULT '';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
 ALTER TABLE payments
   ADD COLUMN IF NOT EXISTS payment_mode TEXT NOT NULL DEFAULT 'LIVE'
     CHECK (payment_mode IN ('LIVE', 'SANDBOX')),
@@ -666,6 +822,35 @@ CREATE TABLE IF NOT EXISTS rider_profiles (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS residential_address TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operating_area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_type TEXT NOT NULL DEFAULT 'MOTORCYCLE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS plate_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_model TEXT NOT NULL DEFAULT 'Bajaj Boxer BM150';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS emergency_contact_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS emergency_contact_phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'NOT_SUBMITTED';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS availability_status TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operational_state TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS location_permission_granted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS approved_by TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS suspension_reason TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS idle_since_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS completed_deliveries_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS declined_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS expired_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_profiles_status
   ON rider_profiles (verification_status, availability_status, operating_area);
 
@@ -727,6 +912,8 @@ CREATE TABLE IF NOT EXISTS rider_location_history (
 CREATE INDEX IF NOT EXISTS idx_rider_location_history_rider_time
   ON rider_location_history (rider_id, received_at DESC);
 
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS partner_id TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'REQUESTED';
 ALTER TABLE delivery_requests ALTER COLUMN partner_id DROP NOT NULL;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS rider_id TEXT REFERENCES rider_profiles(id) ON DELETE SET NULL;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
@@ -757,6 +944,14 @@ CREATE TABLE IF NOT EXISTS dispatch_cycles (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'SEARCHING';
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS next_wave_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS candidates_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_dispatch_cycles_active
   ON dispatch_cycles (status, next_wave_at);
 
@@ -781,6 +976,11 @@ CREATE TABLE IF NOT EXISTS delivery_offers (
   declined_at TIMESTAMPTZ
 );
 
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_delivery_offers_rider_status
   ON delivery_offers (rider_id, status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_delivery_offers_order_status
@@ -799,6 +999,9 @@ CREATE TABLE IF NOT EXISTS dispatch_audit_events (
   details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_audit_order
   ON dispatch_audit_events (order_id, created_at DESC);
@@ -827,6 +1030,15 @@ CREATE TABLE IF NOT EXISTS emergency_incidents (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'OPEN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_dispatch_triggered BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_offer_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_emergency_incidents_status
   ON emergency_incidents (status, created_at DESC);
 
@@ -842,11 +1054,22 @@ ALTER TABLE emergency_incidents ENABLE ROW LEVEL SECURITY;
 `;
 
 export const DEMO_ISOLATION_MIGRATION_SQL = `
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS slug TEXT;
 ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'NOT_SUBMITTED';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS availability_status TEXT NOT NULL DEFAULT 'OFFLINE';
 ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_number TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reference TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS order_id TEXT;
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS order_id TEXT;
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_users_is_demo ON users (is_demo);
@@ -902,6 +1125,56 @@ WHERE rider_id IN (SELECT id FROM rider_profiles WHERE is_demo = TRUE)
    OR order_id IN (SELECT id FROM orders WHERE is_demo = TRUE);
 `;
 
+export const SCHEMA_COLUMN_RECONCILIATION_SQL = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_normalized TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_ussd_guest BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS saved_address TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_sms BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_email BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hours_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS average_response_minutes INTEGER;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS pcn_license_ref TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS superintendent_pharmacist TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS landmark TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_category TEXT NOT NULL DEFAULT 'RESTAURANT';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_channel TEXT NOT NULL DEFAULT 'WEB';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS ussd_session_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT 'SUCCESS';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operational_state TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS location_permission_granted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS idle_since_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS completed_deliveries_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS declined_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS expired_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+`;
+
 export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '001_initial_nitosi_postgres',
@@ -918,6 +1191,10 @@ export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '004_demo_record_isolation',
     sql: DEMO_ISOLATION_MIGRATION_SQL,
+  },
+  {
+    id: '005_schema_column_reconciliation',
+    sql: SCHEMA_COLUMN_RECONCILIATION_SQL,
   },
 ];
 
@@ -1013,13 +1290,20 @@ async function runMigrationsOnExecutor(db: DbExecutor): Promise<{ applied: strin
         continue;
       }
 
-      await tx.withTransaction(async (savepointTx) => {
-        await savepointTx.exec(migration.sql);
-        await savepointTx.execute(
-          'INSERT INTO schema_migrations (id, applied_at) VALUES ($1, NOW()) ON CONFLICT (id) DO NOTHING',
-          [migration.id],
-        );
-      });
+      try {
+        await tx.withTransaction(async (savepointTx) => {
+          await savepointTx.exec(migration.sql);
+          await savepointTx.execute(
+            'INSERT INTO schema_migrations (id, applied_at) VALUES ($1, NOW()) ON CONFLICT (id) DO NOTHING',
+            [migration.id],
+          );
+        });
+      } catch (migrationErr) {
+        if (isDatabaseConnectivityError(migrationErr)) {
+          throw migrationErr;
+        }
+        throw new MigrationExecutionError(migration.id, migrationErr);
+      }
       applied.push(migration.id);
     }
 
