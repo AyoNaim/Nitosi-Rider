@@ -16,6 +16,7 @@ import {
 import { rateLimit } from '../middleware/rateLimit';
 import { asyncHandler, ConflictError, ForbiddenError, UnauthorizedError } from '../middleware/errorHandler';
 import { emitStructuredLog } from '../middleware/requestLogger';
+import { isDemoDataEnabled } from '../config/demoConfig';
 import {
   createSupportTicketSchema,
   loginSchema,
@@ -295,13 +296,27 @@ authRouter.post(
 
 authRouter.get(
   '/admin/status',
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const startedAt = Date.now();
     const db = getDb();
     const countRow = await db.queryOne<{ c: number }>("SELECT COUNT(*)::int AS c FROM users WHERE role = 'ADMIN'");
+    const hasClaimedAdmin = toInt(countRow?.c ?? 0) > 0;
     const passcodeConfigured = Boolean(process.env.NITOSI_ADMIN_PASSCODE?.trim());
-    res.json({
-      hasClaimedAdmin: toInt(countRow?.c ?? 0) > 0,
+    const demoDataEnabled = isDemoDataEnabled();
+
+    emitStructuredLog('info', 'admin_status_checked', {
+      requestId: req.requestId,
+      route: '/api/auth/admin/status',
+      hasClaimedAdmin,
       passcodeConfigured,
+      demoDataEnabled,
+      durationMs: Date.now() - startedAt,
+    });
+
+    res.json({
+      hasClaimedAdmin,
+      passcodeConfigured,
+      demoDataEnabled,
     });
   }),
 );
@@ -316,15 +331,30 @@ authRouter.post(
   '/admin/claim',
   authLimiter,
   asyncHandler(async (req, res) => {
+    const startedAt = Date.now();
     rejectIfAuthenticated(req, 'sign into operations admin');
     const input = adminClaimOrLoginSchema.parse(req.body);
     const normalizedEmail = input.email.toLowerCase();
     const envPasscode = process.env.NITOSI_ADMIN_PASSCODE?.trim();
+    const claimMode = envPasscode ? 'passcode' : 'password';
+
+    emitStructuredLog('info', 'admin_claim_attempt', {
+      requestId: req.requestId,
+      route: '/api/auth/admin/claim',
+      claimMode,
+    });
 
     if (envPasscode) {
       const passBuf = Buffer.from(input.password, 'utf8');
       const envBuf = Buffer.from(envPasscode, 'utf8');
       if (passBuf.length !== envBuf.length || !crypto.timingSafeEqual(passBuf, envBuf)) {
+        emitStructuredLog('warn', 'admin_claim_failed', {
+          requestId: req.requestId,
+          route: '/api/auth/admin/claim',
+          claimMode,
+          errorCategory: 'INVALID_PASSCODE',
+          durationMs: Date.now() - startedAt,
+        });
         await recordAuditLogSafe({
           actorEmail: normalizedEmail,
           actorRole: 'ADMIN',
@@ -381,6 +411,13 @@ authRouter.post(
         requestId: req.requestId,
         details: 'Operations console sign-in via passcode',
       });
+      emitStructuredLog('info', 'admin_claim_succeeded', {
+        requestId: req.requestId,
+        route: '/api/auth/admin/claim',
+        claimMode,
+        userId: user.id,
+        durationMs: Date.now() - startedAt,
+      });
       res.json({ token, user });
       return;
     }
@@ -407,6 +444,14 @@ authRouter.post(
         );
 
         if (!matchedAdmin || !matchedAdmin.password_hash || !verifyPassword(input.password, matchedAdmin.password_hash)) {
+          emitStructuredLog('warn', 'admin_claim_failed', {
+            requestId: req.requestId,
+            route: '/api/auth/admin/claim',
+            claimMode,
+            existingAdmin: true,
+            errorCategory: 'INVALID_ADMIN_CREDENTIALS',
+            durationMs: Date.now() - startedAt,
+          });
           throw new UnauthorizedError('Operations console already claimed. Sign in with the claimed administrator credentials.');
         }
         if (toBool(matchedAdmin.is_suspended)) {
@@ -454,6 +499,13 @@ authRouter.post(
       outcome: 'SUCCESS',
       requestId: req.requestId,
       details: 'Operations administrator sign-in succeeded',
+    });
+    emitStructuredLog('info', 'admin_claim_succeeded', {
+      requestId: req.requestId,
+      route: '/api/auth/admin/claim',
+      claimMode,
+      userId: user.id,
+      durationMs: Date.now() - startedAt,
     });
     res.json({ token, user });
   }),

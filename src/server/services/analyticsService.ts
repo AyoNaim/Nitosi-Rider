@@ -44,13 +44,25 @@ export async function getAnalyticsSummary(): Promise<{
   const searches = await db.queryOne<{ c: number | string }>(
     "SELECT COUNT(*)::int AS c FROM analytics_events WHERE event_name = 'universal_search'",
   );
-  const enquiries = await db.queryOne<{ c: number | string }>('SELECT COUNT(*)::int AS c FROM availability_enquiries');
-  const confirmed = await db.queryOne<{ c: number | string }>(
-    "SELECT COUNT(*)::int AS c FROM availability_enquiries WHERE status = 'CONFIRMED_AVAILABLE'",
+  const enquiries = await db.queryOne<{ c: number | string }>(
+    `SELECT COUNT(*)::int AS c
+     FROM availability_enquiries e
+     JOIN businesses b ON b.id = e.business_id
+     JOIN users u ON u.id = e.customer_id
+     WHERE b.is_demo = FALSE AND u.is_demo = FALSE`,
   );
-  const orders = await db.queryOne<{ c: number | string }>('SELECT COUNT(*)::int AS c FROM orders');
+  const confirmed = await db.queryOne<{ c: number | string }>(
+    `SELECT COUNT(*)::int AS c
+     FROM availability_enquiries e
+     JOIN businesses b ON b.id = e.business_id
+     JOIN users u ON u.id = e.customer_id
+     WHERE e.status = 'CONFIRMED_AVAILABLE' AND b.is_demo = FALSE AND u.is_demo = FALSE`,
+  );
+  const orders = await db.queryOne<{ c: number | string }>(
+    'SELECT COUNT(*)::int AS c FROM orders WHERE is_demo = FALSE',
+  );
   const paid = await db.queryOne<{ c: number | string }>(
-    "SELECT COUNT(*)::int AS c FROM orders WHERE payment_status = 'PAID'",
+    "SELECT COUNT(*)::int AS c FROM orders WHERE payment_status = 'PAID' AND is_demo = FALSE",
   );
 
   return {

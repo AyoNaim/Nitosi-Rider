@@ -1,5 +1,6 @@
 import express, { Router } from 'express';
-import { getAppEnvironment } from '../config/env';
+import { isDemoDataEnabled } from '../config/demoConfig';
+import { isProductionLikeRuntime } from '../config/env';
 import { rateLimit } from '../middleware/rateLimit';
 import {
   formatAfricasTalkingResponse,
@@ -40,11 +41,14 @@ ussdRouter.post('/callback', ussdLimiter, async (req, res) => {
 });
 
 // Non-production local simulator helper using the exact same USSD engine
-if (getAppEnvironment() !== 'production') {
+if (!isProductionLikeRuntime()) {
   ussdRouter.post(
     '/sandbox-simulate',
     ussdLimiter,
     asyncHandler(async (req, res) => {
+      if (isProductionLikeRuntime() || !isDemoDataEnabled()) {
+        throw new ForbiddenError('USSD sandbox simulator is disabled unless ENABLE_DEMO_DATA=true outside production.');
+      }
       const parsed = parseAfricasTalkingCallback((req.body || {}) as Record<string, unknown>);
       const result = await handleUssdCallback(parsed);
       res.json({

@@ -1,3 +1,4 @@
+import { isDemoDataEnabled } from '../config/demoConfig';
 import { getDb, toBool, toInt, toIso, toIsoOrNull, toNum } from '../db/client';
 import { AppError } from '../middleware/errorHandler';
 import type {
@@ -104,10 +105,7 @@ function mapBusinessRow(row: Record<string, unknown>, hoursMap: Map<string, Busi
 }
 
 export function isDemoDiscoveryVisible(): boolean {
-  const showFlag = process.env.NITOSI_SHOW_DEMO?.trim().toLowerCase();
-  if (showFlag === 'true') return true;
-  if (showFlag === 'false') return false;
-  return process.env.NODE_ENV !== 'production';
+  return isDemoDataEnabled();
 }
 
 export function mapPharmacyProductRow(
@@ -302,7 +300,7 @@ export async function listBusinesses(filters?: {
   } else if (!filters?.includeSuspended) {
     clauses.push("verification_status != 'SUSPENDED'");
   }
-  if (!filters?.includeDemo && !isDemoDiscoveryVisible()) {
+  if (!isDemoDataEnabled() || filters?.includeDemo === false) {
     clauses.push('is_demo = FALSE');
   }
   if (filters?.type) {

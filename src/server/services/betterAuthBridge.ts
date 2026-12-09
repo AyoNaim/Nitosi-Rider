@@ -12,6 +12,7 @@ import {
   isServerlessRuntime,
 } from '../config/env';
 import { getDb, withTransaction } from '../db/client';
+import { asyncHandler } from '../middleware/errorHandler';
 import { emitStructuredLog } from '../middleware/requestLogger';
 import { loadAuthUserById, signAuthToken } from '../middleware/auth';
 import type { AuthUser } from '../../shared/types';
@@ -72,7 +73,10 @@ export function mountBetterAuthBridge(app: Express): void {
         trustedOrigins,
       });
 
-      app.all('/api/better-auth/*', toNodeHandler(auth));
+      const nodeHandler = toNodeHandler(auth);
+      app.all('/api/better-auth/*', (req, res, next) => {
+        Promise.resolve(nodeHandler(req, res)).catch(next);
+      });
       emitStructuredLog('info', 'better_auth_mounted', {
         mode: 'postgres',
         basePath: '/api/better-auth',
@@ -87,35 +91,38 @@ export function mountBetterAuthBridge(app: Express): void {
 
   // Unified mobile Better-Auth session / Google identity linking check endpoint:
   // ensures an existing user (e.g. Google sign-in) is never duplicated across customer & rider tables.
-  app.get('/api/better-auth/session-bridge', async (req, res) => {
-    if (!req.authUser) {
-      res.status(401).json({ session: null, user: null });
-      return;
-    }
-    const db = getDb();
-    const rider = await db.queryOne<{
-      id: string;
-      verification_status: string;
-      availability_status: string;
-    }>(
-      'SELECT id, verification_status, availability_status FROM rider_profiles WHERE user_id = $1 LIMIT 1',
-      [req.authUser.id],
-    );
-    res.json({
-      session: {
-        id: req.authSessionId,
-        userId: req.authUser.id,
-      },
-      user: req.authUser,
-      riderProfile: rider
-        ? {
-            id: rider.id,
-            verificationStatus: rider.verification_status,
-            availabilityStatus: rider.availability_status,
-          }
-        : null,
-    });
-  });
+  app.get(
+    '/api/better-auth/session-bridge',
+    asyncHandler(async (req, res) => {
+      if (!req.authUser) {
+        res.status(401).json({ session: null, user: null });
+        return;
+      }
+      const db = getDb();
+      const rider = await db.queryOne<{
+        id: string;
+        verification_status: string;
+        availability_status: string;
+      }>(
+        'SELECT id, verification_status, availability_status FROM rider_profiles WHERE user_id = $1 LIMIT 1',
+        [req.authUser.id],
+      );
+      res.json({
+        session: {
+          id: req.authSessionId,
+          userId: req.authUser.id,
+        },
+        user: req.authUser,
+        riderProfile: rider
+          ? {
+              id: rider.id,
+              verificationStatus: rider.verification_status,
+              availabilityStatus: rider.availability_status,
+            }
+          : null,
+      });
+    }),
+  );
 }
 
 /**

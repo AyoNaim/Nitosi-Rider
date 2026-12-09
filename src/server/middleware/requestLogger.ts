@@ -83,6 +83,11 @@ export function getRequestId(req?: Request): string {
   return crypto.randomUUID();
 }
 
+export function shouldLogRequest(routePath: string, statusCode: number): boolean {
+  if (statusCode >= 400) return true;
+  return routePath === '/api' || routePath.startsWith('/api/');
+}
+
 export function requestLogger(req: Request, res: Response, next: NextFunction): void {
   const startNs = process.hrtime.bigint();
   const requestId = getRequestId(req);
@@ -93,6 +98,11 @@ export function requestLogger(req: Request, res: Response, next: NextFunction): 
     const durationMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
     const statusCode = res.statusCode;
     const routePath = req.route?.path ? `${req.baseUrl || ''}${req.route.path}` : req.path;
+
+    if (!shouldLogRequest(routePath, statusCode)) {
+      return;
+    }
+
     const errorCode = res.locals?.errorCode as string | undefined;
     const errorCategory = deriveErrorCategory(statusCode, errorCode);
 

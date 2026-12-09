@@ -146,6 +146,7 @@ export interface RiderProfileRecord {
   completedDeliveriesCount: number;
   declinedOffersCount: number;
   expiredOffersCount: number;
+  isDemo?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -260,6 +261,7 @@ export interface DispatchCycleRecord {
   assignedRiderId: string | null;
   assignedAt: string | null;
   escalationReason: string | null;
+  isDemo?: boolean;
   candidatesSnapshot: DispatchCandidateDebug[];
 }
 
@@ -284,6 +286,7 @@ export interface EmergencyIncidentRecord {
   resolvedBy: string | null;
   resolvedAt: string | null;
   resolutionNote: string | null;
+  isDemo?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -544,6 +547,7 @@ export interface OrderRecord {
   paymentStatus: PaymentStatus;
   paymentProvider: 'FLUTTERWAVE' | 'PAYSTACK';
   paymentReference: string;
+  isDemo?: boolean;
   createdAt: string;
   updatedAt: string;
   items: OrderItemRecord[];

@@ -4,9 +4,9 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
 import { isProductionLikeRuntime, validateServerEnv } from './src/server/config/env';
+import { getDemoDataConfig } from './src/server/config/demoConfig';
 import { closeDb, setTestDb } from './src/server/db/client';
 import { runMigrations, ensureOptionalPostGisSpatialIndex } from './src/server/db/migrations';
-import { seedInitialData } from './src/server/db/seed';
 import { startBackgroundScheduler, stopBackgroundScheduler } from './src/server/services/jobScheduler';
 import { logGoogleOAuthStartupDiagnostics } from './src/server/services/googleAuthService';
 import { attachRealtimeWebSocketServer } from './src/server/services/realtimeService';
@@ -28,7 +28,8 @@ async function bootstrap() {
   await runMigrations();
   const postGisActive = await ensureOptionalPostGisSpatialIndex();
   console.info(`[Nitosi Geo] PostGIS spatial index active: ${postGisActive}`);
-  await seedInitialData();
+  const demoConfig = getDemoDataConfig();
+  console.info(`[Nitosi Config] ENABLE_DEMO_DATA=${demoConfig.enabled} (source=${demoConfig.source})`);
   logGoogleOAuthStartupDiagnostics();
   startBackgroundScheduler();
 

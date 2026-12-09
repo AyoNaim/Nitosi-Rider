@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { isDemoDataEnabled } from '../config/demoConfig';
+import { getAppEnvironment } from '../config/env';
 import { getDb, toBool, toInt, toNum, withTransaction, type DbExecutor } from '../db/client';
 import { isPostGisEnabled } from '../db/migrations';
 import { ConflictError, ForbiddenError, NotFoundError } from '../middleware/errorHandler';
@@ -77,13 +79,14 @@ async function loadEligibleOrderForDispatch(
     prescription_verified: boolean | number;
     status: string;
     payment_status: string;
+    is_demo: boolean | number;
   }>(
     `SELECT o.id, o.order_number, o.order_category, o.customer_id, o.business_id,
             b.name AS business_name, b.area AS business_area, b.address AS business_address,
             b.latitude AS business_lat, b.longitude AS business_lng,
             o.fulfilment_method, o.delivery_area, o.delivery_address, o.delivery_fee_kobo,
             o.requires_pharmacist_confirmation, o.requires_prescription_validation,
-            o.prescription_verified, o.status, o.payment_status
+            o.prescription_verified, o.status, o.payment_status, o.is_demo
      FROM orders o
      JOIN businesses b ON b.id = o.business_id
      WHERE o.id = $1
@@ -92,6 +95,9 @@ async function loadEligibleOrderForDispatch(
   );
 
   if (!row) throw new NotFoundError('Order not found for dispatch.');
+  if (toBool(row.is_demo) && !isDemoDataEnabled()) {
+    throw new ForbiddenError('Simulated/demo orders cannot be dispatched when ENABLE_DEMO_DATA=false.');
+  }
   if (row.fulfilment_method !== 'DELIVERY') {
     throw new ConflictError('Collection orders cannot enter rider dispatch.');
   }
@@ -126,6 +132,7 @@ async function loadEligibleOrderForDispatch(
  */
 async function discoverGeographicCandidates(params: {
   orderId: string;
+  orderIsDemo: boolean;
   pickupLat: number;
   pickupLng: number;
   radiusMeters: number;
@@ -151,6 +158,18 @@ async function discoverGeographicCandidates(params: {
   const postGis = await isPostGisEnabled(db);
   const staleCutoffIso = new Date(Date.now() - RIDER_LOCATION_STALE_THRESHOLD_MS).toISOString();
   const recentOfferCutoffIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+
+  // Strictly isolate demo and real rider pools:
+  // - When demo mode is disabled, only non-demo riders are ever queried.
+  // - When dispatching a demo order, only demo riders may receive offers.
+  // - Outside Vitest integration tests, real orders only dispatch to non-demo riders.
+  const demoFilterClause = !isDemoDataEnabled()
+    ? 'AND rp.is_demo = FALSE'
+    : params.orderIsDemo
+      ? 'AND rp.is_demo = TRUE'
+      : getAppEnvironment() !== 'test'
+        ? 'AND rp.is_demo = FALSE'
+        : '';
 
   // Bounding box degree deltas for fast B-tree index pre-filter when PostGIS isn't installed
   const latDelta = params.radiusMeters / 111_000;
@@ -182,6 +201,7 @@ async function discoverGeographicCandidates(params: {
          FROM rider_profiles rp
          LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
          WHERE rp.verification_status = 'APPROVED'
+           ${demoFilterClause}
            AND (rll.geo_point IS NULL OR ST_DWithin(rll.geo_point, ST_SetSRID(ST_MakePoint($3, $4), 4326)::geography, $5))`
       : `SELECT rp.id AS rider_id, rp.full_name, rp.verification_status, rp.availability_status,
                 rp.idle_since_at, rp.declined_offers_count, rp.expired_offers_count,
@@ -192,6 +212,7 @@ async function discoverGeographicCandidates(params: {
          FROM rider_profiles rp
          LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
          WHERE rp.verification_status = 'APPROVED'
+           ${demoFilterClause}
            AND (rll.latitude IS NULL OR (rll.latitude BETWEEN $3 AND $4 AND rll.longitude BETWEEN $5 AND $6))`,
     postGis
       ? [params.orderId, recentOfferCutoffIso, params.pickupLng, params.pickupLat, params.radiusMeters]
@@ -363,8 +384,8 @@ export async function dispatchOrderWave(
     const cycleId = crypto.randomUUID();
     await db.execute(
       `INSERT INTO dispatch_cycles (
-         id, order_id, current_wave, current_radius_meters, status, is_emergency_rescue, started_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`,
+         id, order_id, current_wave, current_radius_meters, status, is_emergency_rescue, is_demo, started_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)`,
       [
         cycleId,
         orderId,
@@ -372,6 +393,7 @@ export async function dispatchOrderWave(
         initialRadius,
         options.isEmergencyRescue ? 'EMERGENCY_RESCUE' : 'SEARCHING',
         Boolean(options.isEmergencyRescue),
+        toBool(order.is_demo),
         nowIso,
       ],
     );
@@ -384,10 +406,13 @@ export async function dispatchOrderWave(
     };
   }
 
+  const orderIsDemo = toBool(order.is_demo);
+
   // Progressive radius discovery if Wave 1 has 0 riders within initial 2km ring
   let chosenRadius = initialRadius;
   let geoResult = await discoverGeographicCandidates({
     orderId,
+    orderIsDemo,
     pickupLat: toNum(order.business_lat),
     pickupLng: toNum(order.business_lng),
     radiusMeters: chosenRadius,
@@ -400,6 +425,7 @@ export async function dispatchOrderWave(
       chosenRadius = expandedRadius;
       geoResult = await discoverGeographicCandidates({
         orderId,
+        orderIsDemo,
         pickupLat: toNum(order.business_lat),
         pickupLng: toNum(order.business_lng),
         radiusMeters: chosenRadius,
@@ -668,6 +694,7 @@ export async function getDispatchCycleByOrderId(orderId: string): Promise<Dispat
     current_radius_meters: number;
     status: DispatchCycleRecord['status'];
     is_emergency_rescue: boolean | number;
+    is_demo: boolean | number;
     started_at: string;
     next_wave_at: string | null;
     assigned_rider_id: string | null;
@@ -699,6 +726,7 @@ export async function getDispatchCycleByOrderId(orderId: string): Promise<Dispat
     currentRadiusMeters: toInt(row.current_radius_meters),
     status: row.status,
     isEmergencyRescue: toBool(row.is_emergency_rescue),
+    isDemo: toBool(row.is_demo),
     startedAt: String(row.started_at),
     nextWaveAt: row.next_wave_at ? String(row.next_wave_at) : null,
     assignedRiderId: row.assigned_rider_id,
@@ -821,6 +849,7 @@ export async function acceptDeliveryOffer(
         orderId: offer.order_id,
         orderNumber: ord?.order_number || offer.order_id,
         alreadyAccepted: true,
+        orderIsDemo: false,
         customerId: null as string | null,
         cancelledRiderIds: [] as string[],
       };
@@ -849,7 +878,8 @@ export async function acceptDeliveryOffer(
       customer_id: string;
       status: string;
       fulfilment_method: string;
-    }>('SELECT id, order_number, customer_id, status, fulfilment_method FROM orders WHERE id = $1 FOR UPDATE', [
+      is_demo: boolean | number;
+    }>('SELECT id, order_number, customer_id, status, fulfilment_method, is_demo FROM orders WHERE id = $1 FOR UPDATE', [
       offer.order_id,
     ]);
     if (!order) throw new NotFoundError('Order not found.');
@@ -966,13 +996,14 @@ export async function acceptDeliveryOffer(
       orderId: offer.order_id,
       orderNumber: order.order_number,
       alreadyAccepted: false,
+      orderIsDemo: toBool(order.is_demo),
       customerId: order.customer_id,
       cancelledRiderIds: otherOffersRes.rows.map((r) => r.rider_id),
     };
   });
 
   if (!txResult.alreadyAccepted) {
-    if (txResult.customerId) {
+    if (txResult.customerId && !txResult.orderIsDemo) {
       await createNotificationSafe({
         userId: txResult.customerId,
         title: `Rider Assigned · ${txResult.orderNumber}`,

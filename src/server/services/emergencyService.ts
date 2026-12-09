@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDemoDataEnabled } from '../config/demoConfig';
 import { getDb, toBool, toNum, withTransaction } from '../db/client';
 import { NotFoundError, ForbiddenError, ConflictError } from '../middleware/errorHandler';
 import { createNotificationSafe } from './jobScheduler';
@@ -35,6 +36,7 @@ function mapEmergencyRow(r: Record<string, unknown>): EmergencyIncidentRecord {
     resolvedBy: r.resolved_by ? String(r.resolved_by) : null,
     resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
     resolutionNote: r.resolution_note ? String(r.resolution_note) : null,
+    isDemo: toBool(r.is_demo),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   };
@@ -57,6 +59,7 @@ export async function reportRiderEmergency(
     longitude: number;
     description: string;
     deliveryId?: string | null;
+    isDemo?: boolean;
   },
 ): Promise<{
   incident: EmergencyIncidentRecord;
@@ -72,8 +75,9 @@ export async function reportRiderEmergency(
       phone: string;
       emergency_contact_name: string;
       emergency_contact_phone: string;
+      is_demo: boolean | number;
     }>(
-      'SELECT id, full_name, phone, emergency_contact_name, emergency_contact_phone FROM rider_profiles WHERE id = $1 LIMIT 1',
+      'SELECT id, full_name, phone, emergency_contact_name, emergency_contact_phone, is_demo FROM rider_profiles WHERE id = $1 LIMIT 1',
       [riderId],
     );
     if (!rider) throw new NotFoundError('Rider profile not found.');
@@ -86,15 +90,16 @@ export async function reportRiderEmergency(
       customer_id: string;
       order_status: string;
       delivery_status: string;
+      order_is_demo: boolean | number;
     }>(
       input.deliveryId
         ? `SELECT dr.id AS delivery_id, dr.order_id, o.order_number, o.customer_id,
-                  o.status AS order_status, dr.status AS delivery_status
+                  o.status AS order_status, dr.status AS delivery_status, o.is_demo AS order_is_demo
            FROM delivery_requests dr
            JOIN orders o ON o.id = dr.order_id
            WHERE dr.id = $1 AND dr.rider_id = $2 LIMIT 1`
         : `SELECT dr.id AS delivery_id, dr.order_id, o.order_number, o.customer_id,
-                  o.status AS order_status, dr.status AS delivery_status
+                  o.status AS order_status, dr.status AS delivery_status, o.is_demo AS order_is_demo
            FROM delivery_requests dr
            JOIN orders o ON o.id = dr.order_id
            WHERE dr.rider_id = $1 AND dr.status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
@@ -106,6 +111,8 @@ export async function reportRiderEmergency(
       throw new ForbiddenError('Delivery not found or not assigned to this rider.');
     }
 
+    const isDemo = Boolean(input.isDemo || toBool(rider.is_demo) || toBool(activeDelivery?.order_is_demo));
+
     const shouldTriggerRescue = Boolean(
       activeDelivery &&
         (activeDelivery.delivery_status === 'ASSIGNED' ||
@@ -116,8 +123,8 @@ export async function reportRiderEmergency(
     await tx.execute(
       `INSERT INTO emergency_incidents (
          id, rider_id, delivery_id, order_id, incident_type, severity, status,
-         latitude, longitude, description, rescue_dispatch_triggered, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
+         latitude, longitude, description, rescue_dispatch_triggered, is_demo, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)`,
       [
         incidentId,
         riderId,
@@ -130,6 +137,7 @@ export async function reportRiderEmergency(
         input.longitude,
         input.description,
         shouldTriggerRescue,
+        isDemo,
         nowIso,
       ],
     );
@@ -197,6 +205,7 @@ export async function reportRiderEmergency(
       rider,
       activeDelivery,
       shouldTriggerRescue,
+      isDemo,
     };
   });
 
@@ -218,13 +227,15 @@ export async function reportRiderEmergency(
       );
     }
 
-    await createNotificationSafe({
-      userId: txData.activeDelivery.customer_id,
-      title: `Delivery Rescue In Progress · ${txData.activeDelivery.order_number}`,
-      message:
-        'Your assigned rider experienced an operational issue. A nearby backup Nítòsí rider is being urgently dispatched to complete your delivery.',
-      category: 'ORDER',
-    });
+    if (!txData.isDemo) {
+      await createNotificationSafe({
+        userId: txData.activeDelivery.customer_id,
+        title: `Delivery Rescue In Progress · ${txData.activeDelivery.order_number}`,
+        message:
+          'Your assigned rider experienced an operational issue. A nearby backup Nítòsí rider is being urgently dispatched to complete your delivery.',
+        category: 'ORDER',
+      });
+    }
 
     publishRealtimeEvent(`order:${txData.activeDelivery.order_id}`, 'delivery:emergency_rescue', {
       orderId: txData.activeDelivery.order_id,
@@ -266,11 +277,13 @@ export async function getEmergencyIncidentById(incidentId: string): Promise<Emer
 }
 
 export async function listEmergencyIncidents(): Promise<EmergencyIncidentRecord[]> {
+  const demoFilter = isDemoDataEnabled() ? '' : 'WHERE ei.is_demo = FALSE';
   const res = await getDb().query(
     `SELECT ei.*, rp.full_name AS rider_name, rp.phone AS rider_phone, o.order_number
      FROM emergency_incidents ei
      JOIN rider_profiles rp ON rp.id = ei.rider_id
      LEFT JOIN orders o ON o.id = ei.order_id
+     ${demoFilter}
      ORDER BY CASE WHEN ei.status IN ('OPEN', 'RESCUE_DISPATCHED') THEN 0 ELSE 1 END, ei.created_at DESC
      LIMIT 50`,
   );

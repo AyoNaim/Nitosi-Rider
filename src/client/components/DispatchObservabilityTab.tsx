@@ -45,6 +45,11 @@ export function DispatchObservabilityTab({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-mono font-semibold text-[#22221F]">
                       {c.orderNumber}
+                      {c.isDemo && (
+                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[#B86B49]/20 text-[#8F4C30] rounded">
+                          DEMO
+                        </span>
+                      )}
                     </span>
                     <span className="text-xs font-semibold text-[#B86B49]">
                       Wave {c.currentWave} · {c.status}
@@ -161,34 +166,49 @@ export function DispatchObservabilityTab({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#22221F]/10">
-              {orders.map((ord) => (
-                <tr key={ord.id}>
-                  <td className="py-2.5 px-3 font-mono font-semibold">{ord.orderNumber}</td>
-                  <td className="py-2.5 px-3">
-                    {ord.businessName} → {ord.deliveryArea}
-                  </td>
-                  <td className="py-2.5 px-3 font-mono">
-                    {ord.status} · {ord.paymentStatus}
-                  </td>
-                  <td className="py-2.5 px-3">
-                    {ord.requiresPrescriptionValidation
-                      ? ord.prescriptionVerified
-                        ? 'Pharmacist Verified'
-                        : 'Blocked: Awaiting Rx Verification'
-                      : 'Standard'}
-                  </td>
-                  <td className="py-2.5 px-3 text-right">
-                    <button
-                      type="button"
-                      disabled={busyAction !== null}
-                      onClick={() => onTriggerOrderDispatch(ord.id)}
-                      className="px-3 py-1 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded hover:bg-[#3A3A35] disabled:opacity-50 whitespace-nowrap"
-                    >
-                      Trigger Wave
-                    </button>
+              {orders.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-6 px-3 text-center text-xs text-[#45443F]">
+                    No live orders awaiting dispatch.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                orders.map((ord) => (
+                  <tr key={ord.id}>
+                    <td className="py-2.5 px-3 font-mono font-semibold">
+                      {ord.orderNumber}
+                      {ord.isDemo && (
+                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[#B86B49]/20 text-[#8F4C30] rounded">
+                          DEMO
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {ord.businessName} → {ord.deliveryArea}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono">
+                      {ord.status} · {ord.paymentStatus}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {ord.requiresPrescriptionValidation
+                        ? ord.prescriptionVerified
+                          ? 'Pharmacist Verified'
+                          : 'Blocked: Awaiting Rx Verification'
+                        : 'Standard'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => onTriggerOrderDispatch(ord.id)}
+                        className="px-3 py-1 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded hover:bg-[#3A3A35] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        Trigger Wave
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -197,20 +217,24 @@ export function DispatchObservabilityTab({
       {/* Recent Dispatch Audit Events */}
       <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-4 space-y-2">
         <h2 className="text-sm font-semibold text-[#22221F]">Dispatch Audit Trail</h2>
-        <div className="divide-y divide-[#22221F]/10 text-xs max-h-64 overflow-y-auto">
-          {auditEvents.slice(0, 20).map((ev) => (
-            <div key={ev.id} className="py-2 flex items-center justify-between gap-4">
-              <span>
-                <strong className="font-mono">{ev.eventType}</strong>
-                {ev.orderNumber ? ` · ${ev.orderNumber}` : ''}
-                {ev.riderName ? ` · ${ev.riderName}` : ''}
-              </span>
-              <span className="font-mono tabular-nums text-[#45443F] shrink-0">
-                {new Date(ev.createdAt).toLocaleTimeString()}
-              </span>
-            </div>
-          ))}
-        </div>
+        {auditEvents.length === 0 ? (
+          <p className="text-xs text-[#45443F] py-3">No dispatch audit events recorded yet.</p>
+        ) : (
+          <div className="divide-y divide-[#22221F]/10 text-xs max-h-64 overflow-y-auto">
+            {auditEvents.slice(0, 20).map((ev) => (
+              <div key={ev.id} className="py-2 flex items-center justify-between gap-4">
+                <span>
+                  <strong className="font-mono">{ev.eventType}</strong>
+                  {ev.orderNumber ? ` · ${ev.orderNumber}` : ''}
+                  {ev.riderName ? ` · ${ev.riderName}` : ''}
+                </span>
+                <span className="font-mono tabular-nums text-[#45443F] shrink-0">
+                  {new Date(ev.createdAt).toLocaleTimeString()}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

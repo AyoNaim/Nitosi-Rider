@@ -115,6 +115,7 @@ export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promi
       paymentStatus: o.payment_status as PaymentStatus,
       paymentProvider: o.payment_provider as 'FLUTTERWAVE' | 'PAYSTACK',
       paymentReference: String(o.payment_reference),
+      isDemo: toBool(o.is_demo),
       createdAt: toIso(o.created_at),
       updatedAt: toIso(o.updated_at),
       items: itemsMap.get(orderId) || [],

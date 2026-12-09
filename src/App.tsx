@@ -5,6 +5,7 @@ import { LiveDispatchMapTab } from './client/components/LiveDispatchMapTab';
 import { RiderVerificationTab } from './client/components/RiderVerificationTab';
 import { DispatchObservabilityTab } from './client/components/DispatchObservabilityTab';
 import { ArchitectureApkTab } from './client/components/ArchitectureApkTab';
+import { extractApiErrorMessage } from './client/lib/apiError';
 import type { OpsDispatchOverview } from './client/types';
 
 type ConsoleTab = 'MAP' | 'RIDERS' | 'DISPATCH' | 'APK';
@@ -13,6 +14,7 @@ export default function App() {
   const [loadingAuth, setLoadingAuth] = useState(true);
   const [hasClaimedAdmin, setHasClaimedAdmin] = useState(true);
   const [passcodeConfigured, setPasscodeConfigured] = useState(false);
+  const [statusLoadError, setStatusLoadError] = useState<string | null>(null);
   const [sessionUser, setSessionUser] = useState<{
     id: string;
     email: string;
@@ -27,6 +29,7 @@ export default function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const loadSessionAndOverview = useCallback(async () => {
+    setStatusLoadError(null);
     try {
       const [statusRes, sessionRes] = await Promise.all([
         fetch('/api/auth/admin/status', { credentials: 'include' }),
@@ -35,18 +38,43 @@ export default function App() {
       const statusData = await statusRes.json().catch(() => ({}));
       const sessionData = await sessionRes.json().catch(() => ({}));
 
-      setHasClaimedAdmin(Boolean(statusData.hasClaimedAdmin));
-      setPasscodeConfigured(Boolean(statusData.passcodeConfigured));
+      if (!statusRes.ok) {
+        setStatusLoadError(
+          extractApiErrorMessage(statusData, `Operations backend unavailable (HTTP ${statusRes.status}).`),
+        );
+      } else {
+        setHasClaimedAdmin(Boolean(statusData.hasClaimedAdmin));
+        setPasscodeConfigured(Boolean(statusData.passcodeConfigured));
+      }
+
+      if (!sessionRes.ok) {
+        setStatusLoadError((prev) =>
+          prev || extractApiErrorMessage(sessionData, `Session check failed (HTTP ${sessionRes.status}).`),
+        );
+        setSessionUser(null);
+        setOverview(null);
+        return;
+      }
+
       setSessionUser(sessionData.user ?? null);
 
       if (sessionData.user?.role === 'ADMIN') {
         const ovRes = await fetch('/api/admin/dispatch/overview', { credentials: 'include' });
+        const ovData = await ovRes.json().catch(() => ({}));
         if (ovRes.ok) {
-          setOverview((await ovRes.json()) as OpsDispatchOverview);
+          setOverview(ovData as OpsDispatchOverview);
+          setErrorBanner(null);
+        } else {
+          setOverview(null);
+          setErrorBanner(
+            extractApiErrorMessage(ovData, `Failed to load Osogbo dispatch overview (HTTP ${ovRes.status}).`),
+          );
         }
       } else {
         setOverview(null);
       }
+    } catch {
+      setStatusLoadError('Network error while connecting to Nítòsí operations backend.');
     } finally {
       setLoadingAuth(false);
     }
@@ -54,8 +82,11 @@ export default function App() {
 
   const refreshOverview = useCallback(async () => {
     const res = await fetch('/api/admin/dispatch/overview', { credentials: 'include' });
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
-      setOverview((await res.json()) as OpsDispatchOverview);
+      setOverview(data as OpsDispatchOverview);
+    } else {
+      throw new Error(extractApiErrorMessage(data, `Failed to refresh dispatch overview (HTTP ${res.status}).`));
     }
   }, []);
 
@@ -119,7 +150,11 @@ export default function App() {
   }, [sessionUser?.role, refreshOverview]);
 
   const handleSignOut = async () => {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'fetch' },
+      credentials: 'include',
+    });
     setSessionUser(null);
     setOverview(null);
     await loadSessionAndOverview();
@@ -153,9 +188,11 @@ export default function App() {
       <AdminLoginGate
         hasClaimedAdmin={hasClaimedAdmin}
         passcodeConfigured={passcodeConfigured}
+        statusLoadError={statusLoadError}
         currentUserEmail={sessionUser?.email ?? null}
         currentUserRole={sessionUser?.role ?? null}
         onAuthenticated={loadSessionAndOverview}
+        onRetryStatus={loadSessionAndOverview}
         onSignOut={handleSignOut}
       />
     );
@@ -264,9 +301,25 @@ export default function App() {
         )}
 
         {!overview ? (
-          <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-8 text-sm text-[#45443F]">
-            Loading Osogbo fleet overview...
-          </div>
+          errorBanner ? (
+            <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-8 flex flex-wrap items-center justify-between gap-4 text-sm text-[#45443F]">
+              <span>Could not load live fleet data from the database. Resolve the error above and retry.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorBanner(null);
+                  loadSessionAndOverview().catch(() => {});
+                }}
+                className="px-4 py-2 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded-md hover:bg-[#3A3A35]"
+              >
+                Retry Overview
+              </button>
+            </div>
+          ) : (
+            <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-8 text-sm text-[#45443F]">
+              Loading Osogbo fleet overview...
+            </div>
+          )
         ) : tab === 'MAP' ? (
           <LiveDispatchMapTab
             overview={overview}
@@ -275,12 +328,12 @@ export default function App() {
               runAction('simulate-order', async () => {
                 const res = await fetch('/api/admin/dispatch/orders/simulate', {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
                   credentials: 'include',
                   body: JSON.stringify({ category, deliveryArea }),
                 });
                 const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.error || 'Could not simulate dispatch order.');
+                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Could not simulate dispatch order.'));
                 return `Dispatched ${data.orderNumber} (Wave ${data.cycle?.currentWave ?? 1}).`;
               })
             }
@@ -288,12 +341,12 @@ export default function App() {
               runAction('sos-drill', async () => {
                 const res = await fetch('/api/admin/emergencies/simulate-sos', {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
                   credentials: 'include',
                   body: JSON.stringify({ incidentType }),
                 });
                 const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.error || 'Could not trigger SOS rescue drill.');
+                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Could not trigger SOS rescue drill.'));
                 return 'SOS emergency incident created and rescue wave dispatched to backup couriers.';
               })
             }
@@ -301,9 +354,11 @@ export default function App() {
               runAction(`ack-${incidentId}`, async () => {
                 const res = await fetch(`/api/admin/emergencies/${incidentId}/acknowledge`, {
                   method: 'POST',
+                  headers: { 'X-Requested-With': 'fetch' },
                   credentials: 'include',
                 });
-                if (!res.ok) throw new Error('Could not acknowledge incident.');
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Could not acknowledge incident.'));
                 return 'Emergency incident acknowledged.';
               })
             }
@@ -311,11 +366,12 @@ export default function App() {
               runAction(`res-${incidentId}`, async () => {
                 const res = await fetch(`/api/admin/emergencies/${incidentId}/resolve`, {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
                   credentials: 'include',
                   body: JSON.stringify({ resolutionNote }),
                 });
-                if (!res.ok) throw new Error('Could not resolve incident.');
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Could not resolve incident.'));
                 return 'Emergency incident resolved.';
               })
             }
@@ -328,12 +384,12 @@ export default function App() {
               runAction(`review-${riderId}`, async () => {
                 const res = await fetch(`/api/admin/riders/${riderId}/review`, {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
                   credentials: 'include',
                   body: JSON.stringify({ decision, reason }),
                 });
                 const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.error || 'Could not update rider verification.');
+                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Could not update rider verification.'));
                 return `Rider ${decision.toLowerCase()} completed.`;
               })
             }
@@ -348,10 +404,11 @@ export default function App() {
               runAction(`trigger-${orderId}`, async () => {
                 const res = await fetch(`/api/admin/dispatch/orders/${orderId}/trigger`, {
                   method: 'POST',
+                  headers: { 'X-Requested-With': 'fetch' },
                   credentials: 'include',
                 });
                 const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.error || 'Order not eligible for dispatch.');
+                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Order not eligible for dispatch.'));
                 return `Dispatch wave triggered for order (${data.cycle?.status ?? 'SEARCHING'}).`;
               })
             }

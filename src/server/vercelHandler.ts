@@ -1,8 +1,8 @@
 import 'dotenv/config';
 import type { Request, Response } from 'express';
-import { EnvConfigurationError, isProductionLikeRuntime, validateServerEnv } from './config/env';
+import { getDemoDataConfig } from './config/demoConfig';
+import { EnvConfigurationError, getAppEnvironment, isProductionLikeRuntime, validateServerEnv } from './config/env';
 import { ensureOptionalPostGisSpatialIndex, runMigrations } from './db/migrations';
-import { seedInitialData } from './db/seed';
 import { isDatabaseConnectivityError } from './middleware/errorHandler';
 import { emitStructuredLog, getRequestId } from './middleware/requestLogger';
 import { logGoogleOAuthStartupDiagnostics } from './services/googleAuthService';
@@ -13,15 +13,34 @@ type ApiApp = ReturnType<typeof createApiApp>;
 let appPromise: Promise<ApiApp> | null = null;
 
 async function initializeServerlessApp(): Promise<ApiApp> {
+  const startedAt = Date.now();
+  const demoConfig = getDemoDataConfig();
+  const env = getAppEnvironment();
+
+  emitStructuredLog('info', 'vercel_cold_start_start', {
+    environment: env,
+    demoDataEnabled: demoConfig.enabled,
+    hasDatabaseUrl: Boolean(process.env.DATABASE_URL?.trim()),
+    hasDirectDatabaseUrl: Boolean(process.env.DIRECT_DATABASE_URL?.trim()),
+    hasSessionSecret: Boolean(process.env.SESSION_SECRET?.trim()),
+  });
+
   validateServerEnv({
     requireDatabase: isProductionLikeRuntime() || Boolean(process.env.DATABASE_URL?.trim()),
   });
   await runMigrations();
   await ensureOptionalPostGisSpatialIndex();
-  await seedInitialData();
   logGoogleOAuthStartupDiagnostics();
-  // Note: Do NOT start setInterval background schedulers in serverless functions.
-  return createApiApp();
+  // Note: Do NOT auto-seed demo/sample records or start setInterval schedulers in serverless functions.
+  const app = createApiApp();
+
+  emitStructuredLog('info', 'vercel_cold_start_ready', {
+    environment: env,
+    demoDataEnabled: demoConfig.enabled,
+    durationMs: Date.now() - startedAt,
+  });
+
+  return app;
 }
 
 export function resetVercelAppCacheForTest(): void {
@@ -38,7 +57,46 @@ async function getInitializedApp(): Promise<ApiApp> {
   return appPromise;
 }
 
+function dispatchExpressRequest(app: ApiApp, req: Request, res: Response): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      res.removeListener('finish', finish);
+      res.removeListener('close', finish);
+      res.removeListener('error', onError);
+      resolve();
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      res.removeListener('finish', finish);
+      res.removeListener('close', finish);
+      res.removeListener('error', onError);
+      reject(err);
+    };
+
+    res.once('finish', finish);
+    res.once('close', finish);
+    res.once('error', onError);
+
+    try {
+      app(req, res, (err?: unknown) => {
+        if (err) {
+          onError(err instanceof Error ? err : new Error(String(err)));
+        } else if (!res.writableEnded) {
+          finish();
+        }
+      });
+    } catch (syncErr) {
+      onError(syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+    }
+  });
+}
+
 export default async function handler(req: Request, res: Response) {
+  const startedAt = Date.now();
   const requestId = getRequestId(req);
   if (!res.headersSent) {
     res.setHeader('X-Request-Id', requestId);
@@ -46,7 +104,7 @@ export default async function handler(req: Request, res: Response) {
 
   try {
     const app = await getInitializedApp();
-    return app(req, res);
+    await dispatchExpressRequest(app, req, res);
   } catch (err) {
     const isConfigErr = err instanceof EnvConfigurationError;
     const isDbErr = isDatabaseConnectivityError(err);
@@ -57,10 +115,12 @@ export default async function handler(req: Request, res: Response) {
         ? 'DATABASE_UNAVAILABLE'
         : 'INTERNAL_SERVER_ERROR';
 
-    emitStructuredLog('error', 'vercel_handler_init_failed', {
+    emitStructuredLog('error', 'vercel_handler_failed', {
       requestId,
       route: req.url,
+      method: req.method,
       errorCategory: errorCode,
+      durationMs: Date.now() - startedAt,
       message: err instanceof Error ? err.message : String(err),
     });
 

@@ -14,12 +14,21 @@
     "preview": {
       "distribution": "internal",
       "android": {
-        "buildType": "apk"
+        "buildType": "apk",
+        "gradleCommand": ":app:assembleRelease -PNITOSI_SPLIT_ABIS=true -PNITOSI_UNIVERSAL_APK=true"
+      },
+      "env": {
+        "NODE_ENV": "production",
+        "EX_DEV_CLIENT_NETWORK_INSPECTOR": "false"
       }
     },
     "production": {
       "android": {
         "buildType": "app-bundle"
+      },
+      "env": {
+        "NODE_ENV": "production",
+        "EX_DEV_CLIENT_NETWORK_INSPECTOR": "false"
       }
     }
   }

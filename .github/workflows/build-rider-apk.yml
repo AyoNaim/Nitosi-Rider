@@ -1,4 +1,4 @@
-name: Build Nitosi Rider Debug APK
+name: Build Nitosi Rider Release APK
 
 on:
   push:
@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-android-debug-apk:
+  build-android-release-apk:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -34,53 +34,73 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Install mobile dependencies
-        run: npm install --legacy-peer-deps --no-audit --no-fund
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
+
+      - name: Verify Expo SDK compatibility & autolinking (ExpoAsset)
+        run: |
+          npx expo install --check
+          ./node_modules/.bin/expo-modules-autolinking search --platform android --json | node -e "
+            const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+            if (!data['expo-asset']) {
+              console.error('Missing expo-asset in expo-modules-autolinking output!');
+              process.exit(1);
+            }
+            console.log('Verified autolinking modules:', Object.keys(data).join(', '));
+          "
 
       - name: Typecheck mobile app
         run: npx tsc --noEmit
 
       - name: Write rider-mobile .env
         env:
-          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL }}
-          EXPO_PUBLIC_SUPABASE_URL: ${{ vars.EXPO_PUBLIC_SUPABASE_URL || secrets.EXPO_PUBLIC_SUPABASE_URL }}
-          EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_ANON_KEY || secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
+          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL || 'https://nitosi-rider.vercel.app' }}
+          EXPO_PUBLIC_WS_URL: ${{ vars.EXPO_PUBLIC_WS_URL || secrets.EXPO_PUBLIC_WS_URL || 'wss://nitosi-rider.vercel.app/ws/realtime' }}
           EXPO_PUBLIC_MAPLIBRE_STYLE_URL: ${{ vars.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || secrets.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || 'https://tiles.openfreemap.org/styles/liberty' }}
         run: |
           cat <<EOF > .env
           EXPO_PUBLIC_API_URL=$EXPO_PUBLIC_API_URL
-          EXPO_PUBLIC_SUPABASE_URL=$EXPO_PUBLIC_SUPABASE_URL
-          EXPO_PUBLIC_SUPABASE_ANON_KEY=$EXPO_PUBLIC_SUPABASE_ANON_KEY
+          EXPO_PUBLIC_WS_URL=$EXPO_PUBLIC_WS_URL
           EXPO_PUBLIC_MAPLIBRE_STYLE_URL=$EXPO_PUBLIC_MAPLIBRE_STYLE_URL
           EOF
 
       - name: Generate native Android project
-        run: npx expo prebuild --platform android --non-interactive
+        run: npx expo prebuild --platform android --clean --non-interactive
 
-      - name: Bundle JS inside debug APK for standalone device install
+      - name: Configure optional release keystore signing
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          node << 'EOF'
-          const fs = require('fs');
-          const p = 'android/app/build.gradle';
-          let txt = fs.readFileSync(p, 'utf8');
-          if (/^\s*debuggableVariants\s*=/m.test(txt)) {
-            txt = txt.replace(/^\s*debuggableVariants\s*=.*$/m, '    debuggableVariants = []');
-          } else if (/^\s*\/\/\s*debuggableVariants\s*=.*$/m.test(txt)) {
-            txt = txt.replace(/^\s*\/\/\s*debuggableVariants\s*=.*$/m, '    debuggableVariants = []');
-          } else {
-            txt = txt.replace(/react\s*\{/, 'react {\n    debuggableVariants = []');
-          }
-          fs.writeFileSync(p, txt);
-          EOF
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/nitosi-release.keystore
+            echo "gradle_args=-PNITOSI_RELEASE_STORE_FILE=nitosi-release.keystore -PNITOSI_RELEASE_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD -PNITOSI_RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS -PNITOSI_RELEASE_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+          else
+            echo "gradle_args=-PNITOSI_USE_DEBUG_KEYSTORE_FOR_PREVIEW=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Build Android Debug APK
+      - name: Build optimized Release APKs (arm64-v8a, armeabi-v7a, universal)
+        env:
+          NODE_ENV: production
+          EX_DEV_CLIENT_NETWORK_INSPECTOR: 'false'
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease -PNITOSI_SPLIT_ABIS=true -PNITOSI_UNIVERSAL_APK=true ${{ steps.signing.outputs.gradle_args }} --no-daemon
 
-      - name: Upload Debug APK artifact
+      - name: Verify ExpoAssetPackage was compiled into ExpoModulesPackageList
+        run: |
+          grep -rnq "expo.modules.asset.AssetPackage" android/app/build/generated/expo/
+
+      - name: Report APK sizes
+        run: |
+          ls -lh android/app/build/outputs/apk/release/*.apk
+
+      - name: Upload Release APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nitosi-rider-debug-apk
-          path: rider-mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          name: nitosi-rider-release-apks
+          path: rider-mobile/android/app/build/outputs/apk/release/*.apk
           retention-days: 14

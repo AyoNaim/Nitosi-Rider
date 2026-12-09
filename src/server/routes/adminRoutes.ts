@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { isDemoDataEnabled } from '../config/demoConfig';
 import { requireRole } from '../middleware/auth';
-import { asyncHandler } from '../middleware/errorHandler';
+import { asyncHandler, ForbiddenError } from '../middleware/errorHandler';
 import { adminClassifyProductSchema, adminVerifyBusinessSchema } from '../../shared/validation';
 import {
   classifyPharmacyProduct,
@@ -87,6 +88,9 @@ adminRouter.post(
 adminRouter.post(
   '/dispatch/orders/simulate',
   asyncHandler(async (req, res) => {
+    if (!isDemoDataEnabled()) {
+      throw new ForbiddenError('Simulated dispatch orders are disabled while ENABLE_DEMO_DATA=false.');
+    }
     const input = z
       .object({
         category: z.enum(['RESTAURANT', 'PHARMACY']).default('RESTAURANT'),
@@ -101,6 +105,9 @@ adminRouter.post(
 adminRouter.post(
   '/emergencies/simulate-sos',
   asyncHandler(async (req, res) => {
+    if (!isDemoDataEnabled()) {
+      throw new ForbiddenError('Simulated SOS rescue drills are disabled while ENABLE_DEMO_DATA=false.');
+    }
     const input = z
       .object({
         incidentType: z.enum(['ACCIDENT', 'VEHICLE_BREAKDOWN', 'MEDICAL']).default('VEHICLE_BREAKDOWN'),

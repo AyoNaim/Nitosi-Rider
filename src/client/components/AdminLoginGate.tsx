@@ -1,21 +1,26 @@
 import React, { useState } from 'react';
 import { NitosiMark } from './NitosiLogo';
+import { extractApiErrorMessage } from '../lib/apiError';
 
 interface AdminLoginGateProps {
   hasClaimedAdmin: boolean;
   passcodeConfigured: boolean;
+  statusLoadError?: string | null;
   currentUserEmail: string | null;
   currentUserRole: string | null;
   onAuthenticated: () => Promise<void>;
+  onRetryStatus?: () => Promise<void>;
   onSignOut: () => Promise<void>;
 }
 
 export function AdminLoginGate({
   hasClaimedAdmin,
   passcodeConfigured,
+  statusLoadError,
   currentUserEmail,
   currentUserRole,
   onAuthenticated,
+  onRetryStatus,
   onSignOut,
 }: AdminLoginGateProps) {
   const [email, setEmail] = useState('');
@@ -31,13 +36,16 @@ export function AdminLoginGate({
     try {
       const res = await fetch('/api/auth/admin/claim', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+        },
         credentials: 'include',
         body: JSON.stringify({ email, fullName, password }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setError(data.error || 'Unable to authenticate operations account.');
+        setError(extractApiErrorMessage(data, `Unable to authenticate operations account (HTTP ${res.status}).`));
         return;
       }
       await onAuthenticated();
@@ -62,6 +70,21 @@ export function AdminLoginGate({
             </h1>
           </div>
         </div>
+
+        {statusLoadError && (
+          <div className="mb-5 border border-[#B8332A]/40 bg-[#FBE8E6] rounded-lg p-3.5 text-xs text-[#B8332A] flex items-center justify-between gap-3">
+            <span className="font-semibold">{statusLoadError}</span>
+            {onRetryStatus && (
+              <button
+                type="button"
+                onClick={onRetryStatus}
+                className="px-3 py-1 bg-[#B8332A] text-white font-semibold rounded hover:bg-[#96261E] shrink-0"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
 
         {currentUserEmail && currentUserRole !== 'ADMIN' ? (
           <div className="mb-6 border border-[#B8332A]/40 bg-[#FBE8E6] rounded-lg p-4 text-sm">

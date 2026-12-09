@@ -190,52 +190,64 @@ export function LiveDispatchMapTab({
 
   return (
     <div className="space-y-6">
-      {/* Operations Action Toolbar (Below header per Top Bar Contract) */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <select
-            aria-label="Simulate order category"
-            value={simCategory}
-            onChange={(e) => setSimCategory(e.target.value as 'RESTAURANT' | 'PHARMACY')}
-            className="px-3 py-2 text-xs font-medium bg-white border border-[#22221F]/20 rounded-md"
-          >
-            <option value="RESTAURANT">Restaurant Order Ready</option>
-            <option value="PHARMACY">Verified Pharmacy Order Ready</option>
-          </select>
+      {/* Operations Simulation Toolbar (Rendered strictly when ENABLE_DEMO_DATA=true) */}
+      {overview.demoDataEnabled ? (
+        <div className="flex flex-wrap items-center justify-between gap-4 bg-[#F5F2EA] border border-[#B86B49]/40 rounded-lg p-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="px-2 py-1 text-[11px] font-mono font-semibold bg-[#B86B49]/15 text-[#8F4C30] rounded">
+              DEMO MODE ACTIVE
+            </span>
+            <select
+              aria-label="Simulate order category"
+              value={simCategory}
+              onChange={(e) => setSimCategory(e.target.value as 'RESTAURANT' | 'PHARMACY')}
+              className="px-3 py-2 text-xs font-medium bg-white border border-[#22221F]/20 rounded-md"
+            >
+              <option value="RESTAURANT">Simulated Restaurant Order</option>
+              <option value="PHARMACY">Simulated Pharmacy Order</option>
+            </select>
 
-          <select
-            aria-label="Delivery dropoff area"
-            value={simArea}
-            onChange={(e) => setSimArea(e.target.value)}
-            className="px-3 py-2 text-xs font-medium bg-white border border-[#22221F]/20 rounded-md"
-          >
-            <option value="Ring Road / Lameco">Drop-off: Ring Road / Lameco</option>
-            <option value="Dada Estate">Drop-off: Dada Estate</option>
-            <option value="Oke-Fia">Drop-off: Oke-Fia</option>
-            <option value="Alekuwodo">Drop-off: Alekuwodo</option>
-          </select>
+            <select
+              aria-label="Delivery dropoff area"
+              value={simArea}
+              onChange={(e) => setSimArea(e.target.value)}
+              className="px-3 py-2 text-xs font-medium bg-white border border-[#22221F]/20 rounded-md"
+            >
+              <option value="Ring Road / Lameco">Drop-off: Ring Road / Lameco</option>
+              <option value="Dada Estate">Drop-off: Dada Estate</option>
+              <option value="Oke-Fia">Drop-off: Oke-Fia</option>
+              <option value="Alekuwodo">Drop-off: Alekuwodo</option>
+            </select>
+
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => onSimulateOrder(simCategory, simArea)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded-md hover:bg-[#3A3A35] transition-colors disabled:opacity-50 whitespace-nowrap"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {busyAction === 'simulate-order' ? 'Dispatching...' : 'Simulate Demo Order'}
+            </button>
+          </div>
 
           <button
             type="button"
             disabled={busyAction !== null}
-            onClick={() => onSimulateOrder(simCategory, simArea)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded-md hover:bg-[#3A3A35] transition-colors disabled:opacity-50 whitespace-nowrap"
+            onClick={() => onTriggerSosDrill('VEHICLE_BREAKDOWN')}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-[#B8332A] text-white rounded-md hover:bg-[#96261E] transition-colors disabled:opacity-50 whitespace-nowrap"
           >
-            <Send className="w-3.5 h-3.5" />
-            {busyAction === 'simulate-order' ? 'Dispatching...' : 'Dispatch Ready Order'}
+            <ShieldAlert className="w-3.5 h-3.5" />
+            {busyAction === 'sos-drill' ? 'Triggering Rescue...' : 'Trigger Demo SOS Drill'}
           </button>
         </div>
-
-        <button
-          type="button"
-          disabled={busyAction !== null}
-          onClick={() => onTriggerSosDrill('VEHICLE_BREAKDOWN')}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-[#B8332A] text-white rounded-md hover:bg-[#96261E] transition-colors disabled:opacity-50 whitespace-nowrap"
-        >
-          <ShieldAlert className="w-3.5 h-3.5" />
-          {busyAction === 'sos-drill' ? 'Triggering Rescue...' : 'Trigger SOS Rescue Drill'}
-        </button>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg px-4 py-2.5 text-xs text-[#45443F]">
+          <span>
+            <strong className="text-[#22221F]">Live Production Mode</strong> · Showing database-backed riders, orders, and incidents only.
+          </span>
+          <span className="font-mono text-[#3F6232] font-semibold">ENABLE_DEMO_DATA=false</span>
+        </div>
+      )}
 
       {/* Active Emergency SOS Command Surface */}
       {activeEmergencies.length > 0 && (
@@ -248,6 +260,11 @@ export function LiveDispatchMapTab({
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#B8332A]">
                   <AlertTriangle className="w-4 h-4" />
+                  {sos.isDemo && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono bg-[#B8332A] text-white rounded">
+                      DEMO
+                    </span>
+                  )}
                   <span>Emergency {sos.incidentType.replace(/_/g, ' ')}</span>
                   <span aria-hidden="true">·</span>
                   <span>{sos.status}</span>
@@ -428,45 +445,57 @@ export function LiveDispatchMapTab({
           <h2 className="text-sm font-semibold text-[#22221F] mb-3">
             Live Rider Telemetry ({overview.riders.length})
           </h2>
-          <div className="divide-y divide-[#22221F]/10 overflow-y-auto max-h-[440px]">
-            {overview.riders.map((rider) => (
-              <div key={rider.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-[#22221F]">
-                    {rider.fullName}
-                  </span>
-                  <span className="text-xs font-mono font-semibold text-[#45443F]">
-                    {rider.availabilityStatus} · {rider.verificationStatus}
-                  </span>
+          {overview.riders.length === 0 ? (
+            <div className="py-12 text-center text-xs text-[#45443F] space-y-1">
+              <p className="font-semibold text-[#22221F]">No registered riders in this environment.</p>
+              <p>Live rider telemetry will appear here once riders register and stream GPS updates.</p>
+            </div>
+          ) : (
+            <div className="divide-y divide-[#22221F]/10 overflow-y-auto max-h-[440px]">
+              {overview.riders.map((rider) => (
+                <div key={rider.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-[#22221F]">
+                      {rider.fullName}
+                      {rider.isDemo && (
+                        <span className="ml-2 px-1.5 py-0.5 text-[10px] font-mono bg-[#B86B49]/20 text-[#8F4C30] rounded">
+                          DEMO
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-xs font-mono font-semibold text-[#45443F]">
+                      {rider.availabilityStatus} · {rider.verificationStatus}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#45443F]">
+                    <span>{rider.operatingArea}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">{rider.plateNumber}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {rider.completedDeliveriesCount} trips
+                    </span>
+                  </div>
+                  {rider.latestLocation ? (
+                    <p className="text-xs font-mono tabular-nums text-[#6E6C65]">
+                      {rider.latestLocation.latitude.toFixed(4)}, {rider.latestLocation.longitude.toFixed(4)}
+                      {' · '}±{Math.round(rider.latestLocation.accuracyMeters)}m
+                      {rider.latestLocation.isStale ? ' · STALE' : ' · LIVE'}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-[#6E6C65]">No GPS ping yet</p>
+                  )}
+                  {rider.activeDelivery && (
+                    <p className="text-xs text-[#B86B49] font-medium flex items-center gap-1.5">
+                      <Navigation className="w-3 h-3" />
+                      {rider.activeDelivery.orderNumber} → {rider.activeDelivery.deliveryArea} (
+                      {rider.activeDelivery.deliveryStatus})
+                    </p>
+                  )}
                 </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs text-[#45443F]">
-                  <span>{rider.operatingArea}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono">{rider.plateNumber}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">
-                    {rider.completedDeliveriesCount} trips
-                  </span>
-                </div>
-                {rider.latestLocation ? (
-                  <p className="text-xs font-mono tabular-nums text-[#6E6C65]">
-                    {rider.latestLocation.latitude.toFixed(4)}, {rider.latestLocation.longitude.toFixed(4)}
-                    {' · '}±{Math.round(rider.latestLocation.accuracyMeters)}m
-                    {rider.latestLocation.isStale ? ' · STALE' : ' · LIVE'}
-                  </p>
-                ) : (
-                  <p className="text-xs text-[#6E6C65]">No GPS ping yet</p>
-                )}
-                {rider.activeDelivery && (
-                  <p className="text-xs text-[#B86B49] font-medium flex items-center gap-1.5">
-                    <Navigation className="w-3 h-3" />
-                    {rider.activeDelivery.orderNumber} → {rider.activeDelivery.deliveryArea} (
-                    {rider.activeDelivery.deliveryStatus})
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

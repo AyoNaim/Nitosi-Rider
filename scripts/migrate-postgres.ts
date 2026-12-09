@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { validateServerEnv } from '../src/server/config/env';
 import { closeDb, checkDatabaseHealth } from '../src/server/db/client';
 import { runMigrations } from '../src/server/db/migrations';
+import { assertSeedAllowed } from '../src/server/config/demoConfig';
 import { seedInitialData } from '../src/server/db/seed';
 
 async function main() {
@@ -13,7 +14,9 @@ async function main() {
   console.log(`[migrate-postgres] Applied: ${result.applied.join(', ') || 'none'} | Skipped: ${result.skipped.join(', ') || 'none'}`);
 
   if (process.argv.includes('--seed')) {
-    await seedInitialData();
+    const forceProduction = process.argv.includes('--force-production');
+    assertSeedAllowed({ forceProduction });
+    await seedInitialData(undefined, { forceProduction });
     console.log('[migrate-postgres] Seed check completed.');
   }
 

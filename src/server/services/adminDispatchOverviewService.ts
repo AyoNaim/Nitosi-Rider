@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDemoDataEnabled } from '../config/demoConfig';
 import { getDb, toBool, toInt, toNum } from '../db/client';
 import { isPostGisEnabled } from '../db/migrations';
 import { ForbiddenError, NotFoundError, ConflictError } from '../middleware/errorHandler';
@@ -14,6 +15,7 @@ import type { AuthUser, DispatchCandidateDebug } from '../../shared/types';
 export async function getAdminDispatchOverview() {
   const db = getDb();
   const postGisEnabled = await isPostGisEnabled(db);
+  const demoEnabled = isDemoDataEnabled();
   const nowMs = Date.now();
 
   const ridersRes = await db.query(
@@ -25,6 +27,7 @@ export async function getAdminDispatchOverview() {
      FROM rider_profiles rp
      JOIN users u ON u.id = rp.user_id
      LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
+     ${demoEnabled ? '' : 'WHERE rp.is_demo = FALSE'}
      ORDER BY CASE rp.verification_status
        WHEN 'PENDING_REVIEW' THEN 0
        WHEN 'APPROVED' THEN 1
@@ -63,7 +66,9 @@ export async function getAdminDispatchOverview() {
      FROM delivery_requests dr
      JOIN orders o ON o.id = dr.order_id
      JOIN businesses b ON b.id = o.business_id
-     WHERE dr.rider_id IS NOT NULL AND dr.status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')`,
+     WHERE dr.rider_id IS NOT NULL
+       AND dr.status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+       ${demoEnabled ? '' : 'AND o.is_demo = FALSE'}`,
   );
   const activeDeliveryByRider = new Map<string, Record<string, unknown>>();
   for (const ad of activeDeliveriesRes.rows) {
@@ -114,10 +119,12 @@ export async function getAdminDispatchOverview() {
 
   const cyclesRes = await db.query(
     `SELECT dc.*, o.order_number, o.order_category, o.delivery_area, o.delivery_address,
+            o.is_demo AS order_is_demo,
             b.name AS business_name, b.latitude AS pickup_lat, b.longitude AS pickup_lng
      FROM dispatch_cycles dc
      JOIN orders o ON o.id = dc.order_id
      JOIN businesses b ON b.id = o.business_id
+     ${demoEnabled ? '' : 'WHERE dc.is_demo = FALSE AND o.is_demo = FALSE'}
      ORDER BY CASE WHEN dc.status IN ('EMERGENCY_RESCUE', 'ESCALATED_TO_OPS', 'SEARCHING') THEN 0 ELSE 1 END,
               dc.updated_at DESC
      LIMIT 25`,
@@ -173,6 +180,7 @@ export async function getAdminDispatchOverview() {
       currentRadiusMeters: toInt(c.current_radius_meters),
       status: String(c.status),
       isEmergencyRescue: toBool(c.is_emergency_rescue),
+      isDemo: toBool(c.is_demo) || toBool(c.order_is_demo),
       startedAt: String(c.started_at),
       nextWaveAt: c.next_wave_at ? String(c.next_wave_at) : null,
       assignedRiderId: c.assigned_rider_id ? String(c.assigned_rider_id) : null,
@@ -188,27 +196,30 @@ export async function getAdminDispatchOverview() {
      FROM dispatch_audit_events dae
      LEFT JOIN orders o ON o.id = dae.order_id
      LEFT JOIN rider_profiles rp ON rp.id = dae.rider_id
+     ${demoEnabled ? '' : 'WHERE COALESCE(o.is_demo, FALSE) = FALSE AND COALESCE(rp.is_demo, FALSE) = FALSE'}
      ORDER BY dae.created_at DESC
      LIMIT 50`,
   );
 
   const businessesRes = await db.query(
-    `SELECT id, name, type, area, address, latitude, longitude, phone
+    `SELECT id, name, type, area, address, latitude, longitude, phone, is_demo
      FROM businesses
      WHERE verification_status = 'VERIFIED'
+       ${demoEnabled ? '' : 'AND is_demo = FALSE'}
      ORDER BY name ASC`,
   );
 
   const ordersRes = await db.query(
     `SELECT o.id, o.order_number, o.order_category, o.status, o.payment_status,
             o.fulfilment_method, o.delivery_area, o.delivery_address,
-            o.requires_prescription_validation, o.prescription_verified,
+            o.requires_prescription_validation, o.prescription_verified, o.is_demo,
             b.name AS business_name, b.area AS business_area,
             dr.id AS delivery_id, dr.rider_id, dr.status AS delivery_status
      FROM orders o
      JOIN businesses b ON b.id = o.business_id
      LEFT JOIN delivery_requests dr ON dr.order_id = o.id
      WHERE o.fulfilment_method = 'DELIVERY'
+       ${demoEnabled ? '' : 'AND o.is_demo = FALSE'}
      ORDER BY o.created_at DESC
      LIMIT 25`,
   );
@@ -216,6 +227,7 @@ export async function getAdminDispatchOverview() {
   const emergencies = await listEmergencyIncidents();
 
   return {
+    demoDataEnabled: demoEnabled,
     postGisEnabled,
     routingProvider: process.env.VALHALLA_URL?.trim()
       ? 'VALHALLA'
@@ -245,6 +257,7 @@ export async function getAdminDispatchOverview() {
       latitude: toNum(b.latitude),
       longitude: toNum(b.longitude),
       phone: String(b.phone),
+      isDemo: toBool(b.is_demo),
     })),
     orders: ordersRes.rows.map((o) => ({
       id: String(o.id),
@@ -261,6 +274,7 @@ export async function getAdminDispatchOverview() {
       deliveryId: o.delivery_id ? String(o.delivery_id) : null,
       riderId: o.rider_id ? String(o.rider_id) : null,
       deliveryStatus: o.delivery_status ? String(o.delivery_status) : null,
+      isDemo: toBool(o.is_demo),
     })),
   };
 }
@@ -378,18 +392,22 @@ export async function simulateReadyOrderDispatch(params: {
   category: 'RESTAURANT' | 'PHARMACY';
   deliveryArea: string;
 }) {
+  if (!isDemoDataEnabled()) {
+    throw new ForbiddenError('Simulated dispatch orders require ENABLE_DEMO_DATA=true.');
+  }
+
   const db = getDb();
   const nowIso = new Date().toISOString();
 
   const customer = await db.queryOne<{ id: string }>(
-    "SELECT id FROM users WHERE role = 'CUSTOMER' ORDER BY created_at ASC LIMIT 1",
+    "SELECT id FROM users WHERE role = 'CUSTOMER' ORDER BY is_demo DESC, created_at ASC LIMIT 1",
   );
   if (!customer) throw new NotFoundError('No customer record found in database.');
 
   const business = await db.queryOne<{ id: string; name: string }>(
     `SELECT id, name FROM businesses
      WHERE type = $1 AND verification_status = 'VERIFIED'
-     ORDER BY is_featured DESC, created_at ASC LIMIT 1`,
+     ORDER BY is_demo DESC, is_featured DESC, created_at ASC LIMIT 1`,
     [params.category === 'PHARMACY' ? 'PHARMACY' : 'RESTAURANT'],
   );
   if (!business) throw new NotFoundError(`No verified ${params.category} found.`);
@@ -415,8 +433,8 @@ export async function simulateReadyOrderDispatch(params: {
          delivery_area, delivery_address, delivery_instructions,
          requires_pharmacist_confirmation, requires_prescription_validation, prescription_verified,
          subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
-         status, payment_status, payment_provider, payment_reference, created_at, updated_at
-       ) VALUES ($1, $2, 'PHARMACY', $3, $4, 'DELIVERY', $5, $6, $7, TRUE, FALSE, TRUE, $8, 85000, 4500, $9, 'READY_FOR_DISPATCH', 'PAID', 'PAYSTACK', $10, $11, $11)`,
+         status, payment_status, payment_provider, payment_reference, is_demo, created_at, updated_at
+       ) VALUES ($1, $2, 'PHARMACY', $3, $4, 'DELIVERY', $5, $6, $7, TRUE, FALSE, TRUE, $8, 85000, 4500, $9, 'READY_FOR_DISPATCH', 'PAID', 'PAYSTACK', $10, TRUE, $11, $11)`,
       [
         orderId,
         orderNumber,
@@ -450,8 +468,8 @@ export async function simulateReadyOrderDispatch(params: {
          delivery_area, delivery_address, delivery_instructions,
          requires_pharmacist_confirmation, requires_prescription_validation, prescription_verified,
          subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
-         status, payment_status, payment_provider, payment_reference, created_at, updated_at
-       ) VALUES ($1, $2, 'RESTAURANT', $3, $4, 'DELIVERY', $5, $6, $7, FALSE, FALSE, FALSE, $8, 80000, 4500, $9, 'READY', 'PAID', 'FLUTTERWAVE', $10, $11, $11)`,
+         status, payment_status, payment_provider, payment_reference, is_demo, created_at, updated_at
+       ) VALUES ($1, $2, 'RESTAURANT', $3, $4, 'DELIVERY', $5, $6, $7, FALSE, FALSE, FALSE, $8, 80000, 4500, $9, 'READY', 'PAID', 'FLUTTERWAVE', $10, TRUE, $11, $11)`,
       [
         orderId,
         orderNumber,
@@ -474,7 +492,7 @@ export async function simulateReadyOrderDispatch(params: {
   }
 
   const cycle = await dispatchOrderWave(orderId);
-  return { orderId, orderNumber, cycle };
+  return { orderId, orderNumber, isDemo: true, cycle };
 }
 
 /**
@@ -482,6 +500,10 @@ export async function simulateReadyOrderDispatch(params: {
  * a live delivery first if no rider is currently mid-delivery), causing immediate rescue dispatch.
  */
 export async function triggerEmergencyRescueDrill(incidentType: 'ACCIDENT' | 'VEHICLE_BREAKDOWN' | 'MEDICAL') {
+  if (!isDemoDataEnabled()) {
+    throw new ForbiddenError('Simulated SOS rescue drills require ENABLE_DEMO_DATA=true.');
+  }
+
   const db = getDb();
   let active = await db.queryOne<{
     delivery_id: string;
@@ -492,21 +514,24 @@ export async function triggerEmergencyRescueDrill(incidentType: 'ACCIDENT' | 'VE
   }>(
     `SELECT dr.id AS delivery_id, rp.id AS rider_id, rp.user_id, rll.latitude, rll.longitude
      FROM delivery_requests dr
+     JOIN orders o ON o.id = dr.order_id
      JOIN rider_profiles rp ON rp.id = dr.rider_id
      LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
-     WHERE dr.rider_id IS NOT NULL AND dr.status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+     WHERE dr.rider_id IS NOT NULL
+       AND dr.status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+       AND (rp.is_demo = TRUE OR o.is_demo = TRUE)
      ORDER BY dr.updated_at DESC LIMIT 1`,
   );
 
   if (!active) {
-    // Dispatch an order and have top wave candidate accept it so the SOS drill tests real live rescue reassignment
+    // Dispatch a demo order and have top wave candidate accept it so the SOS drill tests real live rescue reassignment
     const sim = await simulateReadyOrderDispatch({ category: 'RESTAURANT', deliveryArea: 'Dada Estate' });
     const pendingOffer = await db.queryOne<{ id: string; rider_id: string }>(
       "SELECT id, rider_id FROM delivery_offers WHERE order_id = $1 AND status = 'PENDING' ORDER BY created_at DESC LIMIT 1",
       [sim.orderId],
     );
     if (!pendingOffer) {
-      throw new ConflictError('Need at least 2 approved online riders to demonstrate SOS rescue reassignment.');
+      throw new ConflictError('Need at least 2 approved online demo riders to demonstrate SOS rescue reassignment.');
     }
     const accepted = await acceptDeliveryOffer(pendingOffer.rider_id, pendingOffer.id);
     const loc = await db.queryOne<{ latitude: number; longitude: number }>(
@@ -536,5 +561,6 @@ export async function triggerEmergencyRescueDrill(incidentType: 'ACCIDENT' | 'VE
         ? 'Motorcycle chain failure near Olaiya Flyover — parcel intact, requesting immediate backup rider.'
         : 'Rider SOS beacon activated near Gbongan Road corridor — urgent backup dispatch requested.',
     deliveryId: active.delivery_id,
+    isDemo: true,
   });
 }

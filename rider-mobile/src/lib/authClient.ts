@@ -46,6 +46,17 @@ export async function clearStoredRiderToken(): Promise<void> {
   }
 }
 
+function readServerErrorMessage(payload: unknown, fallback: string): string {
+  if (!payload || typeof payload !== 'object') return fallback;
+  const obj = payload as Record<string, unknown>;
+  if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+  if (obj.error && typeof obj.error === 'object') {
+    const msg = (obj.error as Record<string, unknown>).message;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  }
+  return fallback;
+}
+
 /**
  * Opens Nítòsí's existing Google OAuth endpoint using a secure deep-link handoff
  * back to `nitosi-rider://auth`.
@@ -61,7 +72,10 @@ export async function startGoogleOAuthFlow(): Promise<{
   );
   if (!urlRes.ok) {
     const err = await urlRes.json().catch(() => ({}));
-    return { ok: false, error: err.error || 'Google sign-in is not configured on the server.' };
+    return {
+      ok: false,
+      error: readServerErrorMessage(err, 'Google sign-in is not configured on the server.'),
+    };
   }
   const { url } = (await urlRes.json()) as { url: string };
   const result = await WebBrowser.openAuthSessionAsync(url, redirectBack);
@@ -83,7 +97,10 @@ export async function startGoogleOAuthFlow(): Promise<{
   });
   const payload = await exchangeRes.json().catch(() => ({}));
   if (!exchangeRes.ok || !payload.token) {
-    return { ok: false, error: payload.error || 'Could not exchange Google authorization code.' };
+    return {
+      ok: false,
+      error: readServerErrorMessage(payload, 'Could not exchange Google authorization code.'),
+    };
   }
   await setStoredRiderToken(payload.token);
   return { ok: true, token: payload.token };

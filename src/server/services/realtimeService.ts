@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Server as HttpServer } from 'node:http';
 import type { Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -16,6 +17,68 @@ export interface RealtimeEventPayload {
   event: string;
   data: Record<string, unknown>;
   timestamp: string;
+}
+
+export interface RiderRealtimeTokenResponse {
+  mode: 'supabase' | 'ws';
+  channel: `rider:${string}`;
+  expiresInSeconds: number;
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  accessToken?: string;
+}
+
+/**
+ * Mints a short-lived HS256 JWT scoped strictly to an approved rider's private channel
+ * (`rider:{riderId}`) when Supabase Realtime credentials are configured, or returns a
+ * signed-session WebSocket fallback descriptor for local/self-hosted development.
+ */
+export function issueRiderSupabaseRealtimeToken(
+  userId: string,
+  riderId: string,
+): RiderRealtimeTokenResponse {
+  const channel: `rider:${string}` = `rider:${riderId}`;
+  const expiresInSeconds = 3600;
+  const supabaseUrl = process.env.SUPABASE_URL?.trim();
+  const supabaseAnonKey = process.env.SUPABASE_ANON_KEY?.trim();
+  const supabaseJwtSecret = process.env.SUPABASE_JWT_SECRET?.trim();
+
+  if (!supabaseUrl || !supabaseAnonKey || !supabaseJwtSecret) {
+    return {
+      mode: 'ws',
+      channel,
+      expiresInSeconds,
+    };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' }), 'utf8').toString('base64url');
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      sub: userId,
+      role: 'authenticated',
+      aud: 'authenticated',
+      rider_id: riderId,
+      nitosi_role: 'RIDER',
+      iat: nowSec,
+      exp: nowSec + expiresInSeconds,
+    }),
+    'utf8',
+  ).toString('base64url');
+
+  const sig = crypto
+    .createHmac('sha256', supabaseJwtSecret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest('base64url');
+
+  return {
+    mode: 'supabase',
+    channel,
+    expiresInSeconds,
+    supabaseUrl: supabaseUrl.replace(/\/+$/, ''),
+    supabaseAnonKey,
+    accessToken: `${headerB64}.${payloadB64}.${sig}`,
+  };
 }
 
 interface SseClient {

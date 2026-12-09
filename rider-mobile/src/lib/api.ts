@@ -20,6 +20,27 @@ export class ApiRequestError extends Error {
   }
 }
 
+function extractMobileApiError(payload: unknown, fallbackCode: string, fallbackMessage: string): { code: string; message: string } {
+  if (!payload || typeof payload !== 'object') {
+    return { code: fallbackCode, message: fallbackMessage };
+  }
+  const obj = payload as Record<string, unknown>;
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    return {
+      code: typeof obj.code === 'string' ? obj.code : fallbackCode,
+      message: obj.error.trim(),
+    };
+  }
+  if (obj.error && typeof obj.error === 'object') {
+    const nested = obj.error as Record<string, unknown>;
+    return {
+      code: typeof nested.code === 'string' ? nested.code : fallbackCode,
+      message: typeof nested.message === 'string' && nested.message.trim() ? nested.message.trim() : fallbackMessage,
+    };
+  }
+  return { code: fallbackCode, message: fallbackMessage };
+}
+
 interface QueuedAction {
   id: string;
   path: string;
@@ -66,11 +87,12 @@ export async function riderFetch<T>(
         if (res.status === 401) {
           await clearStoredRiderToken();
         }
-        throw new ApiRequestError(
-          res.status,
-          payload.code || 'REQUEST_FAILED',
-          payload.error || `Request failed with status ${res.status}`,
+        const parsedErr = extractMobileApiError(
+          payload,
+          'REQUEST_FAILED',
+          `Request failed with status ${res.status}`,
         );
+        throw new ApiRequestError(res.status, parsedErr.code, parsedErr.message);
       }
       return payload as T;
     } catch (err) {
@@ -199,7 +221,8 @@ export const riderApi = {
     });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new ApiRequestError(res.status, payload.code || 'UPLOAD_FAILED', payload.error || 'Upload failed');
+      const parsedErr = extractMobileApiError(payload, 'UPLOAD_FAILED', 'Upload failed');
+      throw new ApiRequestError(res.status, parsedErr.code, parsedErr.message);
     }
     return payload as { document: RiderDocument; reapprovalTriggered: boolean };
   },

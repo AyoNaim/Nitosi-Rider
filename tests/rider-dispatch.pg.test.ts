@@ -68,7 +68,7 @@ describe('Nítòsí Rider Dispatch, Geospatial Routing & Emergency SOS Integrati
 
   beforeAll(async () => {
     process.env.NODE_ENV = 'test';
-    process.env.NITOSI_SEED_DEMO = 'true';
+    process.env.ENABLE_DEMO_DATA = 'true';
     process.env.NITOSI_SESSION_SECRET = 'test-session-secret-for-nitosi-rider-suite-2026';
 
     const executor = await createLocalDevPgExecutor();

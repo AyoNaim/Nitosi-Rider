@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDemoDataEnabled } from '../config/demoConfig';
 import {
   getAppBaseUrl,
   getAppEnvironment,
@@ -431,11 +432,12 @@ export async function initializeOrderPayment(
       payment_reference: string;
       requires_pharmacist_confirmation: boolean | number;
       requires_prescription_validation: boolean | number;
+      is_demo: boolean | number;
       reconciliation_status: string | null;
     }>(
       `SELECT o.id, o.customer_id, o.order_number, o.total_kobo, o.status, o.payment_status,
               o.payment_provider, o.payment_reference,
-              o.requires_pharmacist_confirmation, o.requires_prescription_validation,
+              o.requires_pharmacist_confirmation, o.requires_prescription_validation, o.is_demo,
               p.reconciliation_status
        FROM orders o
        LEFT JOIN payments p ON p.order_id = o.id
@@ -445,6 +447,9 @@ export async function initializeOrderPayment(
     );
 
     if (!order) throw new NotFoundError('Order not found.');
+    if (toBool(order.is_demo) && (!isDemoDataEnabled() || isProductionLikeRuntime())) {
+      throw new ForbiddenError('Demo orders cannot initiate live payment transactions.');
+    }
     if (order.customer_id !== customer.id) throw new ForbiddenError('Cannot initialize payment for another customer.');
     if (order.payment_status === 'PAID') throw new ConflictError('Order is already paid.');
     if (order.payment_status === 'REFUNDED' || order.status === 'CANCELLED' || order.status === 'REJECTED') {

@@ -51,6 +51,7 @@ export function mapRiderProfileRow(row: Record<string, unknown>, emailOverride?:
     completedDeliveriesCount: toInt(row.completed_deliveries_count),
     declinedOffersCount: toInt(row.declined_offers_count),
     expiredOffersCount: toInt(row.expired_offers_count),
+    isDemo: toBool(row.is_demo),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };

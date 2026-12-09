@@ -1,12 +1,10 @@
 import crypto from 'node:crypto';
 import { getDb, type DbExecutor } from './client';
 import { hashPassword } from '../middleware/auth';
+import { assertSeedAllowed, isDemoDataEnabled } from '../config/demoConfig';
 
 export function shouldSeedDemoData(): boolean {
-  const flag = process.env.NITOSI_SEED_DEMO?.trim().toLowerCase();
-  if (flag === 'true') return true;
-  if (flag === 'false') return false;
-  return process.env.NODE_ENV !== 'production';
+  return isDemoDataEnabled();
 }
 
 async function ensureBaseSystemConfigAndPartners(db: DbExecutor): Promise<{ partner1Id: string; partner2Id: string }> {
@@ -17,7 +15,7 @@ async function ensureBaseSystemConfigAndPartners(db: DbExecutor): Promise<{ part
     ['active_launch_city', 'Osogbo, Osun State', 'Primary operational launch market'],
     [
       'pharmacy_online_checkout_enabled',
-      'true',
+      isDemoDataEnabled() ? 'true' : 'false',
       'Regulatory gate (PCN Electronic Pharmacy Regulations 2026): sandbox demo enabled when true; must stay disabled in live production until PCN aggregator registration is confirmed.',
     ],
   ];
@@ -56,15 +54,18 @@ export async function rebuildSearchIndex(_db?: DbExecutor): Promise<void> {
   // on businesses, pharmacy_products, and menu_items, so no separate index table sync is required.
 }
 
-export async function seedInitialData(executor?: DbExecutor): Promise<void> {
+export async function seedInitialData(
+  executor?: DbExecutor,
+  options?: { forceProduction?: boolean },
+): Promise<void> {
+  assertSeedAllowed(options);
+
   const db = executor ?? getDb();
   const { partner1Id } = await ensureBaseSystemConfigAndPartners(db);
 
-  if (!shouldSeedDemoData()) {
-    return;
-  }
-
-  const countRow = await db.queryOne<{ count: number | string }>('SELECT COUNT(*)::int AS count FROM businesses');
+  const countRow = await db.queryOne<{ count: number | string }>(
+    'SELECT COUNT(*)::int AS count FROM businesses WHERE is_demo = TRUE',
+  );
   if (Number(countRow?.count ?? 0) > 0) {
     await ensureUpgradeDemoRecords(db);
     await seedDemoRiders(db);
@@ -75,7 +76,9 @@ export async function seedInitialData(executor?: DbExecutor): Promise<void> {
   const inTwoHours = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
 
   await db.withTransaction(async (tx) => {
-    const existingCheck = await tx.queryOne<{ count: number | string }>('SELECT COUNT(*)::int AS count FROM businesses');
+    const existingCheck = await tx.queryOne<{ count: number | string }>(
+      'SELECT COUNT(*)::int AS count FROM businesses WHERE is_demo = TRUE',
+    );
     if (Number(existingCheck?.count ?? 0) > 0) {
       return;
     }
@@ -87,8 +90,8 @@ export async function seedInitialData(executor?: DbExecutor): Promise<void> {
     const restOwner2Id = crypto.randomUUID();
 
     const insertUserSql = `
-      INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, is_demo, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10)
     `;
 
     await tx.execute(insertUserSql, [
@@ -715,9 +718,9 @@ export async function seedInitialData(executor?: DbExecutor): Promise<void> {
         delivery_area, delivery_address, delivery_instructions,
         requires_pharmacist_confirmation, requires_prescription_validation,
         subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
-        status, payment_status, payment_provider, payment_reference,
+        status, payment_status, payment_provider, payment_reference, is_demo,
         created_at, updated_at
-      ) VALUES ($1, $2, 'RESTAURANT', $3, $4, $5, $6, $7, $8, FALSE, FALSE, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+      ) VALUES ($1, $2, 'RESTAURANT', $3, $4, $5, $6, $7, $8, FALSE, FALSE, $9, $10, $11, $12, $13, $14, $15, $16, TRUE, $17, $18)`,
       [
         ord1,
         'ORD-OSG-2081',
@@ -781,9 +784,9 @@ export async function seedInitialData(executor?: DbExecutor): Promise<void> {
         delivery_area, delivery_address, delivery_instructions,
         requires_pharmacist_confirmation, requires_prescription_validation,
         subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
-        status, payment_status, payment_provider, payment_reference,
+        status, payment_status, payment_provider, payment_reference, is_demo,
         created_at, updated_at
-      ) VALUES ($1, $2, 'PHARMACY', $3, $4, $5, $6, $7, $8, FALSE, FALSE, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+      ) VALUES ($1, $2, 'PHARMACY', $3, $4, $5, $6, $7, $8, FALSE, FALSE, $9, $10, $11, $12, $13, $14, $15, $16, TRUE, $17, $18)`,
       [
         ordPharm,
         'ORD-OSG-3014',
@@ -898,7 +901,12 @@ const VALID_SAMPLE_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
 export async function seedDemoRiders(db: DbExecutor): Promise<void> {
-  const countRow = await db.queryOne<{ c: number | string }>('SELECT COUNT(*)::int AS c FROM rider_profiles');
+  if (!isDemoDataEnabled()) {
+    return;
+  }
+  const countRow = await db.queryOne<{ c: number | string }>(
+    'SELECT COUNT(*)::int AS c FROM rider_profiles WHERE is_demo = TRUE',
+  );
   if (Number(countRow?.c ?? 0) > 0) {
     return;
   }
@@ -994,8 +1002,8 @@ export async function seedDemoRiders(db: DbExecutor): Promise<void> {
 
   for (const r of demoRiders) {
     await db.execute(
-      `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, 'RIDER', $6, $7, $8, $8)
+      `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, is_demo, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 'RIDER', $6, $7, TRUE, $8, $8)
        ON CONFLICT (id) DO NOTHING`,
       [r.userId, r.email, riderPasswordHash, r.fullName, r.phone, r.area, r.address, now],
     );
@@ -1006,8 +1014,8 @@ export async function seedDemoRiders(db: DbExecutor): Promise<void> {
          plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
          verification_status, availability_status, operational_state, location_permission_granted,
          approved_at, last_active_at, idle_since_at, completed_deliveries_count, declined_offers_count,
-         created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20)`,
+         is_demo, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, TRUE, $20, $20)`,
       [
         r.riderId,
         r.userId,

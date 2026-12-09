@@ -115,7 +115,14 @@ export function RiderVerificationTab({
                     }`}
                   >
                     <td className="py-3 px-4">
-                      <div className="font-semibold text-[#22221F]">{rider.fullName}</div>
+                      <div className="font-semibold text-[#22221F]">
+                        {rider.fullName}
+                        {rider.isDemo && (
+                          <span className="ml-2 px-1.5 py-0.5 text-[10px] font-mono bg-[#B86B49]/20 text-[#8F4C30] rounded">
+                            DEMO
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-[#45443F] font-mono">{rider.phone}</div>
                     </td>
                     <td className="py-3 px-4 text-xs text-[#45443F]">{rider.operatingArea}</td>

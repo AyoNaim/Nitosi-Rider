@@ -15,6 +15,7 @@ import { listBusinesses, mapPharmacyProductRow } from './searchService';
 import { hydrateOrders } from './orderService';
 import { getAnalyticsSummary } from './analyticsService';
 import { expireOverdueEnquiries, createNotificationSafe } from './jobScheduler';
+import { isDemoDataEnabled } from '../config/demoConfig';
 import { revokeAllUserSessions } from '../middleware/auth';
 import { getLatestVerificationForBusiness } from './verificationService';
 
@@ -75,13 +76,20 @@ export async function recordAuditLogSafe(params: RecordAuditParams, executor?: D
 export async function getAdminDashboardOverview() {
   await expireOverdueEnquiries();
   const db = getDb();
+  const demoEnabled = isDemoDataEnabled();
 
   const usersRes = await db.query(
-    `SELECT id, email, full_name, phone, role, default_area, is_suspended, created_at
-     FROM users ORDER BY created_at DESC LIMIT 100`,
+    `SELECT id, email, full_name, phone, role, default_area, is_suspended, is_demo, created_at
+     FROM users
+     ${demoEnabled ? '' : 'WHERE is_demo = FALSE'}
+     ORDER BY created_at DESC LIMIT 100`,
   );
 
-  const businesses = await listBusinesses({ includeSuspended: true, includeUnverified: true, includeDemo: true });
+  const businesses = await listBusinesses({
+    includeSuspended: true,
+    includeUnverified: true,
+    includeDemo: demoEnabled,
+  });
   const bizMap = new Map(businesses.map((b) => [b.id, b]));
 
   const productRes = await db.query(
@@ -98,10 +106,12 @@ export async function getAdminDashboardOverview() {
 
   const enquiriesRes = await db.query(
     `SELECT e.id, e.reference_code, e.requested_query, e.status, e.fulfilment_preference,
-            e.created_at, e.expires_at, b.name AS business_name, u.full_name AS customer_name
+            e.created_at, e.expires_at, b.name AS business_name, b.is_demo AS business_is_demo,
+            u.full_name AS customer_name, u.is_demo AS customer_is_demo
      FROM availability_enquiries e
      JOIN businesses b ON b.id = e.business_id
      JOIN users u ON u.id = e.customer_id
+     ${demoEnabled ? '' : 'WHERE b.is_demo = FALSE AND u.is_demo = FALSE'}
      ORDER BY e.created_at DESC LIMIT 60`,
   );
 
@@ -111,6 +121,7 @@ export async function getAdminDashboardOverview() {
      FROM orders o
      JOIN users u ON u.id = o.customer_id
      JOIN businesses b ON b.id = o.business_id
+     ${demoEnabled ? '' : 'WHERE o.is_demo = FALSE'}
      ORDER BY o.created_at DESC LIMIT 60`,
   );
   const orders = await hydrateOrders(orderRes.rows);
@@ -119,6 +130,7 @@ export async function getAdminDashboardOverview() {
     `SELECT t.*, u.full_name AS user_name
      FROM support_tickets t
      JOIN users u ON u.id = t.user_id
+     ${demoEnabled ? '' : 'WHERE u.is_demo = FALSE'}
      ORDER BY CASE WHEN t.status = 'OPEN' THEN 0 ELSE 1 END, t.created_at DESC`,
   );
 
@@ -158,8 +170,10 @@ export async function getAdminDashboardOverview() {
   }
 
   return {
+    demoDataEnabled: demoEnabled,
     users: usersRes.rows.map((u) => ({
       ...u,
+      is_demo: toBool(u.is_demo),
       is_suspended: toBool(u.is_suspended) ? 1 : 0,
       created_at: toIso(u.created_at),
     })),
@@ -168,6 +182,7 @@ export async function getAdminDashboardOverview() {
     pharmacyProducts,
     enquiries: enquiriesRes.rows.map((e) => ({
       ...e,
+      is_demo: toBool(e.business_is_demo) || toBool(e.customer_is_demo),
       created_at: toIso(e.created_at),
       expires_at: toIso(e.expires_at),
     })),

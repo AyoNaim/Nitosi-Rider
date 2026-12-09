@@ -58,6 +58,7 @@ export interface OpsRider {
   rejectionReason: string | null;
   suspensionReason: string | null;
   completedDeliveriesCount: number;
+  isDemo?: boolean;
   latestLocation: OpsRiderLocation | null;
   documents: OpsRiderDoc[];
   activeDelivery: OpsActiveDeliverySummary | null;
@@ -118,6 +119,7 @@ export interface OpsDispatchCycle {
   assignedRiderId: string | null;
   assignedAt: string | null;
   escalationReason: string | null;
+  isDemo?: boolean;
   candidatesSnapshot: OpsCandidateSnapshot[];
   offers: OpsDispatchOffer[];
 }
@@ -142,6 +144,7 @@ export interface OpsEmergencyIncident {
   resolvedBy: string | null;
   resolvedAt: string | null;
   resolutionNote: string | null;
+  isDemo?: boolean;
   createdAt: string;
 }
 
@@ -166,6 +169,7 @@ export interface OpsBusiness {
   latitude: number;
   longitude: number;
   phone: string;
+  isDemo?: boolean;
 }
 
 export interface OpsOrderRow {
@@ -183,10 +187,12 @@ export interface OpsOrderRow {
   deliveryId: string | null;
   riderId: string | null;
   deliveryStatus: string | null;
+  isDemo?: boolean;
 }
 
 export interface OpsDispatchOverview {
   postGisEnabled: boolean;
+  demoDataEnabled?: boolean;
   routingProvider: 'VALHALLA' | 'OSRM' | 'OSOGBO_FALLBACK';
   riders: OpsRider[];
   cycles: OpsDispatchCycle[];

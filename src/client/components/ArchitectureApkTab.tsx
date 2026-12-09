@@ -8,20 +8,23 @@ export function ArchitectureApkTab() {
           Native Android APK Build & Expo Workflow
         </h2>
         <p className="text-sm text-[#45443F] leading-relaxed max-w-3xl">
-          The Nítòsí Rider mobile client lives in <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-[#22221F]/15">rider-mobile/</code> as an independent React Native + Expo SDK 53 TypeScript project wired to this authoritative Express + PostgreSQL server. Because this container does not include Android SDK, Gradle, or EAS authentication secrets, no precompiled <code className="font-mono">.apk</code> binary is generated inside the sandbox; run the EAS preview build profile configured in <code className="font-mono">rider-mobile/eas.json</code> to produce the installable Android APK.
+          The Nítòsí Rider mobile client lives in <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-[#22221F]/15">rider-mobile/</code> as an independent React Native + Expo SDK 53 TypeScript project wired to this authoritative Express + PostgreSQL server. Release builds enable Hermes, R8 minification, resource shrinking, native <code className="font-mono">.so</code> compression, and ARM-only ABI splits (<code className="font-mono">arm64-v8a</code> + <code className="font-mono">armeabi-v7a</code>), while keeping background GPS, MapLibre navigation, push notifications, camera uploads, and Better Auth intact.
         </p>
 
         <div className="bg-[#22221F] text-[#EDE9DF] rounded-lg p-4 font-mono text-xs space-y-1.5 overflow-x-auto">
           <div>cd rider-mobile</div>
-          <div>cp .env.example .env  # Set EXPO_PUBLIC_API_URL & EXPO_PUBLIC_WS_URL to your deployed Nítòsí HTTPS URL</div>
-          <div>npm install</div>
-          <div>npx eas login</div>
-          <div>eas build --platform android --profile preview</div>
+          <div>cp .env.example .env  # Set EXPO_PUBLIC_API_URL & EXPO_PUBLIC_WS_URL to https://nitosi-rider.vercel.app</div>
+          <div>npm ci --legacy-peer-deps</div>
+          <div>npx expo install --check</div>
+          <div>eas build --platform android --profile preview   # Produces optimized Release APK</div>
+          <div># Or locally with Android SDK + JDK 17:</div>
+          <div>npx expo prebuild --platform android --clean --non-interactive</div>
+          <div>cd android && ./gradlew assembleRelease -PNITOSI_SPLIT_ABIS=true -PNITOSI_UNIVERSAL_APK=true -PNITOSI_USE_DEBUG_KEYSTORE_FOR_PREVIEW=true</div>
         </div>
 
         <p className="text-xs text-[#45443F]">
           Package ID: <span className="font-mono">com.nitosi.rider</span> · Deep-link scheme:{' '}
-          <span className="font-mono">nitosi-rider://auth</span> · Native modules configured: MapLibre GL Native, Background Location TaskManager + Foreground Service, Expo Notifications, Expo SecureStore, Better Auth Expo.
+          <span className="font-mono">nitosi-rider://auth</span> · Native modules configured: ExpoAsset, MapLibre GL Native, Background Location TaskManager + Foreground Service, Expo Notifications, Expo SecureStore, Better Auth Expo.
         </p>
       </div>
 
