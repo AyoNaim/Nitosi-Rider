@@ -59,7 +59,7 @@ function ensureReleaseSigningHelper(buildGradle) {
   }
 
   // 2. Allow release APK signing via either CI release keystore properties or explicit preview debug-keystore fallback
-  if (!updated.includes('NITOSI_USE_DEBUG_KEYSTORE_FOR_PREVIEW')) {
+  if (!updated.includes('nitosiRelease')) {
     updated = updated.replace(
       /(signingConfigs\s*\{)/,
       `$1
@@ -79,8 +79,8 @@ function ensureReleaseSigningHelper(buildGradle) {
     );
 
     updated = updated.replace(
-      /(\brelease\s*\{[\s\S]*?signingConfig\s+)signingConfigs\.debug/,
-      `$1(project.hasProperty('NITOSI_RELEASE_STORE_FILE') || project.hasProperty('NITOSI_USE_DEBUG_KEYSTORE_FOR_PREVIEW')) ? signingConfigs.nitosiRelease : signingConfigs.debug`,
+      /(\brelease\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
+      `$1if (project.hasProperty('NITOSI_RELEASE_STORE_FILE')) {\n                signingConfig signingConfigs.nitosiRelease\n            } else {\n                signingConfig signingConfigs.debug\n            }`,
     );
   }
 
@@ -92,11 +92,13 @@ function ensureReleaseSigningHelper(buildGradle) {
       `$1
     splits {
         abi {
-            def enableSplits = project.hasProperty('NITOSI_SPLIT_ABIS') && project.property('NITOSI_SPLIT_ABIS').toString() == 'true'
-            enable enableSplits
-            reset()
-            include "armeabi-v7a", "arm64-v8a"
-            universalApk project.hasProperty('NITOSI_UNIVERSAL_APK') && project.property('NITOSI_UNIVERSAL_APK').toString() == 'true'
+            def enableSplits = project.findProperty('NITOSI_SPLIT_ABIS')?.toString() == 'true'
+            enable = enableSplits
+            if (enableSplits) {
+                reset()
+                include "armeabi-v7a", "arm64-v8a"
+                universalApk = (project.findProperty('NITOSI_UNIVERSAL_APK')?.toString() == 'true')
+            }
         }
     }`,
     );
