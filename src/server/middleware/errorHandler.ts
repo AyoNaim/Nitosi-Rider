@@ -51,15 +51,41 @@ export function asyncHandler(
   };
 }
 
-export function isDatabaseConnectivityError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { code?: string; message?: string };
+export function extractSafeErrorCode(err: unknown, depth = 0): string | undefined {
+  if (!err || typeof err !== 'object' || depth > 3) return undefined;
+  const e = err as { code?: unknown; cause?: unknown; errors?: unknown[] };
+  if (typeof e.code === 'string' && e.code.trim()) {
+    return e.code.trim();
+  }
+  if (Array.isArray(e.errors)) {
+    for (const inner of e.errors) {
+      const code = extractSafeErrorCode(inner, depth + 1);
+      if (code) return code;
+    }
+  }
+  if (e.cause) {
+    return extractSafeErrorCode(e.cause, depth + 1);
+  }
+  return undefined;
+}
+
+export function isDatabaseConnectivityError(err: unknown, depth = 0): boolean {
+  if (!err || typeof err !== 'object' || depth > 3) return false;
+  const e = err as { code?: string; message?: string; errors?: unknown[]; cause?: unknown };
   const pgConnectivityCodes = new Set([
     'ECONNREFUSED',
     'ENOTFOUND',
+    'ENETUNREACH',
+    'EAI_AGAIN',
     'ETIMEDOUT',
     'ECONNRESET',
     'EHOSTUNREACH',
+    'EPIPE',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'CERT_HAS_EXPIRED',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'ERR_SSL_WRONG_VERSION_NUMBER',
     '08000',
     '08001',
     '08003',
@@ -71,12 +97,26 @@ export function isDatabaseConnectivityError(err: unknown): boolean {
     '53300',
   ]);
   if (e.code && pgConnectivityCodes.has(e.code)) return true;
+
+  if (Array.isArray(e.errors) && e.errors.some((inner) => isDatabaseConnectivityError(inner, depth + 1))) {
+    return true;
+  }
+  if (e.cause && isDatabaseConnectivityError(e.cause, depth + 1)) {
+    return true;
+  }
+
   const msg = String(e.message || '').toLowerCase();
   return (
     msg.includes('connection terminated') ||
     msg.includes('timeout exceeded when trying to connect') ||
     msg.includes('connect econnrefused') ||
-    msg.includes('the database system is starting up')
+    msg.includes('connect enetunreach') ||
+    msg.includes('getaddrinfo') ||
+    msg.includes('the database system is starting up') ||
+    msg.includes('maxclientsinsessionmode') ||
+    msg.includes('remaining connection slots are reserved') ||
+    msg.includes('too many clients already') ||
+    msg.includes('self-signed certificate')
   );
 }
 

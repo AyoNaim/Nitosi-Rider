@@ -98,8 +98,8 @@ jobs:
             exit 1
           fi
           echo "Found ExpoModulesPackageList at: $PKG_LIST"
-          grep -qn "expo.modules.asset.AssetPackage" "$PKG_LIST"
-          grep -n "AssetPackage" "$PKG_LIST"
+          grep -qn "expo.modules.asset.AssetModule" "$PKG_LIST"
+          grep -n "AssetModule" "$PKG_LIST"
 
       - name: Report APK sizes
         run: |

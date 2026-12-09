@@ -425,6 +425,12 @@ describe('Centralized ENABLE_DEMO_DATA Isolation, Claim Console & Serverless Sta
       expect(statusJson.hasClaimedAdmin).toBe(true);
       expect(statusJson.demoDataEnabled).toBe(false);
 
+      const sessionRes = await fetch(`${lambdaUrl}/api/auth/session`);
+      expect(sessionRes.status).toBe(200);
+      const sessionJson = (await sessionRes.json()) as { authenticated: boolean; user: unknown };
+      expect(sessionJson.authenticated).toBe(false);
+      expect(sessionJson.user).toBeNull();
+
       const badClaimRes = await fetch(`${lambdaUrl}/api/auth/admin/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Origin: lambdaUrl, 'X-Requested-With': 'fetch' },
@@ -443,5 +449,18 @@ describe('Centralized ENABLE_DEMO_DATA Isolation, Claim Console & Serverless Sta
     } finally {
       await new Promise<void>((resolve) => lambdaServer.close(() => resolve()));
     }
+  });
+
+  it('7. Classifies AggregateError/ENETUNREACH and Supavisor pool errors cleanly without masking connectivity failures', async () => {
+    const { extractSafeErrorCode, isDatabaseConnectivityError } = await import('../src/server/middleware/errorHandler');
+
+    const innerIpv6 = Object.assign(new Error('connect ENETUNREACH 2a05:d014::1:5432'), { code: 'ENETUNREACH' });
+    const aggErr = new AggregateError([innerIpv6], '');
+    expect(isDatabaseConnectivityError(aggErr)).toBe(true);
+    expect(extractSafeErrorCode(aggErr)).toBe('ENETUNREACH');
+
+    const supavisorErr = Object.assign(new Error('MaxClientsInSessionMode: max clients reached'), { code: 'XX000' });
+    expect(isDatabaseConnectivityError(supavisorErr)).toBe(true);
+    expect(extractSafeErrorCode(supavisorErr)).toBe('XX000');
   });
 });

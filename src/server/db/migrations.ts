@@ -1,4 +1,6 @@
-import { getDirectDb, type DbExecutor } from './client';
+import { getDb, getDirectDb, type DbExecutor } from './client';
+import { extractSafeErrorCode, isDatabaseConnectivityError } from '../middleware/errorHandler';
+import { emitStructuredLog } from '../middleware/requestLogger';
 
 export interface PostgresMigration {
   id: string;
@@ -840,6 +842,7 @@ ALTER TABLE emergency_incidents ENABLE ROW LEVEL SECURITY;
 `;
 
 export const DEMO_ISOLATION_MIGRATION_SQL = `
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
@@ -924,7 +927,7 @@ let postGisEnabled = false;
 export async function isPostGisEnabled(executor?: DbExecutor): Promise<boolean> {
   if (postGisSupportChecked) return postGisEnabled;
   try {
-    const db = executor ?? getDirectDb();
+    const db = executor ?? getDb();
     const row = await db.queryOne<{ extname: string }>(
       "SELECT extname FROM pg_extension WHERE extname = 'postgis' LIMIT 1",
     );
@@ -937,31 +940,43 @@ export async function isPostGisEnabled(executor?: DbExecutor): Promise<boolean> 
 }
 
 export async function ensureOptionalPostGisSpatialIndex(executor?: DbExecutor): Promise<boolean> {
-  try {
-    const db = executor ?? getDirectDb();
-    await db.exec('CREATE EXTENSION IF NOT EXISTS postgis');
-    await db.exec(
-      `ALTER TABLE rider_latest_location
-       ADD COLUMN IF NOT EXISTS geo_point geography(Point, 4326)
-       GENERATED ALWAYS AS (ST_SetSRID(ST_MakePoint(longitude, latitude), 4326)::geography) STORED`,
-    );
-    await db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_rider_latest_location_gist ON rider_latest_location USING GIST (geo_point)',
-    );
-    postGisSupportChecked = true;
-    postGisEnabled = true;
-    return true;
-  } catch {
-    postGisSupportChecked = true;
-    postGisEnabled = false;
-    return false;
+  const candidates: DbExecutor[] = executor
+    ? [executor]
+    : process.env.DIRECT_DATABASE_URL?.trim()
+      ? [getDirectDb(), getDb()]
+      : [getDb()];
+
+  for (const db of candidates) {
+    try {
+      await db.exec('CREATE EXTENSION IF NOT EXISTS postgis');
+      await db.exec(
+        `ALTER TABLE rider_latest_location
+         ADD COLUMN IF NOT EXISTS geo_point geography(Point, 4326)
+         GENERATED ALWAYS AS (ST_SetSRID(ST_MakePoint(longitude, latitude), 4326)::geography) STORED`,
+      );
+      await db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_rider_latest_location_gist ON rider_latest_location USING GIST (geo_point)',
+      );
+      postGisSupportChecked = true;
+      postGisEnabled = true;
+      return true;
+    } catch (err) {
+      if (isDatabaseConnectivityError(err) && db !== candidates[candidates.length - 1]) {
+        continue;
+      }
+      postGisSupportChecked = true;
+      postGisEnabled = false;
+      return false;
+    }
   }
+  postGisSupportChecked = true;
+  postGisEnabled = false;
+  return false;
 }
 
 const MIGRATION_ADVISORY_LOCK_KEY = 72839104;
 
-export async function runMigrations(executor?: DbExecutor): Promise<{ applied: string[]; skipped: string[] }> {
-  const db = executor ?? getDirectDb();
+async function runMigrationsOnExecutor(db: DbExecutor): Promise<{ applied: string[]; skipped: string[] }> {
   const applied: string[] = [];
   const skipped: string[] = [];
 
@@ -981,27 +996,15 @@ export async function runMigrations(executor?: DbExecutor): Promise<{ applied: s
     };
   }
 
-  // Try advisory lock with bounded wait so concurrent cold starts serialize without hanging permanently
-  let lockAcquired = false;
-  for (let attempt = 0; attempt < 15; attempt++) {
-    try {
-      const lockRes = await db.queryOne<{ acquired: boolean }>(
-        'SELECT pg_try_advisory_lock($1) AS acquired',
-        [MIGRATION_ADVISORY_LOCK_KEY],
-      );
-      if (lockRes?.acquired) {
-        lockAcquired = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    } catch {
-      // Embedded/test executors that do not support session advisory locks safely execute sequentially
-      break;
-    }
-  }
+  return db.withTransaction(async (tx) => {
+    // Transaction-scoped advisory lock works safely across both direct PG and Supavisor transaction pooling (:6543)
+    await tx
+      .withTransaction(async (lockTx) => {
+        await lockTx.queryOne('SELECT pg_advisory_xact_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
+      })
+      .catch(() => {});
 
-  try {
-    const appliedRes = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
+    const appliedRes = await tx.query<{ id: string }>('SELECT id FROM schema_migrations');
     const appliedSet = new Set(appliedRes.rows.map((r) => r.id));
 
     for (const migration of MIGRATIONS) {
@@ -1010,9 +1013,9 @@ export async function runMigrations(executor?: DbExecutor): Promise<{ applied: s
         continue;
       }
 
-      await db.withTransaction(async (tx) => {
-        await tx.exec(migration.sql);
-        await tx.execute(
+      await tx.withTransaction(async (savepointTx) => {
+        await savepointTx.exec(migration.sql);
+        await savepointTx.execute(
           'INSERT INTO schema_migrations (id, applied_at) VALUES ($1, NOW()) ON CONFLICT (id) DO NOTHING',
           [migration.id],
         );
@@ -1021,9 +1024,26 @@ export async function runMigrations(executor?: DbExecutor): Promise<{ applied: s
     }
 
     return { applied, skipped };
-  } finally {
-    if (lockAcquired) {
-      await db.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {});
+  });
+}
+
+export async function runMigrations(executor?: DbExecutor): Promise<{ applied: string[]; skipped: string[] }> {
+  if (executor) {
+    return runMigrationsOnExecutor(executor);
+  }
+
+  const hasDirectUrl = Boolean(process.env.DIRECT_DATABASE_URL?.trim());
+  const primary = hasDirectUrl ? getDirectDb() : getDb();
+
+  try {
+    return await runMigrationsOnExecutor(primary);
+  } catch (err) {
+    if (hasDirectUrl && isDatabaseConnectivityError(err)) {
+      emitStructuredLog('warn', 'migrations_direct_db_fallback_to_pool', {
+        errorCode: extractSafeErrorCode(err) || 'CONNECTIVITY_ERROR',
+      });
+      return runMigrationsOnExecutor(getDb());
     }
+    throw err;
   }
 }

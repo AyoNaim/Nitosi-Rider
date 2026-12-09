@@ -3,12 +3,24 @@ import type { Request, Response } from 'express';
 import { getDemoDataConfig } from './config/demoConfig';
 import { EnvConfigurationError, getAppEnvironment, isProductionLikeRuntime, validateServerEnv } from './config/env';
 import { ensureOptionalPostGisSpatialIndex, runMigrations } from './db/migrations';
-import { isDatabaseConnectivityError } from './middleware/errorHandler';
+import { extractSafeErrorCode, isDatabaseConnectivityError } from './middleware/errorHandler';
 import { emitStructuredLog, getRequestId } from './middleware/requestLogger';
 import { logGoogleOAuthStartupDiagnostics } from './services/googleAuthService';
 import { createApiApp } from './app';
 
 type ApiApp = ReturnType<typeof createApiApp>;
+type ServerlessStage = 'env_validation' | 'migrations' | 'postgis_check' | 'app_init' | 'request_dispatch';
+
+class StageError extends Error {
+  readonly stage: ServerlessStage;
+  readonly causeErr: unknown;
+
+  constructor(stage: ServerlessStage, causeErr: unknown) {
+    super(causeErr instanceof Error ? causeErr.message : String(causeErr));
+    this.stage = stage;
+    this.causeErr = causeErr;
+  }
+}
 
 let appPromise: Promise<ApiApp> | null = null;
 
@@ -25,14 +37,34 @@ async function initializeServerlessApp(): Promise<ApiApp> {
     hasSessionSecret: Boolean(process.env.SESSION_SECRET?.trim()),
   });
 
-  validateServerEnv({
-    requireDatabase: isProductionLikeRuntime() || Boolean(process.env.DATABASE_URL?.trim()),
-  });
-  await runMigrations();
-  await ensureOptionalPostGisSpatialIndex();
-  logGoogleOAuthStartupDiagnostics();
-  // Note: Do NOT auto-seed demo/sample records or start setInterval schedulers in serverless functions.
-  const app = createApiApp();
+  try {
+    validateServerEnv({
+      requireDatabase: isProductionLikeRuntime() || Boolean(process.env.DATABASE_URL?.trim()),
+    });
+  } catch (err) {
+    throw new StageError('env_validation', err);
+  }
+
+  try {
+    await runMigrations();
+  } catch (err) {
+    throw new StageError('migrations', err);
+  }
+
+  try {
+    await ensureOptionalPostGisSpatialIndex();
+  } catch (err) {
+    throw new StageError('postgis_check', err);
+  }
+
+  let app: ApiApp;
+  try {
+    logGoogleOAuthStartupDiagnostics();
+    // Note: Do NOT auto-seed demo/sample records or start setInterval schedulers in serverless functions.
+    app = createApiApp();
+  } catch (err) {
+    throw new StageError('app_init', err);
+  }
 
   emitStructuredLog('info', 'vercel_cold_start_ready', {
     environment: env,
@@ -104,35 +136,47 @@ export default async function handler(req: Request, res: Response) {
 
   try {
     const app = await getInitializedApp();
-    await dispatchExpressRequest(app, req, res);
-  } catch (err) {
-    const isConfigErr = err instanceof EnvConfigurationError;
-    const isDbErr = isDatabaseConnectivityError(err);
+    try {
+      await dispatchExpressRequest(app, req, res);
+    } catch (dispatchErr) {
+      throw new StageError('request_dispatch', dispatchErr);
+    }
+  } catch (caught) {
+    const stage: ServerlessStage = caught instanceof StageError ? caught.stage : 'request_dispatch';
+    const rootErr = caught instanceof StageError ? caught.causeErr : caught;
+
+    const isConfigErr = rootErr instanceof EnvConfigurationError;
+    const isDbErr = isDatabaseConnectivityError(rootErr);
+    const reasonCode = extractSafeErrorCode(rootErr);
     const statusCode = isDbErr ? 503 : 500;
     const errorCode = isConfigErr
-      ? err.code
+      ? rootErr.code
       : isDbErr
         ? 'DATABASE_UNAVAILABLE'
         : 'INTERNAL_SERVER_ERROR';
 
     emitStructuredLog('error', 'vercel_handler_failed', {
       requestId,
+      stage,
       route: req.url,
       method: req.method,
       errorCategory: errorCode,
+      reasonCode,
       durationMs: Date.now() - startedAt,
-      message: err instanceof Error ? err.message : String(err),
+      message: rootErr instanceof Error ? rootErr.message : String(rootErr),
     });
 
     if (!res.headersSent) {
       res.status(statusCode).json({
         error: {
           code: errorCode,
+          stage,
+          ...(reasonCode ? { reasonCode } : {}),
           message: isConfigErr
-            ? err.message
+            ? rootErr.message
             : isDbErr
               ? 'Database temporarily unavailable. Please try again shortly.'
-              : 'Service temporarily unavailable. Please try again.',
+              : `Service temporarily unavailable during ${stage}${reasonCode ? ` (${reasonCode})` : ''}. Please try again.`,
           requestId,
         },
       });
