@@ -11491,17 +11491,6 @@ async function registerRiderAccount(input) {
   const vehicleModel = (input.vehicleModel || "Motorcycle").trim() || "Motorcycle";
   const emergencyContactName = (input.emergencyContactName || "").trim();
   const emergencyContactPhone = (input.emergencyContactPhone || "").trim();
-<<<<<<< HEAD
-  let bridgeResult;
-  try {
-    bridgeResult = await resolveOrLinkUserForRiderRegistration({
-      email: input.email,
-      fullName: input.fullName,
-      phone: input.phone,
-      passwordHash,
-      defaultArea: operatingArea,
-      residentialAddress
-=======
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const riderId = crypto20.randomUUID();
   let txResult;
@@ -11555,7 +11544,6 @@ async function registerRiderAccount(input) {
         token: bridgeResult.token,
         riderRow
       };
->>>>>>> 0940e18 (fix: rider submit application error)
     });
   } catch (err) {
     if (err && typeof err === "object") {
@@ -11563,34 +11551,6 @@ async function registerRiderAccount(input) {
     }
     throw err;
   }
-<<<<<<< HEAD
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const riderId = crypto20.randomUUID();
-  const db = getDb();
-  await db.execute(
-    `INSERT INTO rider_profiles (
-       id, user_id, full_name, phone, residential_address, operating_area,
-       vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
-       verification_status, availability_status, operational_state, location_permission_granted,
-       created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $11, $12)`,
-    [
-      riderId,
-      bridgeResult.user.id,
-      input.fullName,
-      input.phone,
-      residentialAddress,
-      operatingArea,
-      plateNumber,
-      vehicleModel,
-      emergencyContactName,
-      emergencyContactPhone,
-      nowIso,
-      nowIso
-    ]
-  );
-=======
->>>>>>> 0940e18 (fix: rider submit application error)
   await createNotificationSafe({
     userId: txResult.user.id,
     title: "Rider Profile Created",
@@ -16331,14 +16291,11 @@ data: ${JSON.stringify({
 }
 
 // src/server/vercelHandler.ts
-<<<<<<< HEAD
-=======
 var config = {
   api: {
     bodyParser: false
   }
 };
->>>>>>> 0940e18 (fix: rider submit application error)
 var StageError = class extends Error {
   constructor(stage, causeErr) {
     super(causeErr instanceof Error ? causeErr.message : String(causeErr));

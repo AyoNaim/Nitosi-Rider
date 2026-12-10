@@ -117,19 +117,6 @@ export default function App() {
         await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
       }
     } catch (err) {
-<<<<<<< HEAD
-      await clearStoredRiderToken();
-      setRider(null);
-      setDocuments([]);
-      setActiveDelivery(null);
-      setPendingOffers([]);
-      if (err instanceof ApiRequestError && err.status === 403) {
-        setAuthNotice(
-          'This Google account does not have a Nítòsí Rider profile. Apply as a rider below or sign in with your rider account.',
-        );
-      } else if (err instanceof ApiRequestError && err.status === 401 && hasBootedRef.current) {
-        setAuthNotice('Your rider session expired. Please sign in again.');
-=======
       if (err instanceof ApiRequestError && (err.status === 401 || err.status === 403)) {
         await clearStoredRiderToken();
         setRider(null);
@@ -149,7 +136,6 @@ export default function App() {
             ? err.message
             : 'Unable to reach Nítòsí servers right now. Check your connection and try again.',
         );
->>>>>>> 0940e18 (fix: rider submit application error)
       }
     } finally {
       hasBootedRef.current = true;

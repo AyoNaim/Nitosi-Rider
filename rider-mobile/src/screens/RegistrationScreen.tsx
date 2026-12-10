@@ -66,17 +66,11 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
   const [uploadProgress, setUploadProgress] = useState(0);
   const [phaseLabel, setPhaseLabel] = useState('');
 
-<<<<<<< HEAD
-  // Tracks if the rider account was already created during a retryable upload step
-  const accountCreatedRef = useRef(false);
-  const [accountCreated, setAccountCreated] = useState(false);
-=======
   // Tracks completed steps so retries resume without duplicating account creation or photo uploads
   const accountCreatedRef = useRef(false);
   const [accountCreated, setAccountCreated] = useState(false);
   const uploadedPhotoUriRef = useRef<string | null>(null);
   const uploadIdempotencyKeyRef = useRef<string>(`upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
->>>>>>> 0940e18 (fix: rider submit application error)
 
   const phoneRef = useRef<TextInput>(null);
   const emailRef = useRef<TextInput>(null);
@@ -116,13 +110,8 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
     if (trimmedName.length < 2) {
       nextErrors.fullName = 'Enter your full legal name (at least 2 characters).';
     }
-<<<<<<< HEAD
-    if (digitsPhone.length < 7) {
-      nextErrors.phone = 'Enter a valid Nigerian phone number.';
-=======
     if (digitsPhone.length < 10) {
       nextErrors.phone = 'Enter a valid Nigerian phone number (at least 10 digits).';
->>>>>>> 0940e18 (fix: rider submit application error)
     }
     if (!trimmedEmail || !EMAIL_PATTERN.test(trimmedEmail)) {
       nextErrors.email = 'Enter a valid email address.';
@@ -170,16 +159,6 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
         setAccountCreated(true);
       }
 
-<<<<<<< HEAD
-      setPhaseLabel('Uploading vehicle photograph...');
-      setUploadProgress(0.22);
-      await riderApi.uploadVehiclePhotoFromUri(
-        selectedPhoto.uri,
-        selectedPhoto.mimeType,
-        selectedPhoto.filename,
-        (fraction) => setUploadProgress(Math.max(0.22, Math.min(0.92, fraction))),
-      );
-=======
       if (uploadedPhotoUriRef.current !== selectedPhoto.uri) {
         setPhaseLabel('Uploading vehicle photograph...');
         setUploadProgress(0.22);
@@ -192,7 +171,6 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
         );
         uploadedPhotoUriRef.current = selectedPhoto.uri;
       }
->>>>>>> 0940e18 (fix: rider submit application error)
 
       setPhaseLabel('Submitting application for verification...');
       setUploadProgress(0.96);
@@ -201,13 +179,6 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
 
       await onRegistered();
     } catch (err) {
-<<<<<<< HEAD
-      if (err instanceof ApiRequestError && err.status === 409) {
-        setDuplicateEmailHit(true);
-        setSubmitError(
-          'An account with this email already exists. Sign in with your existing password or Google account.',
-        );
-=======
       if (err instanceof ApiRequestError) {
         if (err.status === 409) {
           setDuplicateEmailHit(true);
@@ -220,7 +191,6 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
         } else {
           setSubmitError(err.message);
         }
->>>>>>> 0940e18 (fix: rider submit application error)
       } else {
         setSubmitError(
           err instanceof Error
@@ -421,28 +391,19 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
                   selectedPhoto={selectedPhoto}
                   uploading={submitting}
                   uploadProgress={uploadProgress}
-<<<<<<< HEAD
-                  error={photoError}
-                  disabled={submitting}
-                  onPhotoSelected={(photo) => {
-=======
                   uploadedConfirmed={Boolean(selectedPhoto && uploadedPhotoUriRef.current === selectedPhoto.uri)}
                   error={photoError}
                   disabled={submitting}
                   onPhotoSelected={(photo) => {
                     uploadedPhotoUriRef.current = null;
                     uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
->>>>>>> 0940e18 (fix: rider submit application error)
                     setSelectedPhoto(photo);
                     setPhotoError(null);
                     setSubmitError(null);
                   }}
                   onPhotoRemoved={() => {
-<<<<<<< HEAD
-=======
                     uploadedPhotoUriRef.current = null;
                     uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
->>>>>>> 0940e18 (fix: rider submit application error)
                     setSelectedPhoto(null);
                     setPhotoError(null);
                   }}

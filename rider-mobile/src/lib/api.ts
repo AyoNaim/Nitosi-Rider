@@ -351,18 +351,11 @@ export const riderApi = {
 
   async uploadVehiclePhotoFromUri(
     uri: string,
-<<<<<<< HEAD
-    mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
-    filename: string,
-    onProgress?: (fraction: number) => void,
-  ) {
-=======
     mimeType: UploadImageMimeType,
     filename: string,
     onProgress?: (fraction: number) => void,
     idempotencyKey?: string,
   ): Promise<{ document: RiderDocument; reapprovalTriggered: boolean }> {
->>>>>>> 0940e18 (fix: rider submit application error)
     const token = await getStoredRiderToken();
     if (!token) {
       throw new ApiRequestError(
@@ -536,19 +529,11 @@ export const riderApi = {
     if (!blob || blob.size === 0) {
       throw new ApiRequestError(400, 'EMPTY_FILE', 'Selected image file is empty. Choose another photo.');
     }
-<<<<<<< HEAD
-    if (blob.size > 5 * 1024 * 1024) {
-      throw new ApiRequestError(
-        413,
-        'FILE_TOO_LARGE',
-        'Image exceeds the 5 MB limit. Choose a smaller photo or retake with standard resolution.',
-=======
     if (blob.size > VERCEL_SAFE_UPLOAD_BYTES) {
       throw new ApiRequestError(
         413,
         'FILE_TOO_LARGE',
         'Image exceeds the 4 MB upload limit. Choose a smaller photo or retake with standard resolution.',
->>>>>>> 0940e18 (fix: rider submit application error)
       );
     }
 
@@ -556,19 +541,10 @@ export const riderApi = {
 
     const payload = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-<<<<<<< HEAD
-      xhr.open('POST', `${API_BASE_URL}/api/rider/verification/vehicle-photo`);
-      xhr.timeout = 25_000;
-      xhr.setRequestHeader('Content-Type', mimeType);
-      xhr.setRequestHeader('X-Filename', encodeURIComponent(filename));
-      if (token) {
-        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-=======
       xhr.open('POST', endpoint);
       xhr.timeout = 35_000;
       for (const [k, v] of Object.entries(baseHeaders)) {
         xhr.setRequestHeader(k, v);
->>>>>>> 0940e18 (fix: rider submit application error)
       }
 
       xhr.upload.onprogress = (evt) => {
@@ -588,10 +564,6 @@ export const riderApi = {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(parsed);
         } else {
-<<<<<<< HEAD
-          const parsedErr = extractMobileApiError(parsed, 'UPLOAD_FAILED', 'Upload failed');
-          reject(new ApiRequestError(xhr.status || 500, parsedErr.code, parsedErr.message));
-=======
           if (xhr.status === 401) {
             clearStoredRiderToken().catch(() => {});
           }
@@ -610,17 +582,10 @@ export const riderApi = {
               parsedErr.requestId,
             ),
           );
->>>>>>> 0940e18 (fix: rider submit application error)
         }
       };
 
       xhr.onerror = () => {
-<<<<<<< HEAD
-        reject(new ApiRequestError(0, 'NETWORK_ERROR', 'Network error while uploading motorcycle photo. Check your connection and retry.'));
-      };
-      xhr.ontimeout = () => {
-        reject(new ApiRequestError(408, 'UPLOAD_TIMEOUT', 'Upload timed out. Check your connection and try again.'));
-=======
         reject(
           new ApiRequestError(
             0,
@@ -633,7 +598,6 @@ export const riderApi = {
         reject(
           new ApiRequestError(408, 'UPLOAD_TIMEOUT', 'Upload timed out. Check your connection and try again.'),
         );
->>>>>>> 0940e18 (fix: rider submit application error)
       };
 
       xhr.send(blob);

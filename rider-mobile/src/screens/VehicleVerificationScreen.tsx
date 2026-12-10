@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-import React, { useEffect, useState } from 'react';
-=======
 import React, { useEffect, useRef, useState } from 'react';
->>>>>>> 0940e18 (fix: rider submit application error)
 import {
   ActivityIndicator,
   BackHandler,
@@ -86,23 +82,15 @@ export function VehicleVerificationScreen({
     setUploading(true);
     setUploadProgress(0.12);
     try {
-<<<<<<< HEAD
-      if (selectedPhoto) {
-=======
       if (selectedPhoto && uploadedPhotoUriRef.current !== selectedPhoto.uri) {
->>>>>>> 0940e18 (fix: rider submit application error)
         await riderApi.uploadVehiclePhotoFromUri(
           selectedPhoto.uri,
           selectedPhoto.mimeType,
           selectedPhoto.filename,
           (fraction) => setUploadProgress(Math.max(0.18, Math.min(0.92, fraction))),
-<<<<<<< HEAD
-        );
-=======
           uploadIdempotencyKeyRef.current,
         );
         uploadedPhotoUriRef.current = selectedPhoto.uri;
->>>>>>> 0940e18 (fix: rider submit application error)
         setUploadedConfirmed(true);
       }
 
@@ -190,21 +178,15 @@ export function VehicleVerificationScreen({
             error={error}
             disabled={uploading}
             onPhotoSelected={(photo) => {
-<<<<<<< HEAD
-=======
               uploadedPhotoUriRef.current = null;
               uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
->>>>>>> 0940e18 (fix: rider submit application error)
               setSelectedPhoto(photo);
               setUploadedConfirmed(false);
               setError(null);
             }}
             onPhotoRemoved={() => {
-<<<<<<< HEAD
-=======
               uploadedPhotoUriRef.current = null;
               uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
->>>>>>> 0940e18 (fix: rider submit application error)
               setSelectedPhoto(null);
               setUploadedConfirmed(false);
               setError(null);

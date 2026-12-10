@@ -124,15 +124,6 @@ export async function registerRiderAccount(input: {
 
   let txResult: { user: AuthUser; token: string; riderRow: Record<string, unknown> };
   try {
-<<<<<<< HEAD
-    bridgeResult = await resolveOrLinkUserForRiderRegistration({
-      email: input.email,
-      fullName: input.fullName,
-      phone: input.phone,
-      passwordHash,
-      defaultArea: operatingArea,
-      residentialAddress,
-=======
     txResult = await withTransaction(async (tx) => {
       let bridgeResult: { user: AuthUser; token: string; linkedExisting: boolean };
       try {
@@ -185,7 +176,6 @@ export async function registerRiderAccount(input: {
         token: bridgeResult.token,
         riderRow,
       };
->>>>>>> 0940e18 (fix: rider submit application error)
     });
   } catch (err) {
     if (err && typeof err === 'object') {
@@ -194,36 +184,6 @@ export async function registerRiderAccount(input: {
     throw err;
   }
 
-<<<<<<< HEAD
-  const nowIso = new Date().toISOString();
-  const riderId = crypto.randomUUID();
-  const db = getDb();
-
-  await db.execute(
-    `INSERT INTO rider_profiles (
-       id, user_id, full_name, phone, residential_address, operating_area,
-       vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
-       verification_status, availability_status, operational_state, location_permission_granted,
-       created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $11, $12)`,
-    [
-      riderId,
-      bridgeResult.user.id,
-      input.fullName,
-      input.phone,
-      residentialAddress,
-      operatingArea,
-      plateNumber,
-      vehicleModel,
-      emergencyContactName,
-      emergencyContactPhone,
-      nowIso,
-      nowIso,
-    ],
-  );
-
-=======
->>>>>>> 0940e18 (fix: rider submit application error)
   await createNotificationSafe({
     userId: txResult.user.id,
     title: 'Rider Profile Created',
