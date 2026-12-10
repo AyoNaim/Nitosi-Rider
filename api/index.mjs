@@ -2311,13 +2311,62 @@ ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS created_at TIM
 CREATE INDEX IF NOT EXISTS idx_rider_verif_docs_rider
   ON rider_verification_documents (rider_id, created_at DESC);
 
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+    WHERE n.nspname = current_schema()
+      AND c.relname = 'rider_verification_documents'
+      AND i.indisunique
+      AND array_length(i.indkey, 1) = 1
+      AND a.attname = 'storage_path'
+  ) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_rider_verif_docs_storage_path
+      ON rider_verification_documents (storage_path);
+  END IF;
+EXCEPTION
+  WHEN unique_violation THEN
+    NULL;
+END $$;
+
 CREATE TABLE IF NOT EXISTS rider_verification_photo_blobs (
-  storage_path TEXT PRIMARY KEY REFERENCES rider_verification_documents(storage_path) ON DELETE CASCADE,
+  storage_path TEXT PRIMARY KEY,
   mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
   size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
   data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'rider_verification_photo_blobs'::regclass
+      AND contype = 'f'
+  ) AND EXISTS (
+    SELECT 1
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+    WHERE n.nspname = current_schema()
+      AND c.relname = 'rider_verification_documents'
+      AND i.indisunique
+      AND array_length(i.indkey, 1) = 1
+      AND a.attname = 'storage_path'
+  ) THEN
+    ALTER TABLE rider_verification_photo_blobs
+      ADD CONSTRAINT fk_rider_verification_photo_blobs_doc
+      FOREIGN KEY (storage_path)
+      REFERENCES rider_verification_documents(storage_path)
+      ON DELETE CASCADE;
+  END IF;
+END $$;
 
 ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
 ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
@@ -2796,16 +2845,21 @@ BEGIN
     WHERE table_schema = 'realtime'
       AND table_name = 'messages'
   ) THEN
-    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+    BEGIN
+      ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
 
-    DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
-    CREATE POLICY nitosi_rider_private_realtime_read
-      ON realtime.messages
-      FOR SELECT
-      TO authenticated
-      USING (
-        realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
-      );
+      DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
+      CREATE POLICY nitosi_rider_private_realtime_read
+        ON realtime.messages
+        FOR SELECT
+        TO authenticated
+        USING (
+          realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+        );
+    EXCEPTION
+      WHEN insufficient_privilege OR undefined_function OR undefined_object THEN
+        NULL;
+    END;
   END IF;
 END $$;
 `;

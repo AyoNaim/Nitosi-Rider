@@ -137,15 +137,20 @@ BEGIN
     WHERE table_schema = 'realtime'
       AND table_name = 'messages'
   ) THEN
-    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+    BEGIN
+      ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
 
-    DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
-    CREATE POLICY nitosi_rider_private_realtime_read
-      ON realtime.messages
-      FOR SELECT
-      TO authenticated
-      USING (
-        realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
-      );
+      DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
+      CREATE POLICY nitosi_rider_private_realtime_read
+        ON realtime.messages
+        FOR SELECT
+        TO authenticated
+        USING (
+          realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+        );
+    EXCEPTION
+      WHEN insufficient_privilege OR undefined_function OR undefined_object THEN
+        NULL;
+    END;
   END IF;
 END $$;

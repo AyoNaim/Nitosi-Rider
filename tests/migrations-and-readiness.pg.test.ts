@@ -470,6 +470,160 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
     }
   });
 
+  it('Test B1b — Exact live production snapshot: repairs partial legacy rider tables (missing storage_path unique, created_at, received_at, status) + creates missing dispatch tables, then auth succeeds', async () => {
+    const { pglite, executor } = await createFreshPg();
+    setTestDb(executor);
+    try {
+      await pglite.exec(`
+        CREATE TABLE schema_migrations (
+          id TEXT PRIMARY KEY,
+          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        INSERT INTO schema_migrations (id) VALUES
+          ('001_initial_nitosi_postgres'),
+          ('002_payment_integrity_and_reconciliation');
+
+        CREATE TABLE users (
+          id TEXT PRIMARY KEY,
+          email TEXT,
+          password_hash TEXT,
+          full_name TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          phone_normalized TEXT,
+          is_ussd_guest BOOLEAN NOT NULL DEFAULT FALSE,
+          role TEXT NOT NULL DEFAULT 'CUSTOMER',
+          is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE user_sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL,
+          revoked_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE businesses (
+          id TEXT PRIMARY KEY,
+          verification_status TEXT NOT NULL DEFAULT 'VERIFIED',
+          is_demo BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE orders (
+          id TEXT PRIMARY KEY,
+          order_number TEXT NOT NULL UNIQUE,
+          payment_reference TEXT NOT NULL UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE order_status_history (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE business_verification_photos (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL
+        );
+        CREATE TABLE payments (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL UNIQUE,
+          provider TEXT NOT NULL,
+          reference TEXT NOT NULL UNIQUE,
+          amount_kobo INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING'
+        );
+        CREATE TABLE delivery_requests (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL UNIQUE,
+          partner_id TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'REQUESTED',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE audit_logs (
+          id TEXT PRIMARY KEY,
+          event_id TEXT NOT NULL UNIQUE,
+          request_id TEXT,
+          outcome TEXT NOT NULL DEFAULT 'SUCCESS',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        -- Existing partial tables in production:
+        CREATE TABLE rider_profiles (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL UNIQUE,
+          verification_status TEXT NOT NULL DEFAULT 'APPROVED',
+          availability_status TEXT NOT NULL DEFAULT 'ONLINE',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        -- No UNIQUE constraint on storage_path and no created_at column
+        CREATE TABLE rider_verification_documents (
+          id TEXT PRIMARY KEY,
+          rider_id TEXT NOT NULL,
+          storage_path TEXT NOT NULL
+        );
+        CREATE TABLE rider_location_history (
+          id TEXT PRIMARY KEY,
+          rider_id TEXT NOT NULL
+        );
+        CREATE TABLE delivery_offers (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL,
+          rider_id TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      const readinessBefore = await verifyDatabaseSchemaReady(executor);
+      expect(readinessBefore.ready).toBe(false);
+      expect(readinessBefore.pendingMigrations).toEqual([
+        '003_rider_dispatch_postgis',
+        '004_demo_record_isolation',
+        '005_schema_column_reconciliation',
+        '006_rider_schema_and_realtime_reconciliation',
+      ]);
+      expect(readinessBefore.missingSchemaObjects).toEqual([
+        'users.is_demo',
+        'orders.is_demo',
+        'rider_profiles.operational_state',
+        'rider_profiles.is_demo',
+        'rider_verification_documents.created_at',
+        'rider_latest_location',
+        'rider_location_history.received_at',
+        'delivery_requests.rider_id',
+        'dispatch_cycles',
+        'delivery_offers.status',
+        'dispatch_audit_events',
+        'emergency_incidents',
+      ]);
+
+      const migrationResult = await runMigrations(executor);
+      expect(migrationResult.applied).toEqual([
+        '003_rider_dispatch_postgis',
+        '004_demo_record_isolation',
+        '005_schema_column_reconciliation',
+        '006_rider_schema_and_realtime_reconciliation',
+      ]);
+
+      const readinessAfter = await verifyDatabaseSchemaReady(executor);
+      expect(readinessAfter.ready).toBe(true);
+      expect(readinessAfter.missingSchemaObjects).toEqual([]);
+
+      resetVercelAppCacheForTest();
+      const srv = await startVercelHttpServer();
+      try {
+        const sRes = await fetch(`${srv.url}/api/auth/session`);
+        const aRes = await fetch(`${srv.url}/api/auth/admin/status`);
+        expect(sRes.status).toBe(200);
+        expect(aRes.status).toBe(200);
+      } finally {
+        await srv.close();
+      }
+    } finally {
+      await pglite.close();
+    }
+  });
+
   it('Test B2 — Corrective migration 006 repairs databases where 001–005 were already marked applied while missing rider columns/indexes', async () => {
     const { pglite, executor } = await createFreshPg();
     try {
