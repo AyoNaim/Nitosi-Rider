@@ -10,6 +10,7 @@ import type { OpsDispatchOverview } from './client/types';
 
 type ConsoleTab = 'MAP' | 'RIDERS' | 'DISPATCH' | 'APK';
 
+
 export default function App() {
   const [loadingAuth, setLoadingAuth] = useState(true);
   const [hasClaimedAdmin, setHasClaimedAdmin] = useState(true);
