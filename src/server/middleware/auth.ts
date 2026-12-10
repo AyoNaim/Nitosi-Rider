@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getRequiredSessionSecret } from '../config/env';
 import { getDb, toBool, type DbExecutor } from '../db/client';
+import { reconcileRiderTableConstraints } from '../db/reconcileRiderConstraints';
 import type { AuthUser, UserRole } from '../../shared/types';
-import { ConflictError, ForbiddenError, UnauthorizedError } from './errorHandler';
+import { ConflictError, extractPgErrorDetails, ForbiddenError, UnauthorizedError } from './errorHandler';
 import { emitStructuredLog } from './requestLogger';
 
 export const SESSION_COOKIE_NAME = 'nitosi_session';
@@ -496,7 +497,7 @@ export async function requireRiderIdentity(req: Request): Promise<RiderIdentityC
     throw new ForbiddenError('This endpoint is restricted to registered Nítòsí delivery riders.');
   }
   const db = getDb();
-  const rider = await db.queryOne<{
+  let rider = await db.queryOne<{
     id: string;
     verification_status: string;
     availability_status: string;
@@ -510,7 +511,61 @@ export async function requireRiderIdentity(req: Request): Promise<RiderIdentityC
     [req.authUser.id],
   );
   if (!rider) {
-    throw new ForbiddenError('Rider registration profile not found for this account.');
+    const insertRecoveredProfile = async () => {
+      const nowIso = new Date().toISOString();
+      await db.execute(
+        `INSERT INTO rider_profiles (
+           id, user_id, full_name, phone, residential_address, operating_area,
+           vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
+           verification_status, availability_status, operational_state, location_permission_granted,
+           created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', '', 'Motorcycle', '', '', 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $7, $8)
+         ON CONFLICT (user_id) DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          req.authUser!.id,
+          req.authUser!.fullName || 'Nítòsí Rider',
+          req.authUser!.phone || '',
+          req.authUser!.savedAddress || '',
+          req.authUser!.defaultArea || 'Oke-Fia',
+          nowIso,
+          nowIso,
+        ],
+      );
+    };
+
+    try {
+      await insertRecoveredProfile();
+    } catch (recoverErr) {
+      const pgCode = extractPgErrorDetails(recoverErr).code;
+      if (pgCode === '23514' || pgCode === '22001') {
+        await reconcileRiderTableConstraints();
+        await insertRecoveredProfile();
+      } else {
+        throw recoverErr;
+      }
+    }
+    rider = await db.queryOne<{
+      id: string;
+      verification_status: string;
+      availability_status: string;
+      operational_state: string;
+      location_permission_granted: boolean | number;
+    }>(
+      `SELECT id, verification_status, availability_status, operational_state, location_permission_granted
+       FROM rider_profiles
+       WHERE user_id = $1
+       LIMIT 1`,
+      [req.authUser.id],
+    );
+    if (!rider) {
+      throw new ForbiddenError('Rider registration profile not found for this account.');
+    }
+    emitStructuredLog('warn', 'rider_profile_recovered', {
+      requestId: req.requestId,
+      userId: req.authUser.id,
+      riderId: rider.id,
+    });
   }
   return {
     user: req.authUser,

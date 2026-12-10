@@ -42,9 +42,13 @@ function formatClassifiedError(
   const refSuffix = requestId ? ` (Ref: ${requestId})` : '';
 
   if (status === 401 || code === 'UNAUTHORIZED') {
+    const cleanMsg = rawMessage?.trim();
     return {
       code: 'UNAUTHORIZED',
-      message: 'Your session has expired. Please sign in again.',
+      message:
+        cleanMsg && !/^Request failed with status 401$/i.test(cleanMsg)
+          ? cleanMsg
+          : 'Your session has expired. Please sign in again.',
       requestId,
     };
   }

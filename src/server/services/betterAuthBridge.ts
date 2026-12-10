@@ -11,10 +11,10 @@ import {
   getRequiredSessionSecret,
   isServerlessRuntime,
 } from '../config/env';
-import { getDb, withTransaction, type DbExecutor } from '../db/client';
+import { getDb, toBool, withTransaction, type DbExecutor } from '../db/client';
 import { asyncHandler } from '../middleware/errorHandler';
 import { emitStructuredLog } from '../middleware/requestLogger';
-import { loadAuthUserById, signAuthToken } from '../middleware/auth';
+import { loadAuthUserById, signAuthToken, verifyPassword } from '../middleware/auth';
 import type { AuthUser } from '../../shared/types';
 
 let betterAuthPool: Pool | null = null;
@@ -134,6 +134,7 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
   email: string;
   fullName: string;
   phone: string;
+  rawPassword?: string;
   passwordHash: string;
   defaultArea: string;
   residentialAddress: string;
@@ -147,7 +148,11 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
       id: string;
       role: string;
       is_suspended: boolean | number;
-    }>('SELECT id, role, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [normalizedEmail]);
+      password_hash: string | null;
+    }>(
+      'SELECT id, role, is_suspended, password_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      [normalizedEmail],
+    );
 
     if (existing) {
       if (existing.role === 'MERCHANT_OWNER' || existing.role === 'MERCHANT_STAFF' || existing.role === 'ADMIN') {
@@ -160,6 +165,9 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
           'CONFLICT:This email belongs to an existing customer account. Customer accounts cannot automatically become rider accounts; register with a dedicated rider account or request operations identity linking.',
         );
       }
+      if (toBool(existing.is_suspended)) {
+        throw new Error('FORBIDDEN:This account has been suspended by Nítòsí Operations.');
+      }
       const existingRider = await tx.queryOne<{ id: string }>(
         'SELECT id FROM rider_profiles WHERE user_id = $1 LIMIT 1',
         [existing.id],
@@ -167,6 +175,25 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
       if (existingRider) {
         throw new Error('CONFLICT:A rider profile already exists for this email address.');
       }
+
+      // Recover an orphaned incomplete RIDER account (created before atomic registration)
+      // strictly after verifying ownership via the existing account password.
+      if (params.rawPassword && existing.password_hash && verifyPassword(params.rawPassword, existing.password_hash)) {
+        await tx.execute(
+          `UPDATE users
+             SET full_name = $2,
+                 phone = $3,
+                 default_area = $4,
+                 saved_address = $5,
+                 updated_at = $6
+           WHERE id = $1`,
+          [existing.id, params.fullName, params.phone, params.defaultArea, params.residentialAddress, nowIso],
+        );
+        const user = (await loadAuthUserById(existing.id, tx))!;
+        const token = await signAuthToken(user.id, user.role, tx);
+        return { user, token, linkedExisting: true };
+      }
+
       throw new Error(
         'CONFLICT:An account with this email address already exists. Sign in with your existing password or Google account.',
       );

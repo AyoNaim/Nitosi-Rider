@@ -179,16 +179,30 @@ export function extractPgErrorDetails(err: unknown, depth = 0): PgErrorDetails {
     constraint?: unknown;
     table?: unknown;
     column?: unknown;
+    message?: unknown;
     cause?: unknown;
     causeErr?: unknown;
     errors?: unknown[];
   };
   if (typeof e.code === 'string' && e.code.trim()) {
+    const msg = typeof e.message === 'string' ? e.message : '';
+    const relMatch = msg.match(/relation\s+"([^"]+)"/i);
+    const conMatch = msg.match(/constraint\s+"([^"]+)"/i);
+    const colMatch = msg.match(/column\s+"([^"]+)"/i);
     return {
       code: e.code.trim(),
-      constraint: typeof e.constraint === 'string' ? e.constraint : undefined,
-      table: typeof e.table === 'string' ? e.table : undefined,
-      column: typeof e.column === 'string' ? e.column : undefined,
+      constraint:
+        typeof e.constraint === 'string' && e.constraint.trim()
+          ? e.constraint.trim()
+          : conMatch?.[1],
+      table:
+        typeof e.table === 'string' && e.table.trim()
+          ? e.table.trim()
+          : relMatch?.[1],
+      column:
+        typeof e.column === 'string' && e.column.trim()
+          ? e.column.trim()
+          : colMatch?.[1],
     };
   }
   if (Array.isArray(e.errors)) {
@@ -278,7 +292,20 @@ interface ClassifiedPgError {
   message: string;
 }
 
-function classifyPostgresError(pg: PgErrorDetails): ClassifiedPgError | null {
+function buildPgDiagnosticTag(pg: PgErrorDetails, stage?: string): string {
+  const parts = [
+    stage,
+    pg.code ? `PG_${pg.code}` : undefined,
+    pg.table && pg.column ? `${pg.table}.${pg.column}` : pg.table || pg.column,
+    pg.constraint,
+  ].filter(Boolean);
+  return parts.length > 0 ? ` [${parts.join(' • ')}]` : '';
+}
+
+function classifyPostgresError(pg: PgErrorDetails, failureStage?: string): ClassifiedPgError | null {
+  const hintTarget = `${pg.column || ''} ${pg.constraint || ''}`.toLowerCase();
+  const tag = buildPgDiagnosticTag(pg, failureStage);
+
   switch (pg.code) {
     case '23505': {
       const mentionsEmail = Boolean(pg.constraint && pg.constraint.toLowerCase().includes('email'));
@@ -294,22 +321,50 @@ function classifyPostgresError(pg: PgErrorDetails): ClassifiedPgError | null {
       return {
         statusCode: 400,
         code: 'DATABASE_CONSTRAINT_ERROR',
-        message: 'A required application field is missing. Check your details and try again.',
+        message: `A required application field${pg.column ? ` (${pg.column})` : ''} is missing. Check your details and try again.${tag}`,
       };
     case '23503':
       return {
         statusCode: 409,
         code: 'DATABASE_REFERENCE_ERROR',
-        message: 'Referenced account or verification record could not be linked.',
+        message: `Referenced account or verification record could not be linked.${tag}`,
       };
-    case '23514':
+    case '23514': {
+      let specific = 'Submitted application details did not match database field constraints.';
+      if (hintTarget.includes('size_bytes')) {
+        specific = 'Uploaded photograph size exceeds the database storage limit (5 MB max).';
+      } else if (hintTarget.includes('mime_type')) {
+        specific = 'Unsupported image format for database storage. Upload a JPEG, PNG, or WebP photograph.';
+      } else if (hintTarget.includes('role')) {
+        specific = 'Account role constraint rejected this registration role.';
+      } else if (hintTarget.includes('phone')) {
+        specific = 'Phone number format or length did not match accepted database limits.';
+      } else if (hintTarget.includes('verification_status') || hintTarget.includes('operational_state')) {
+        specific = 'Rider verification status did not match database constraints.';
+      }
+      return {
+        statusCode: 400,
+        code: 'DATABASE_CONSTRAINT_ERROR',
+        message: `${specific}${tag}`,
+      };
+    }
     case '22P02':
+      return {
+        statusCode: 400,
+        code: 'DATABASE_CONSTRAINT_ERROR',
+        message: `A submitted field value${pg.column ? ` (${pg.column})` : ''} has an invalid format.${tag}`,
+      };
     case '22001':
+      return {
+        statusCode: 400,
+        code: 'DATABASE_CONSTRAINT_ERROR',
+        message: `One of the submitted values${pg.column ? ` (${pg.column})` : ''} exceeds the maximum allowed text length.${tag}`,
+      };
     case '22003':
       return {
         statusCode: 400,
         code: 'DATABASE_CONSTRAINT_ERROR',
-        message: 'Submitted application details did not match accepted field formats or limits.',
+        message: `A submitted numeric value${pg.column ? ` (${pg.column})` : ''} exceeds the accepted numeric range.${tag}`,
       };
     case '42703':
     case '42P01':
@@ -446,11 +501,16 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
   }
 
   const pg = extractPgErrorDetails(err);
-  const classifiedPg = classifyPostgresError(pg);
+  const effectiveStage =
+    failureStage ??
+    (err && typeof err === 'object' && 'failureStage' in err && typeof (err as { failureStage?: unknown }).failureStage === 'string'
+      ? (err as { failureStage: string }).failureStage
+      : undefined);
+  const classifiedPg = classifyPostgresError(pg, effectiveStage);
   if (classifiedPg) {
     res.locals.errorCode = classifiedPg.code;
     logObservedError(`${req.method} ${routePath}`, err, requestId, {
-      failureStage: failureStage ?? 'database_query',
+      failureStage: effectiveStage ?? 'database_query',
       userId,
       errorCategory: classifiedPg.code,
     });
@@ -459,6 +519,13 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
         code: classifiedPg.code,
         message: classifiedPg.message,
         requestId,
+        details: {
+          ...(effectiveStage ? { stage: effectiveStage } : {}),
+          ...(pg.code ? { dbCode: pg.code } : {}),
+          ...(pg.table ? { table: pg.table } : {}),
+          ...(pg.column ? { column: pg.column } : {}),
+          ...(pg.constraint ? { constraint: pg.constraint } : {}),
+        },
       },
     });
     return;

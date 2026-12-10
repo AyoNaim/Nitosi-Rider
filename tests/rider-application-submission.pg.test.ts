@@ -7,6 +7,8 @@ import { closeDb, getDb, setTestDb, type DbExecutor } from '../src/server/db/cli
 import { createLocalDevPgExecutor } from '../src/server/db/localDevPg';
 import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
+import { resetRiderConstraintsCacheForTest } from '../src/server/db/reconcileRiderConstraints';
+import { hashPassword } from '../src/server/middleware/auth';
 import { errorHandler } from '../src/server/middleware/errorHandler';
 import { config as vercelConfig } from '../src/server/vercelHandler';
 
@@ -614,6 +616,179 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
       expect(combinedLogs).toContain('42703');
       expect(combinedLogs).not.toContain('super-secret-jwt-token');
       expect(combinedLogs).not.toContain('nitosi_session=secret');
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('Test I: recovers orphaned RIDER accounts without a rider_profiles row cleanly via login or password-verified signup retry', async () => {
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+
+    // Case 1: Orphaned RIDER user signs in -> GET /api/rider/me auto-recovers NOT_SUBMITTED rider profile
+    const loginRecoverUserId = crypto.randomUUID();
+    const loginRecoverEmail = `orphan-login-${Date.now()}@nitosi.ng`;
+    const loginRecoverPassword = 'RecoverLogin2026!';
+    await db.execute(
+      `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
+       VALUES ($1, $2, $3, 'Orphan Login Rider', '08051112233', 'RIDER', 'Oke-Fia', '', $4, $5)`,
+      [loginRecoverUserId, loginRecoverEmail, hashPassword(loginRecoverPassword), nowIso, nowIso],
+    );
+
+    const loginRes = await api<{ token: string; user: { id: string; role: string } }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: loginRecoverEmail, password: loginRecoverPassword },
+    });
+    expect(loginRes.status).toBe(200);
+    expect(loginRes.data.token).toBeTruthy();
+
+    const meRes = await api<{ rider: { id: string; verificationStatus: string } }>('/api/rider/me', {
+      token: loginRes.data.token,
+    });
+    expect(meRes.status).toBe(200);
+    expect(meRes.data.rider.verificationStatus).toBe('NOT_SUBMITTED');
+
+    const uploadAfterLogin = await api<{ document: { id: string } }>('/api/rider/verification/vehicle-photo', {
+      method: 'POST',
+      token: loginRes.data.token,
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: makeValidJpegBuffer(2048),
+    });
+    expect(uploadAfterLogin.status).toBe(201);
+
+    const submitAfterLogin = await api<{ rider: { verificationStatus: string } }>('/api/rider/verification/submit', {
+      method: 'POST',
+      token: loginRes.data.token,
+    });
+    expect(submitAfterLogin.status).toBe(200);
+    expect(submitAfterLogin.data.rider.verificationStatus).toBe('PENDING_REVIEW');
+
+    // Case 2: Orphaned RIDER user retries /api/rider/register
+    const regRecoverUserId = crypto.randomUUID();
+    const regRecoverEmail = `orphan-reg-${Date.now()}@nitosi.ng`;
+    const regRecoverPassword = 'RecoverReg2026!';
+    await db.execute(
+      `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
+       VALUES ($1, $2, $3, 'Initial Name', '08052223344', 'RIDER', 'Oke-Fia', '', $4, $5)`,
+      [regRecoverUserId, regRecoverEmail, hashPassword(regRecoverPassword), nowIso, nowIso],
+    );
+
+    // Wrong password MUST still be rejected with 409 CONFLICT
+    const wrongPassAttempt = await api<{ error: { code: string } }>('/api/rider/register', {
+      method: 'POST',
+      body: {
+        fullName: 'Hijack Attempt',
+        email: regRecoverEmail,
+        phone: '08052223344',
+        password: 'WrongPassword999!',
+      },
+    });
+    expect(wrongPassAttempt.status).toBe(409);
+
+    // Matching password completes the missing rider_profiles row atomically
+    const matchingPassAttempt = await api<{
+      token: string;
+      user: { id: string };
+      rider: { verificationStatus: string; fullName: string };
+    }>('/api/rider/register', {
+      method: 'POST',
+      body: {
+        fullName: 'Recovered Signup Rider',
+        email: regRecoverEmail,
+        phone: '08052223344',
+        password: regRecoverPassword,
+      },
+    });
+    expect(matchingPassAttempt.status).toBe(201);
+    expect(matchingPassAttempt.data.user.id).toBe(regRecoverUserId);
+    expect(matchingPassAttempt.data.rider.verificationStatus).toBe('NOT_SUBMITTED');
+    expect(matchingPassAttempt.data.rider.fullName).toBe('Recovered Signup Rider');
+  });
+
+  it('Test J: auto-reconciles stale PostgreSQL CHECK constraints (23514) on brand-new rider registration and surfaces field diagnostics', async () => {
+    const db = getDb();
+    resetRiderConstraintsCacheForTest();
+
+    // Simulate a legacy production CHECK constraint rejecting NOT_SUBMITTED
+    await db.exec('ALTER TABLE rider_profiles DROP CONSTRAINT IF EXISTS rider_profiles_verification_status_check');
+    await db.exec(
+      "ALTER TABLE rider_profiles ADD CONSTRAINT legacy_rider_verif_check CHECK (verification_status IN ('PENDING', 'APPROVED', 'REJECTED')) NOT VALID",
+    );
+
+    const freshEmail = `brand-new-rider-${Date.now()}@nitosi.ng`;
+    const reg = await api<{
+      token: string;
+      rider: { id: string; verificationStatus: string };
+    }>('/api/rider/register', {
+      method: 'POST',
+      body: {
+        fullName: 'Brand New Rider',
+        email: freshEmail,
+        phone: '+234   803   111   2222',
+        password: 'BrandNewPassword2026!',
+      },
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.data.rider.verificationStatus).toBe('NOT_SUBMITTED');
+
+    const upload = await api<{ document: { id: string } }>('/api/rider/verification/vehicle-photo', {
+      method: 'POST',
+      token: reg.data.token,
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: makeValidJpegBuffer(2048),
+    });
+    expect(upload.status).toBe(201);
+
+    const submit = await api<{ rider: { verificationStatus: string } }>('/api/rider/verification/submit', {
+      method: 'POST',
+      token: reg.data.token,
+      body: {},
+    });
+    expect(submit.status).toBe(200);
+    expect(submit.data.rider.verificationStatus).toBe('PENDING_REVIEW');
+
+    // Verify errorHandler includes diagnostic table/column/constraint details for non-recoverable 22001/23514
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const mockRes = {
+        statusCode: 200,
+        locals: { failureStage: 'rider_registration' } as Record<string, unknown>,
+        statusBody: null as unknown,
+        status(code: number) {
+          this.statusCode = code;
+          return this;
+        },
+        json(body: unknown) {
+          this.statusBody = body;
+          return this;
+        },
+      };
+      errorHandler(
+        Object.assign(new Error('value too long for type character varying(20)'), {
+          code: '22001',
+          table: 'users',
+          column: 'phone',
+        }),
+        {
+          method: 'POST',
+          baseUrl: '/api/rider',
+          path: '/register',
+          originalUrl: '/api/rider/register',
+          requestId: 'req-diag-22001',
+          headers: {},
+        } as unknown as Request,
+        mockRes as unknown as Response,
+        () => {},
+      );
+      expect(mockRes.statusCode).toBe(400);
+      const body = mockRes.statusBody as {
+        error: { code: string; message: string; details?: { stage?: string; dbCode?: string; table?: string; column?: string } };
+      };
+      expect(body.error.code).toBe('DATABASE_CONSTRAINT_ERROR');
+      expect(body.error.message).toContain('PG_22001');
+      expect(body.error.message).toContain('users.phone');
+      expect(body.error.details?.stage).toBe('rider_registration');
+      expect(body.error.details?.dbCode).toBe('22001');
     } finally {
       errSpy.mockRestore();
     }

@@ -69,8 +69,12 @@ export const registerMerchantSchema = z.object({
 
 export const registerRiderSchema = z.object({
   fullName: z.string().trim().min(2, 'Enter your full legal name').max(100),
-  email: z.string().trim().email('Enter a valid email address'),
-  phone: z.string().trim().min(10, 'Enter a valid Nigerian phone number').max(20),
+  email: z.string().trim().email('Enter a valid email address').max(160),
+  phone: z
+    .string()
+    .trim()
+    .transform((v) => v.replace(/\s+/g, ' '))
+    .pipe(z.string().min(10, 'Enter a valid Nigerian phone number').max(24, 'Phone number is too long (max 24 characters).')),
   password: z.string().min(8, 'Password must be at least 8 characters').max(128).optional(),
   residentialAddress: z.string().trim().max(240).optional().default(''),
   operatingArea: z.string().trim().min(2, 'Select your preferred Osogbo operating area').max(60).optional().default('Oke-Fia'),

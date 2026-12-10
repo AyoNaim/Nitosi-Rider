@@ -104,20 +104,25 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
   const validateStepOne = (): boolean => {
     const nextErrors: typeof fieldErrors = {};
     const trimmedName = fullName.trim();
-    const digitsPhone = phone.replace(/[^\d+]/g, '');
+    const normalizedPhone = phone.trim().replace(/\s+/g, ' ');
+    const digitsPhone = normalizedPhone.replace(/[^\d]/g, '');
     const trimmedEmail = email.trim();
 
     if (trimmedName.length < 2) {
       nextErrors.fullName = 'Enter your full legal name (at least 2 characters).';
+    } else if (trimmedName.length > 100) {
+      nextErrors.fullName = 'Full name must be 100 characters or fewer.';
     }
-    if (digitsPhone.length < 10) {
-      nextErrors.phone = 'Enter a valid Nigerian phone number (at least 10 digits).';
+    if (digitsPhone.length < 10 || digitsPhone.length > 15 || normalizedPhone.length > 24) {
+      nextErrors.phone = 'Enter a valid Nigerian phone number (10–15 digits).';
     }
-    if (!trimmedEmail || !EMAIL_PATTERN.test(trimmedEmail)) {
+    if (!trimmedEmail || !EMAIL_PATTERN.test(trimmedEmail) || trimmedEmail.length > 160) {
       nextErrors.email = 'Enter a valid email address.';
     }
     if (password.length < 8) {
       nextErrors.password = 'Password must be at least 8 characters.';
+    } else if (password.length > 128) {
+      nextErrors.password = 'Password must be 128 characters or fewer.';
     }
 
     setFieldErrors(nextErrors);
@@ -152,7 +157,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
         await riderApi.registerRider({
           fullName: fullName.trim(),
           email: email.trim(),
-          phone: phone.trim(),
+          phone: phone.trim().replace(/\s+/g, ' '),
           password,
         });
         accountCreatedRef.current = true;

@@ -125,7 +125,8 @@ export default function App() {
         setPendingOffers([]);
         if (err.status === 403) {
           setAuthNotice(
-            'This account does not have a Nítòsí Rider profile. Apply as a rider below or sign in with your rider account.',
+            err.message ||
+              'This account does not have a Nítòsí Rider profile. Apply as a rider below or sign in with your rider account.',
           );
         } else if (hasBootedRef.current) {
           setAuthNotice('Your rider session expired. Please sign in again.');
