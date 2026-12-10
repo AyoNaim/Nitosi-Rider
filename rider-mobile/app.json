@@ -3,10 +3,20 @@
     "name": "Nítòsí Rider",
     "slug": "nitosi-rider",
     "version": "1.0.0",
+    "runtimeVersion": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "nitosi-rider",
     "userInterfaceStyle": "light",
+    "updates": {
+      "enabled": true,
+      "url": "https://u.expo.dev/ad4d597e-038b-4b39-92e9-3f482fcd9d0c",
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 3000,
+      "requestHeaders": {
+        "expo-channel-name": "production"
+      }
+    },
     "splash": {
       "image": "./assets/splash-icon.png",
       "backgroundColor": "#EDE9DF",

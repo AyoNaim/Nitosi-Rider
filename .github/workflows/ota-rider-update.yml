@@ -1,0 +1,76 @@
+name: Publish Nitosi Rider OTA Update
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: OTA update summary shown in Expo dashboard
+        required: false
+        default: Rider mobile JS/UI update
+  push:
+    paths:
+      - 'rider-mobile/src/**'
+      - 'rider-mobile/App.tsx'
+      - 'rider-mobile/assets/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish-ota-update:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rider-mobile
+
+    steps:
+      - name: Check EXPO_TOKEN configuration
+        id: token_check
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "EXPO_TOKEN secret is not set; skipping OTA publish. Add EXPO_TOKEN in GitHub Repository Secrets to enable automatic OTA pushes."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.token_check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        if: steps.token_check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install mobile dependencies
+        if: steps.token_check.outputs.enabled == 'true'
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
+
+      - name: Typecheck mobile app
+        if: steps.token_check.outputs.enabled == 'true'
+        run: npx tsc --noEmit
+
+      - name: Write rider-mobile .env
+        if: steps.token_check.outputs.enabled == 'true'
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL || 'https://nitosi-rider.vercel.app' }}
+          EXPO_PUBLIC_WS_URL: ${{ vars.EXPO_PUBLIC_WS_URL || secrets.EXPO_PUBLIC_WS_URL || 'wss://nitosi-rider.vercel.app/ws/realtime' }}
+          EXPO_PUBLIC_MAPLIBRE_STYLE_URL: ${{ vars.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || secrets.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || 'https://tiles.openfreemap.org/styles/liberty' }}
+        run: |
+          cat <<EOF > .env
+          EXPO_PUBLIC_API_URL=$EXPO_PUBLIC_API_URL
+          EXPO_PUBLIC_WS_URL=$EXPO_PUBLIC_WS_URL
+          EXPO_PUBLIC_MAPLIBRE_STYLE_URL=$EXPO_PUBLIC_MAPLIBRE_STYLE_URL
+          EOF
+
+      - name: Publish OTA update to production channel
+        if: steps.token_check.outputs.enabled == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          UPDATE_MSG: ${{ github.event.inputs.message || github.event.head_commit.message || 'Nitosi Rider OTA update' }}
+        run: npx --yes eas-cli update --branch production --platform android --non-interactive --message "$UPDATE_MSG"

@@ -27,6 +27,7 @@
     "expo-secure-store": "~14.2.3",
     "expo-status-bar": "~2.2.3",
     "expo-task-manager": "~13.1.5",
+    "expo-updates": "^0.28.18",
     "expo-web-browser": "~14.2.0",
     "lucide-react-native": "^0.511.0",
     "react": "19.0.0",

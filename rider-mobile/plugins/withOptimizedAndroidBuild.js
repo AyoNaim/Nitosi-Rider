@@ -1,6 +1,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { withAppBuildGradle, withDangerousMod, withGradleProperties } = require('@expo/config-plugins');
+const {
+  withAndroidManifest,
+  withAppBuildGradle,
+  withDangerousMod,
+  withGradleProperties,
+} = require('@expo/config-plugins');
 
 const PROGUARD_MARKER = '# --- Nitosi Rider Release R8 Keep Rules ---';
 const NITOSI_PROGUARD_RULES = `
@@ -11,10 +16,21 @@ ${PROGUARD_MARKER}
 -keep class com.mapbox.** { *; }
 -dontwarn com.mapbox.**
 
-# Expo Modules Core, ExpoAsset, Location, Notifications, SecureStore, ImagePicker
+# Expo Modules Core, ExpoAsset, Location, Notifications, SecureStore, ImagePicker, ImageLoader, Updates
 -keep class expo.modules.** { *; }
 -keepclassmembers class * extends expo.modules.kotlin.modules.Module { *; }
+-keepclassmembers class * implements expo.modules.core.interfaces.InternalModule { *; }
 -dontwarn expo.modules.**
+
+# Glide (expo-image-loader), Android Image Cropper, ExifInterface, FileProvider
+-keep class com.bumptech.glide.** { *; }
+-keep public class * implements com.bumptech.glide.module.GlideModule
+-keep class * extends com.bumptech.glide.module.AppGlideModule { <init>(...); }
+-dontwarn com.bumptech.glide.**
+-keep class com.canhub.cropper.** { *; }
+-dontwarn com.canhub.cropper.**
+-keep class androidx.exifinterface.** { *; }
+-keep class androidx.core.content.FileProvider { *; }
 
 # React Native & OkHttp / Kotlin coroutines
 -keep class com.facebook.react.bridge.** { *; }
@@ -85,7 +101,6 @@ function ensureReleaseSigningHelper(buildGradle) {
   }
 
   // 3. Conditional ABI splits enabled during APK builds (-PNITOSI_SPLIT_ABIS=true), disabled for AAB uploads
-  // Note: native .so compression is driven cleanly via gradle.properties `expo.useLegacyPackaging=true`
   if (!updated.includes('NITOSI_SPLIT_ABIS')) {
     updated = updated.replace(
       /(android\s*\{)/,
@@ -107,6 +122,24 @@ function ensureReleaseSigningHelper(buildGradle) {
   return updated;
 }
 
+function addIntentQuery(queries, actionName, mimeType) {
+  if (!Array.isArray(queries.intent)) {
+    queries.intent = [];
+  }
+  const alreadyPresent = queries.intent.some(
+    (item) => item?.action?.[0]?.$?.['android:name'] === actionName,
+  );
+  if (alreadyPresent) return;
+
+  const entry = {
+    action: [{ $: { 'android:name': actionName } }],
+  };
+  if (mimeType) {
+    entry.data = [{ $: { 'android:mimeType': mimeType } }];
+  }
+  queries.intent.push(entry);
+}
+
 module.exports = function withOptimizedAndroidBuild(config) {
   config = withGradleProperties(config, (cfg) => {
     setGradleProperty(cfg.modResults, 'hermesEnabled', 'true');
@@ -115,6 +148,18 @@ module.exports = function withOptimizedAndroidBuild(config) {
     setGradleProperty(cfg.modResults, 'android.enableShrinkResourcesInReleaseBuilds', 'true');
     setGradleProperty(cfg.modResults, 'expo.useLegacyPackaging', 'true');
     setGradleProperty(cfg.modResults, 'EX_DEV_CLIENT_NETWORK_INSPECTOR', 'false');
+    return cfg;
+  });
+
+  config = withAndroidManifest(config, (cfg) => {
+    const manifest = cfg.modResults.manifest;
+    if (!Array.isArray(manifest.queries) || manifest.queries.length === 0) {
+      manifest.queries = [{}];
+    }
+    const queries = manifest.queries[0];
+    addIntentQuery(queries, 'android.media.action.IMAGE_CAPTURE');
+    addIntentQuery(queries, 'android.intent.action.GET_CONTENT', 'image/*');
+    addIntentQuery(queries, 'android.intent.action.PICK', 'image/*');
     return cfg;
   });
 
@@ -128,11 +173,22 @@ module.exports = function withOptimizedAndroidBuild(config) {
   config = withDangerousMod(config, [
     'android',
     async (cfg) => {
-      const proguardPath = path.join(cfg.modRequest.platformProjectRoot, 'app', 'proguard-rules.pro');
+      const platformRoot = cfg.modRequest.platformProjectRoot;
+      const proguardPath = path.join(platformRoot, 'app', 'proguard-rules.pro');
       const existing = fs.existsSync(proguardPath) ? fs.readFileSync(proguardPath, 'utf8') : '';
       if (!existing.includes(PROGUARD_MARKER)) {
         fs.writeFileSync(proguardPath, `${existing.trimEnd()}\n${NITOSI_PROGUARD_RULES}`, 'utf8');
       }
+
+      // Preserve FileProvider XML path specs when shrinkResources=true runs
+      const rawDir = path.join(platformRoot, 'app', 'src', 'main', 'res', 'raw');
+      fs.mkdirSync(rawDir, { recursive: true });
+      const keepXmlPath = path.join(rawDir, 'keep.xml');
+      fs.writeFileSync(
+        keepXmlPath,
+        `<?xml version="1.0" encoding="utf-8"?>\n<resources xmlns:tools="http://schemas.android.com/tools"\n    tools:keep="@xml/image_picker_provider_paths,@xml/secure_store_*" />\n`,
+        'utf8',
+      );
       return cfg;
     },
   ]);

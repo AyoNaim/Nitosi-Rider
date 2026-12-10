@@ -4,6 +4,7 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import NetInfo from '@react-native-community/netinfo';
 import * as Location from 'expo-location';
+import * as Updates from 'expo-updates';
 import { NITOSI_COLORS } from './src/theme/tokens';
 import { clearStoredRiderToken, getStoredRiderToken } from './src/lib/authClient';
 import { ApiRequestError, flushOfflineDeliveryActions, getOfflineQueueCount, riderApi } from './src/lib/api';
@@ -45,6 +46,28 @@ export default function App() {
   const [queuedActionCount, setQueuedActionCount] = useState(0);
   const realtimeRef = useRef<RiderRealtimeClient | null>(null);
   const hasBootedRef = useRef(false);
+  const lastOtaCheckRef = useRef(0);
+  const activeDeliveryRef = useRef<ActiveDelivery | null>(null);
+  activeDeliveryRef.current = activeDelivery;
+
+  const checkForOtaUpdate = useCallback(async (force = false) => {
+    if (__DEV__ || !Updates.isEnabled) return;
+    const now = Date.now();
+    if (!force && now - lastOtaCheckRef.current < 5 * 60_000) return;
+    lastOtaCheckRef.current = now;
+    try {
+      const update = await Updates.checkForUpdateAsync();
+      if (update.isAvailable) {
+        const fetched = await Updates.fetchUpdateAsync();
+        // Apply immediately only when rider is not mid-delivery; otherwise applies on next app restart
+        if (fetched.isNew && !activeDeliveryRef.current) {
+          await Updates.reloadAsync();
+        }
+      }
+    } catch {
+      // Non-fatal: app continues cleanly with embedded/cached JS bundle
+    }
+  }, []);
 
   const checkLocationPermissions = useCallback(async () => {
     const fg = await Location.getForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
@@ -116,7 +139,8 @@ export default function App() {
     setupAndroidNotificationChannels().catch(() => {});
     checkLocationPermissions().catch(() => {});
     refreshWorkspace().catch(() => {});
-  }, [checkLocationPermissions, refreshWorkspace]);
+    checkForOtaUpdate(true).catch(() => {});
+  }, [checkForOtaUpdate, checkLocationPermissions, refreshWorkspace]);
 
   // Network reconnection & offline queue flush
   useEffect(() => {
@@ -141,10 +165,11 @@ export default function App() {
       if (nextState === 'active') {
         checkLocationPermissions().catch(() => {});
         refreshWorkspace().catch(() => {});
+        checkForOtaUpdate(false).catch(() => {});
       }
     });
     return () => sub.remove();
-  }, [checkLocationPermissions, refreshWorkspace]);
+  }, [checkForOtaUpdate, checkLocationPermissions, refreshWorkspace]);
 
   // Private Realtime WebSocket subscription for approved riders
   useEffect(() => {

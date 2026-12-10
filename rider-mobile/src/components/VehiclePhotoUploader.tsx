@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Platform,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -47,10 +48,39 @@ function normalizeMime(rawMime?: string | null, uri?: string): 'image/jpeg' | 'i
     if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
   }
   if (normalized?.startsWith('image/')) {
-    // Unknown format like HEIC/GIF — reject cleanly unless converted to JPEG by picker
     return null;
   }
   return 'image/jpeg';
+}
+
+function toSelectedPhoto(asset: ImagePicker.ImagePickerAsset): {
+  photo?: SelectedVehiclePhoto;
+  validationError?: string;
+} {
+  const mimeType = normalizeMime(asset.mimeType, asset.uri);
+  if (!mimeType) {
+    return {
+      validationError:
+        'Unsupported image format. Please capture or choose a JPEG, PNG, or WebP photograph.',
+    };
+  }
+
+  if (typeof asset.fileSize === 'number' && asset.fileSize > MAX_FILE_BYTES) {
+    return {
+      validationError:
+        'This image exceeds 5 MB. Please choose a smaller photograph or retake using the camera.',
+    };
+  }
+
+  const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+  return {
+    photo: {
+      uri: asset.uri,
+      mimeType,
+      filename: asset.fileName || `motorcycle-verification.${ext}`,
+      sizeBytes: asset.fileSize ?? undefined,
+    },
+  };
 }
 
 function MotorcycleFrameIllustration() {
@@ -81,6 +111,51 @@ function MotorcycleFrameIllustration() {
   );
 }
 
+async function launchCameraWithFallback(): Promise<ImagePicker.ImagePickerResult> {
+  try {
+    return await ImagePicker.launchCameraAsync({
+      mediaTypes: ['images'],
+      quality: 0.72,
+      exif: false,
+    });
+  } catch {
+    // Retry without bitmap recompression (RawImageExporter) in case ImageLoader/Glide fails on a device ROM
+    return await ImagePicker.launchCameraAsync({
+      mediaTypes: ['images'],
+      quality: 1,
+      exif: false,
+    });
+  }
+}
+
+async function launchGalleryWithFallback(): Promise<ImagePicker.ImagePickerResult> {
+  try {
+    return await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      quality: 0.72,
+      exif: false,
+    });
+  } catch {
+    // Fallback 1: classic ACTION_GET_CONTENT chooser on OEM ROMs where Android Photo Picker fails
+    try {
+      return await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.72,
+        exif: false,
+        legacy: true,
+      });
+    } catch {
+      // Fallback 2: raw copy without Glide bitmap recompression
+      return await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 1,
+        exif: false,
+        legacy: true,
+      });
+    }
+  }
+}
+
 export function VehiclePhotoUploader({
   selectedPhoto,
   existingUploadedLabel,
@@ -95,6 +170,28 @@ export function VehiclePhotoUploader({
   onValidationError,
 }: VehiclePhotoUploaderProps) {
   const [picking, setPicking] = useState(false);
+
+  // Recover any photo captured if Android temporarily destroyed MainActivity while camera was open
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    let active = true;
+    ImagePicker.getPendingResultAsync()
+      .then((pending) => {
+        if (!active || !pending) return;
+        if ('assets' in pending && !pending.canceled && pending.assets?.[0]) {
+          const parsed = toSelectedPhoto(pending.assets[0]);
+          if (parsed.validationError) {
+            onValidationError(parsed.validationError);
+          } else if (parsed.photo) {
+            onPhotoSelected(parsed.photo);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [onPhotoSelected, onValidationError]);
 
   const handlePick = async (fromCamera: boolean) => {
     if (picking || uploading || disabled) return;
@@ -113,11 +210,15 @@ export function VehiclePhotoUploader({
           return;
         }
       } else {
-        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (perm.status !== 'granted') {
+        // Android 13+ Photo Picker doesn't strictly require media permission, but requesting handles legacy Android < 13 cleanly
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync().catch(() => ({
+          status: 'granted',
+          canAskAgain: true,
+        }));
+        if (perm.status !== 'granted' && Number(Platform.Version) < 33) {
           onValidationError(
             perm.canAskAgain === false
-              ? 'Photos permission is turned off in Android Settings. Enable Media access or take a new photo with the camera.'
+              ? 'Photos permission is turned off in Android Settings. Enable storage access or take a new photo with the camera.'
               : 'Gallery permission is needed to choose a photo of your motorcycle.',
           );
           return;
@@ -125,47 +226,27 @@ export function VehiclePhotoUploader({
       }
 
       const result = fromCamera
-        ? await ImagePicker.launchCameraAsync({
-            mediaTypes: ['images'],
-            allowsEditing: true,
-            aspect: [4, 3],
-            quality: 0.72,
-          })
-        : await ImagePicker.launchImageLibraryAsync({
-            mediaTypes: ['images'],
-            allowsEditing: true,
-            aspect: [4, 3],
-            quality: 0.72,
-          });
+        ? await launchCameraWithFallback()
+        : await launchGalleryWithFallback();
 
       if (result.canceled || !result.assets?.[0]) {
         return;
       }
 
-      const asset = result.assets[0];
-      const mimeType = normalizeMime(asset.mimeType, asset.uri);
-      if (!mimeType) {
-        onValidationError('Unsupported image format. Please capture or choose a JPEG, PNG, or WebP photograph.');
+      const parsed = toSelectedPhoto(result.assets[0]);
+      if (parsed.validationError) {
+        onValidationError(parsed.validationError);
         return;
       }
-
-      if (typeof asset.fileSize === 'number' && asset.fileSize > MAX_FILE_BYTES) {
-        onValidationError('This image exceeds 5 MB. Please choose a smaller photograph or retake using the camera.');
-        return;
+      if (parsed.photo) {
+        onPhotoSelected(parsed.photo);
       }
-
-      const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
-      onPhotoSelected({
-        uri: asset.uri,
-        mimeType,
-        filename: asset.fileName || `motorcycle-verification.${ext}`,
-        sizeBytes: asset.fileSize,
-      });
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
       onValidationError(
         fromCamera
-          ? 'Could not open device camera. You can choose an existing photograph from your gallery instead.'
-          : 'Could not read the selected image from your gallery. Please try another photo.',
+          ? `Could not open device camera${detail}. Try choosing a photo from your gallery instead.`
+          : `Could not read the selected image from your gallery${detail}. Please try another photo.`,
       );
     } finally {
       setPicking(false);
@@ -255,7 +336,7 @@ export function VehiclePhotoUploader({
 
           <Text style={styles.dropTitle}>Photograph your delivery motorcycle</Text>
           <Text style={styles.dropInstruction}>
-            Take a clear photo of the bicycle or motorcycle you'll use for deliveries. Our team will review it before activating your rider account.
+            Take a clear photo of the motorcycle you'll use for deliveries. Our team will review it before activating your rider account.
           </Text>
 
           {existingUploadedLabel ? (
