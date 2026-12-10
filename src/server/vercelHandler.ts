@@ -2,7 +2,14 @@ import 'dotenv/config';
 import type { Request, Response } from 'express';
 import { getDemoDataConfig } from './config/demoConfig';
 import { EnvConfigurationError, getAppEnvironment, isProductionLikeRuntime, validateServerEnv } from './config/env';
-import { ensureOptionalPostGisSpatialIndex, MigrationExecutionError, runMigrations } from './db/migrations';
+import {
+  ensureOptionalPostGisSpatialIndex,
+  isPostGisEnabled,
+  MigrationExecutionError,
+  runMigrations,
+  SchemaNotReadyError,
+  verifyDatabaseSchemaReady,
+} from './db/migrations';
 import {
   extractSafeErrorCode,
   extractSafeSchemaErrorHint,
@@ -13,7 +20,13 @@ import { logGoogleOAuthStartupDiagnostics } from './services/googleAuthService';
 import { createApiApp } from './app';
 
 type ApiApp = ReturnType<typeof createApiApp>;
-type ServerlessStage = 'env_validation' | 'migrations' | 'postgis_check' | 'app_init' | 'request_dispatch';
+type ServerlessStage =
+  | 'env_validation'
+  | 'migrations'
+  | 'schema_readiness'
+  | 'postgis_check'
+  | 'app_init'
+  | 'request_dispatch';
 
 class StageError extends Error {
   readonly stage: ServerlessStage;
@@ -32,10 +45,12 @@ async function initializeServerlessApp(): Promise<ApiApp> {
   const startedAt = Date.now();
   const demoConfig = getDemoDataConfig();
   const env = getAppEnvironment();
+  const autoMigrateOnBoot = process.env.NITOSI_AUTO_MIGRATE_ON_BOOT === 'true';
 
   emitStructuredLog('info', 'vercel_cold_start_start', {
     environment: env,
     demoDataEnabled: demoConfig.enabled,
+    autoMigrateOnBoot,
     hasDatabaseUrl: Boolean(process.env.DATABASE_URL?.trim()),
     hasDirectDatabaseUrl: Boolean(process.env.DIRECT_DATABASE_URL?.trim()),
     hasSessionSecret: Boolean(process.env.SESSION_SECRET?.trim()),
@@ -49,16 +64,28 @@ async function initializeServerlessApp(): Promise<ApiApp> {
     throw new StageError('env_validation', err);
   }
 
-  try {
-    await runMigrations();
-  } catch (err) {
-    throw new StageError('migrations', err);
-  }
+  if (autoMigrateOnBoot) {
+    try {
+      await runMigrations();
+    } catch (err) {
+      throw new StageError('migrations', err);
+    }
 
-  try {
-    await ensureOptionalPostGisSpatialIndex();
-  } catch (err) {
-    throw new StageError('postgis_check', err);
+    try {
+      await ensureOptionalPostGisSpatialIndex();
+    } catch (err) {
+      throw new StageError('postgis_check', err);
+    }
+  } else {
+    try {
+      const readiness = await verifyDatabaseSchemaReady();
+      if (!readiness.ready) {
+        throw new SchemaNotReadyError(readiness);
+      }
+      await isPostGisEnabled();
+    } catch (err) {
+      throw new StageError('schema_readiness', err);
+    }
   }
 
   let app: ApiApp;
@@ -131,6 +158,20 @@ function dispatchExpressRequest(app: ApiApp, req: Request, res: Response): Promi
   });
 }
 
+function sendJsonResponse(res: Response, statusCode: number, payload: unknown): void {
+  const maybeExpressRes = res as Response & {
+    status?: (code: number) => Response;
+    json?: (body: unknown) => void;
+  };
+  if (typeof maybeExpressRes.status === 'function' && typeof maybeExpressRes.json === 'function') {
+    maybeExpressRes.status(statusCode).json(payload);
+    return;
+  }
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(payload));
+}
+
 export default async function handler(req: Request, res: Response) {
   const startedAt = Date.now();
   const requestId = getRequestId(req);
@@ -150,16 +191,33 @@ export default async function handler(req: Request, res: Response) {
     const rootErr = caught instanceof StageError ? caught.causeErr : caught;
 
     const isConfigErr = rootErr instanceof EnvConfigurationError;
+    const isSchemaErr = rootErr instanceof SchemaNotReadyError;
     const isDbErr = isDatabaseConnectivityError(rootErr);
-    const reasonCode = extractSafeErrorCode(rootErr);
-    const migrationId = rootErr instanceof MigrationExecutionError ? rootErr.migrationId : undefined;
-    const schemaHint = extractSafeSchemaErrorHint(rootErr);
-    const statusCode = isDbErr ? 503 : 500;
+    const reasonCode =
+      extractSafeErrorCode(rootErr) ??
+      (isSchemaErr ? rootErr.report.failedMigrations[0]?.code : undefined);
+    const migrationId =
+      rootErr instanceof MigrationExecutionError
+        ? rootErr.migrationId
+        : isSchemaErr
+          ? rootErr.report.failedMigrations[0]?.id ?? rootErr.report.pendingMigrations[0]
+          : undefined;
+    const schemaHint =
+      extractSafeSchemaErrorHint(rootErr) ??
+      (isSchemaErr
+        ? rootErr.report.failedMigrations[0]?.message ??
+          (rootErr.report.missingSchemaObjects.length > 0
+            ? `Missing schema objects: ${rootErr.report.missingSchemaObjects.slice(0, 5).join(', ')}`
+            : undefined)
+        : undefined);
+    const statusCode = isDbErr || isSchemaErr ? 503 : 500;
     const errorCode = isConfigErr
       ? rootErr.code
-      : isDbErr
-        ? 'DATABASE_UNAVAILABLE'
-        : 'INTERNAL_SERVER_ERROR';
+      : isSchemaErr
+        ? rootErr.code
+        : isDbErr
+          ? 'DATABASE_UNAVAILABLE'
+          : 'INTERNAL_SERVER_ERROR';
 
     emitStructuredLog('error', 'vercel_handler_failed', {
       requestId,
@@ -170,19 +228,33 @@ export default async function handler(req: Request, res: Response) {
       reasonCode,
       ...(migrationId ? { migrationId } : {}),
       ...(schemaHint ? { schemaHint } : {}),
+      ...(isSchemaErr
+        ? {
+            pendingMigrations: rootErr.report.pendingMigrations,
+            failedMigrations: rootErr.report.failedMigrations.map((f) => f.id),
+            missingSchemaObjects: rootErr.report.missingSchemaObjects,
+          }
+        : {}),
       durationMs: Date.now() - startedAt,
       message: rootErr instanceof Error ? rootErr.message : String(rootErr),
     });
 
     if (!res.headersSent) {
-      res.status(statusCode).json({
+      sendJsonResponse(res, statusCode, {
         error: {
           code: errorCode,
           stage,
           ...(reasonCode ? { reasonCode } : {}),
           ...(migrationId ? { migrationId } : {}),
           ...(schemaHint ? { schemaHint } : {}),
-          message: isConfigErr
+          ...(isSchemaErr
+            ? {
+                pendingMigrations: rootErr.report.pendingMigrations,
+                failedMigrations: rootErr.report.failedMigrations,
+                missingSchemaObjects: rootErr.report.missingSchemaObjects,
+              }
+            : {}),
+          message: isConfigErr || isSchemaErr
             ? rootErr.message
             : isDbErr
               ? 'Database temporarily unavailable. Please try again shortly.'

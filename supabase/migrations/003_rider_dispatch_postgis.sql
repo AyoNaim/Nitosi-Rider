@@ -71,6 +71,34 @@ CREATE TABLE IF NOT EXISTS rider_profiles (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS residential_address TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operating_area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_type TEXT NOT NULL DEFAULT 'MOTORCYCLE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS plate_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_model TEXT NOT NULL DEFAULT 'Bajaj Boxer BM150';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS emergency_contact_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS emergency_contact_phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'NOT_SUBMITTED';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS availability_status TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operational_state TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS location_permission_granted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS approved_by TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS suspension_reason TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS idle_since_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS completed_deliveries_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS declined_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS expired_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_profiles_status
   ON rider_profiles (verification_status, availability_status, operating_area);
 
@@ -91,6 +119,18 @@ CREATE TABLE IF NOT EXISTS rider_verification_documents (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS document_type TEXT NOT NULL DEFAULT 'MOTORCYCLE_OWNERSHIP';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS original_filename TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS storage_path TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_by TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_verif_docs_rider
   ON rider_verification_documents (rider_id, created_at DESC);
 
@@ -101,6 +141,10 @@ CREATE TABLE IF NOT EXISTS rider_verification_photo_blobs (
   data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 -- 4. Rider latest location (separate from rider_profiles so GPS updates never lock profile rows)
 CREATE TABLE IF NOT EXISTS rider_latest_location (
@@ -114,6 +158,15 @@ CREATE TABLE IF NOT EXISTS rider_latest_location (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   active_delivery_id TEXT
 );
+
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_rider_latest_location_coords
   ON rider_latest_location (latitude, longitude, received_at DESC);
@@ -132,10 +185,22 @@ CREATE TABLE IF NOT EXISTS rider_location_history (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_location_history_rider_time
   ON rider_location_history (rider_id, received_at DESC);
 
 -- 6. Extend existing delivery_requests to support direct rider assignment + lifecycle timestamps
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS partner_id TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'REQUESTED';
 ALTER TABLE delivery_requests ALTER COLUMN partner_id DROP NOT NULL;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS rider_id TEXT REFERENCES rider_profiles(id) ON DELETE SET NULL;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
@@ -145,6 +210,12 @@ ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS arrived_dropoff_at TIMEST
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS emergency_status TEXT;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER NOT NULL DEFAULT 30;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS is_approaching_destination BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS proof_note TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS issue_report TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_delivery_requests_rider
   ON delivery_requests (rider_id, status);
@@ -166,6 +237,19 @@ CREATE TABLE IF NOT EXISTS dispatch_cycles (
   candidates_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_radius_meters INTEGER NOT NULL DEFAULT 2000;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'SEARCHING';
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS next_wave_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_rider_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS escalation_reason TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS candidates_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_cycles_active
   ON dispatch_cycles (status, next_wave_at);
@@ -191,6 +275,23 @@ CREATE TABLE IF NOT EXISTS delivery_offers (
   declined_at TIMESTAMPTZ
 );
 
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_seconds INTEGER NOT NULL DEFAULT 300;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_distance_meters INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS ranking_summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_delivery_offers_rider_status
   ON delivery_offers (rider_id, status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_delivery_offers_order_status
@@ -210,6 +311,14 @@ CREATE TABLE IF NOT EXISTS dispatch_audit_events (
   details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS event_type TEXT NOT NULL DEFAULT 'UNKNOWN';
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS details_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_audit_order
   ON dispatch_audit_events (order_id, created_at DESC);
@@ -238,6 +347,25 @@ CREATE TABLE IF NOT EXISTS emergency_incidents (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS delivery_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS incident_type TEXT NOT NULL DEFAULT 'VEHICLE_BREAKDOWN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'CRITICAL';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'OPEN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_dispatch_triggered BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_offer_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolution_note TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_emergency_incidents_status
   ON emergency_incidents (status, created_at DESC);

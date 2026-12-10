@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getDb, getDirectDb, type DbExecutor } from './client';
 import {
   extractSafeErrorCode,
@@ -9,24 +10,55 @@ import { emitStructuredLog } from '../middleware/requestLogger';
 export interface PostgresMigration {
   id: string;
   sql: string;
+  /** Defaults to true. Set false only for statements forbidden inside PostgreSQL transaction blocks (e.g. CONCURRENTLY). */
+  transactional?: boolean;
+}
+
+export interface MigrationFailureDetails {
+  statementIndex?: number;
+  failingStatement?: string;
 }
 
 export class MigrationExecutionError extends Error {
   readonly migrationId: string;
   readonly code?: string;
   readonly schemaHint?: string;
+  readonly statementIndex?: number;
+  readonly failingStatement?: string;
   readonly causeErr: unknown;
 
-  constructor(migrationId: string, causeErr: unknown) {
+  constructor(migrationId: string, causeErr: unknown, details?: MigrationFailureDetails) {
     const code = extractSafeErrorCode(causeErr);
     const schemaHint = extractSafeSchemaErrorHint(causeErr);
     super(
-      `Migration ${migrationId} failed${code ? ` (${code})` : ''}${schemaHint ? `: ${schemaHint}` : ''}`,
+      `Migration ${migrationId} failed${details?.statementIndex ? ` at statement #${details.statementIndex}` : ''}${code ? ` (${code})` : ''}${schemaHint ? `: ${schemaHint}` : ''}`,
     );
     this.migrationId = migrationId;
     this.code = code;
     this.schemaHint = schemaHint;
+    this.statementIndex = details?.statementIndex;
+    this.failingStatement = details?.failingStatement;
     this.causeErr = causeErr;
+  }
+}
+
+export class SchemaNotReadyError extends Error {
+  readonly code = 'SCHEMA_MIGRATION_REQUIRED';
+  readonly report: DatabaseReadinessReport;
+
+  constructor(report: DatabaseReadinessReport) {
+    const failed = report.failedMigrations[0];
+    const pending = report.pendingMigrations[0];
+    const missing = report.missingSchemaObjects[0];
+    const detail = failed
+      ? `migration ${failed.id} is in FAILED state${failed.code ? ` (${failed.code})` : ''}`
+      : pending
+        ? `pending migration ${pending} has not been applied`
+        : missing
+          ? `missing required schema object ${missing}`
+          : 'database schema is not ready';
+    super(`Database schema requires migrations before serving requests (${detail}). Run npm run db:migrate.`);
+    this.report = report;
   }
 }
 
@@ -870,6 +902,18 @@ CREATE TABLE IF NOT EXISTS rider_verification_documents (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS document_type TEXT NOT NULL DEFAULT 'MOTORCYCLE_OWNERSHIP';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS original_filename TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS storage_path TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_by TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_verif_docs_rider
   ON rider_verification_documents (rider_id, created_at DESC);
 
@@ -880,6 +924,10 @@ CREATE TABLE IF NOT EXISTS rider_verification_photo_blobs (
   data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE TABLE IF NOT EXISTS rider_latest_location (
   rider_id TEXT PRIMARY KEY REFERENCES rider_profiles(id) ON DELETE CASCADE,
@@ -892,6 +940,15 @@ CREATE TABLE IF NOT EXISTS rider_latest_location (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   active_delivery_id TEXT
 );
+
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_rider_latest_location_coords
   ON rider_latest_location (latitude, longitude, received_at DESC);
@@ -909,6 +966,16 @@ CREATE TABLE IF NOT EXISTS rider_location_history (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_location_history_rider_time
   ON rider_location_history (rider_id, received_at DESC);
 
@@ -923,6 +990,12 @@ ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS arrived_dropoff_at TIMEST
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS emergency_status TEXT;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER NOT NULL DEFAULT 30;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS is_approaching_destination BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS proof_note TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS issue_report TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_delivery_requests_rider
   ON delivery_requests (rider_id, status);
@@ -945,9 +1018,15 @@ CREATE TABLE IF NOT EXISTS dispatch_cycles (
 );
 
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_radius_meters INTEGER NOT NULL DEFAULT 2000;
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'SEARCHING';
-ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS next_wave_at TIMESTAMPTZ;
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS next_wave_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_rider_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS escalation_reason TEXT;
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS candidates_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -976,10 +1055,22 @@ CREATE TABLE IF NOT EXISTS delivery_offers (
   declined_at TIMESTAMPTZ
 );
 
-ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
 ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_seconds INTEGER NOT NULL DEFAULT 300;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_distance_meters INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS ranking_summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS idx_delivery_offers_rider_status
   ON delivery_offers (rider_id, status, expires_at);
@@ -1000,7 +1091,12 @@ CREATE TABLE IF NOT EXISTS dispatch_audit_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
 ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS event_type TEXT NOT NULL DEFAULT 'UNKNOWN';
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS details_json JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_audit_order
@@ -1031,10 +1127,21 @@ CREATE TABLE IF NOT EXISTS emergency_incidents (
 );
 
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS delivery_id TEXT;
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS incident_type TEXT NOT NULL DEFAULT 'VEHICLE_BREAKDOWN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'CRITICAL';
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'OPEN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_dispatch_triggered BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_offer_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolution_note TEXT;
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -1175,26 +1282,173 @@ ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS expired_offers_count INTEGER
 ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 `;
 
+export const RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL = `
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS document_type TEXT NOT NULL DEFAULT 'MOTORCYCLE_OWNERSHIP';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS original_filename TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS storage_path TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_by TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_rider_verif_docs_rider
+  ON rider_verification_documents (rider_id, created_at DESC);
+
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_rider_latest_location_coords
+  ON rider_latest_location (latitude, longitude, received_at DESC);
+
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_rider_location_history_rider_time
+  ON rider_location_history (rider_id, received_at DESC);
+
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER NOT NULL DEFAULT 30;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS is_approaching_destination BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS proof_note TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS issue_report TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_radius_meters INTEGER NOT NULL DEFAULT 2000;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_rider_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS escalation_reason TEXT;
+
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_seconds INTEGER NOT NULL DEFAULT 300;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_distance_meters INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS ranking_summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
+
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS event_type TEXT NOT NULL DEFAULT 'UNKNOWN';
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS details_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_audit_order
+  ON dispatch_audit_events (order_id, created_at DESC);
+
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS delivery_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS incident_type TEXT NOT NULL DEFAULT 'VEHICLE_BREAKDOWN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'CRITICAL';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolution_note TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_emergency_incidents_status
+  ON emergency_incidents (status, created_at DESC);
+
+ALTER TABLE order_status_history ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+CREATE INDEX IF NOT EXISTS idx_order_status_history_order
+  ON order_status_history (order_id, created_at ASC);
+
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS original_filename TEXT NOT NULL DEFAULT '';
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS storage_key TEXT;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS uploaded_by TEXT;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_transaction_id TEXT;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'NGN';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = 'realtime'
+      AND table_name = 'messages'
+  ) THEN
+    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+
+    DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
+    CREATE POLICY nitosi_rider_private_realtime_read
+      ON realtime.messages
+      FOR SELECT
+      TO authenticated
+      USING (
+        realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+      );
+  END IF;
+END $$;
+`;
+
 export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '001_initial_nitosi_postgres',
     sql: INITIAL_POSTGRES_MIGRATION_SQL,
+    transactional: true,
   },
   {
     id: '002_payment_integrity_and_reconciliation',
     sql: PAYMENT_INTEGRITY_MIGRATION_SQL,
+    transactional: true,
   },
   {
     id: '003_rider_dispatch_postgis',
     sql: RIDER_DISPATCH_POSTGIS_MIGRATION_SQL,
+    transactional: true,
   },
   {
     id: '004_demo_record_isolation',
     sql: DEMO_ISOLATION_MIGRATION_SQL,
+    transactional: true,
   },
   {
     id: '005_schema_column_reconciliation',
     sql: SCHEMA_COLUMN_RECONCILIATION_SQL,
+    transactional: true,
+  },
+  {
+    id: '006_rider_schema_and_realtime_reconciliation',
+    sql: RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL,
+    transactional: true,
   },
 ];
 
@@ -1202,18 +1456,25 @@ let postGisSupportChecked = false;
 let postGisEnabled = false;
 
 export async function isPostGisEnabled(executor?: DbExecutor): Promise<boolean> {
-  if (postGisSupportChecked) return postGisEnabled;
+  if (!executor && postGisSupportChecked) return postGisEnabled;
   try {
     const db = executor ?? getDb();
     const row = await db.queryOne<{ extname: string }>(
       "SELECT extname FROM pg_extension WHERE extname = 'postgis' LIMIT 1",
     );
-    postGisEnabled = Boolean(row);
+    const enabled = Boolean(row);
+    if (!executor) {
+      postGisEnabled = enabled;
+      postGisSupportChecked = true;
+    }
+    return enabled;
   } catch {
-    postGisEnabled = false;
+    if (!executor) {
+      postGisEnabled = false;
+      postGisSupportChecked = true;
+    }
+    return false;
   }
-  postGisSupportChecked = true;
-  return postGisEnabled;
 }
 
 export async function ensureOptionalPostGisSpatialIndex(executor?: DbExecutor): Promise<boolean> {
@@ -1253,80 +1514,611 @@ export async function ensureOptionalPostGisSpatialIndex(executor?: DbExecutor): 
 
 const MIGRATION_ADVISORY_LOCK_KEY = 72839104;
 
-async function runMigrationsOnExecutor(db: DbExecutor): Promise<{ applied: string[]; skipped: string[] }> {
-  const applied: string[] = [];
-  const skipped: string[] = [];
+function computeMigrationChecksum(sql: string): string {
+  return crypto.createHash('sha256').update(sql.trim(), 'utf8').digest('hex').slice(0, 16);
+}
 
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      id TEXT PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+/**
+ * Splits a PostgreSQL migration script into executable statements while respecting:
+ * - single-quoted literals ('...' and '' escapes)
+ * - double-quoted identifiers ("..." and "" escapes)
+ * - dollar-quoted blocks ($$...$$ and $tag$...$tag$)
+ * - line comments (-- ...) and nested block comments (/* ... *\/)
+ */
+export function splitPostgresStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let start = 0;
+  let i = 0;
+  const len = sql.length;
+
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let inLineComment = false;
+  let blockCommentDepth = 0;
+  let dollarTag: string | null = null;
+  let hasNonTrivia = false;
+
+  while (i < len) {
+    const ch = sql[i]!;
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (blockCommentDepth > 0) {
+      if (ch === '/' && next === '*') {
+        blockCommentDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === '*' && next === '/') {
+        blockCommentDepth -= 1;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (dollarTag !== null) {
+      if (sql.startsWith(dollarTag, i)) {
+        i += dollarTag.length;
+        dollarTag = null;
+        continue;
+      }
+      hasNonTrivia = true;
+      i += 1;
+      continue;
+    }
+
+    if (inSingleQuote) {
+      hasNonTrivia = true;
+      if (ch === "'" && next === "'") {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inDoubleQuote) {
+      hasNonTrivia = true;
+      if (ch === '"' && next === '"') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i += 2;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      blockCommentDepth = 1;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingleQuote = true;
+      hasNonTrivia = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      hasNonTrivia = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '$') {
+      const rest = sql.slice(i);
+      const tagMatch = rest.match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
+      if (tagMatch) {
+        dollarTag = tagMatch[0];
+        hasNonTrivia = true;
+        i += dollarTag.length;
+        continue;
+      }
+    }
+
+    if (ch === ';') {
+      if (hasNonTrivia) {
+        const stmt = sql.slice(start, i).trim();
+        if (stmt) statements.push(stmt);
+      }
+      start = i + 1;
+      hasNonTrivia = false;
+      i += 1;
+      continue;
+    }
+
+    if (!/\s/.test(ch)) {
+      hasNonTrivia = true;
+    }
+    i += 1;
+  }
+
+  if (hasNonTrivia) {
+    const tail = sql.slice(start).trim();
+    if (tail) statements.push(tail);
+  }
+
+  return statements;
+}
+
+const SCHEMA_MIGRATIONS_BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'APPLIED',
+  checksum TEXT,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  execution_ms INTEGER,
+  last_error_code TEXT,
+  last_error_message TEXT,
+  failing_statement TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'APPLIED';
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS execution_ms INTEGER;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS last_error_code TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS last_error_message TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS failing_statement TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+`;
+
+async function ensureSchemaMigrationsTable(executor: DbExecutor): Promise<void> {
+  const statements = splitPostgresStatements(SCHEMA_MIGRATIONS_BOOTSTRAP_SQL);
+  for (const stmt of statements) {
+    await executor.exec(stmt);
+  }
+}
+
+export interface MigrationHistoryEntry {
+  id: string;
+  status: 'APPLIED' | 'FAILED' | 'PENDING';
+  appliedAt?: string | null;
+  executionMs?: number | null;
+  lastErrorCode?: string | null;
+  lastErrorMessage?: string | null;
+  failingStatement?: string | null;
+}
+
+export interface DatabaseReadinessReport {
+  ready: boolean;
+  appliedMigrations: string[];
+  pendingMigrations: string[];
+  failedMigrations: Array<{ id: string; code?: string; message?: string; failingStatement?: string }>;
+  missingSchemaObjects: string[];
+}
+
+const REQUIRED_SCHEMA_COLUMNS: Record<string, string[]> = {
+  users: ['id', 'email', 'password_hash', 'role', 'phone_normalized', 'is_ussd_guest', 'is_suspended', 'is_demo', 'created_at'],
+  user_sessions: ['id', 'user_id', 'role', 'expires_at', 'revoked_at', 'created_at'],
+  businesses: ['id', 'verification_status', 'is_demo', 'created_at'],
+  orders: ['id', 'order_number', 'payment_reference', 'is_demo', 'created_at'],
+  rider_profiles: ['id', 'user_id', 'verification_status', 'availability_status', 'operational_state', 'is_demo', 'created_at'],
+  rider_verification_documents: ['id', 'rider_id', 'storage_path', 'created_at'],
+  rider_latest_location: ['rider_id', 'latitude', 'longitude', 'received_at'],
+  rider_location_history: ['id', 'rider_id', 'received_at'],
+  delivery_requests: ['id', 'order_id', 'rider_id', 'status', 'created_at'],
+  dispatch_cycles: ['id', 'order_id', 'status', 'is_demo'],
+  delivery_offers: ['id', 'order_id', 'rider_id', 'status', 'created_at', 'expires_at'],
+  dispatch_audit_events: ['id', 'order_id', 'event_type', 'created_at'],
+  emergency_incidents: ['id', 'rider_id', 'status', 'is_demo', 'created_at'],
+  audit_logs: ['id', 'event_id', 'request_id', 'outcome', 'created_at'],
+};
+
+async function readMigrationRowsReadOnly(db: DbExecutor): Promise<{
+  tableExists: boolean;
+  hasStatusColumn: boolean;
+  rows: Array<{
+    id: string;
+    status: string;
+    applied_at?: string | null;
+    execution_ms?: number | null;
+    last_error_code?: string | null;
+    last_error_message?: string | null;
+    failing_statement?: string | null;
+  }>;
+}> {
+  const regRow = await db.queryOne<{ tbl: string | null }>(
+    "SELECT to_regclass('schema_migrations')::text AS tbl",
+  );
+  if (!regRow?.tbl) {
+    return { tableExists: false, hasStatusColumn: false, rows: [] };
+  }
+
+  const colRes = await db.query<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = 'schema_migrations'`,
+  );
+  const colNames = new Set(colRes.rows.map((r) => r.column_name));
+  const hasStatusColumn = colNames.has('status');
+
+  if (!hasStatusColumn) {
+    const rows = await db.query<{ id: string; applied_at?: string | null }>(
+      'SELECT id, applied_at FROM schema_migrations',
     );
-  `);
-
-  const preCheckRes = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
-  const preCheckSet = new Set(preCheckRes.rows.map((r) => r.id));
-  if (MIGRATIONS.every((m) => preCheckSet.has(m.id))) {
     return {
-      applied: [],
-      skipped: MIGRATIONS.map((m) => m.id),
+      tableExists: true,
+      hasStatusColumn: false,
+      rows: rows.rows.map((r) => ({ ...r, status: 'APPLIED' })),
     };
   }
 
-  return db.withTransaction(async (tx) => {
-    // Transaction-scoped advisory lock works safely across both direct PG and Supavisor transaction pooling (:6543)
-    await tx
-      .withTransaction(async (lockTx) => {
-        await lockTx.queryOne('SELECT pg_advisory_xact_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
-      })
-      .catch(() => {});
+  const rows = await db.query<{
+    id: string;
+    status: string;
+    applied_at: string | null;
+    execution_ms: number | null;
+    last_error_code: string | null;
+    last_error_message: string | null;
+    failing_statement: string | null;
+  }>(
+    `SELECT id, COALESCE(status, 'APPLIED') AS status, applied_at, execution_ms, last_error_code, last_error_message, failing_statement
+     FROM schema_migrations`,
+  );
+  return { tableExists: true, hasStatusColumn: true, rows: rows.rows };
+}
 
-    const appliedRes = await tx.query<{ id: string }>('SELECT id FROM schema_migrations');
-    const appliedSet = new Set(appliedRes.rows.map((r) => r.id));
+export async function getMigrationStatus(
+  executor?: DbExecutor,
+  migrations: PostgresMigration[] = MIGRATIONS,
+): Promise<MigrationHistoryEntry[]> {
+  const db = executor ?? getDb();
+  const { rows } = await readMigrationRowsReadOnly(db);
+  const rowMap = new Map(rows.map((r) => [r.id, r]));
 
-    for (const migration of MIGRATIONS) {
-      if (appliedSet.has(migration.id)) {
+  return migrations.map((migration) => {
+    const existing = rowMap.get(migration.id);
+    if (!existing) {
+      return { id: migration.id, status: 'PENDING' };
+    }
+    const normalizedStatus = existing.status === 'FAILED' ? 'FAILED' : 'APPLIED';
+    return {
+      id: migration.id,
+      status: normalizedStatus,
+      appliedAt: existing.applied_at ?? null,
+      executionMs: existing.execution_ms ?? null,
+      lastErrorCode: existing.last_error_code ?? null,
+      lastErrorMessage: existing.last_error_message ?? null,
+      failingStatement: existing.failing_statement ?? null,
+    };
+  });
+}
+
+/**
+ * Lightweight, read-only startup/request readiness verification.
+ * Never runs DDL or modifies schema_migrations, ensuring ordinary API requests
+ * never repeatedly trigger migrations across Vercel instances.
+ */
+export async function verifyDatabaseSchemaReady(
+  executor?: DbExecutor,
+  migrations: PostgresMigration[] = MIGRATIONS,
+): Promise<DatabaseReadinessReport> {
+  const db = executor ?? getDb();
+  const migrationState = await readMigrationRowsReadOnly(db);
+  const rowMap = new Map(migrationState.rows.map((r) => [r.id, r]));
+
+  const appliedMigrations: string[] = [];
+  const pendingMigrations: string[] = [];
+  const failedMigrations: Array<{ id: string; code?: string; message?: string; failingStatement?: string }> = [];
+
+  for (const migration of migrations) {
+    const row = rowMap.get(migration.id);
+    if (!row) {
+      pendingMigrations.push(migration.id);
+    } else if (row.status === 'FAILED') {
+      failedMigrations.push({
+        id: migration.id,
+        code: row.last_error_code || undefined,
+        message: row.last_error_message || undefined,
+        failingStatement: row.failing_statement || undefined,
+      });
+    } else {
+      appliedMigrations.push(migration.id);
+    }
+  }
+
+  const requiredTables = Object.keys(REQUIRED_SCHEMA_COLUMNS);
+  const tableInList = requiredTables.map((t) => `'${t}'`).join(', ');
+  const colsRes = await db.query<{ table_name: string; column_name: string }>(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name IN (${tableInList})`,
+  );
+
+  const presentByTable = new Map<string, Set<string>>();
+  for (const row of colsRes.rows) {
+    let set = presentByTable.get(row.table_name);
+    if (!set) {
+      set = new Set<string>();
+      presentByTable.set(row.table_name, set);
+    }
+    set.add(row.column_name);
+  }
+
+  const missingSchemaObjects: string[] = [];
+  for (const [tableName, requiredCols] of Object.entries(REQUIRED_SCHEMA_COLUMNS)) {
+    const presentCols = presentByTable.get(tableName);
+    if (!presentCols) {
+      missingSchemaObjects.push(tableName);
+      continue;
+    }
+    for (const col of requiredCols) {
+      if (!presentCols.has(col)) {
+        missingSchemaObjects.push(`${tableName}.${col}`);
+      }
+    }
+  }
+
+  return {
+    ready:
+      migrationState.tableExists &&
+      failedMigrations.length === 0 &&
+      pendingMigrations.length === 0 &&
+      missingSchemaObjects.length === 0,
+    appliedMigrations,
+    pendingMigrations,
+    failedMigrations,
+    missingSchemaObjects,
+  };
+}
+
+async function recordMigrationApplied(
+  executor: DbExecutor,
+  migration: PostgresMigration,
+  executionMs: number,
+): Promise<void> {
+  const checksum = computeMigrationChecksum(migration.sql);
+  await executor.execute(
+    `INSERT INTO schema_migrations (
+      id, status, checksum, applied_at, execution_ms, last_error_code, last_error_message, failing_statement, updated_at
+    ) VALUES ($1, 'APPLIED', $2, NOW(), $3, NULL, NULL, NULL, NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      status = 'APPLIED',
+      checksum = EXCLUDED.checksum,
+      applied_at = NOW(),
+      execution_ms = EXCLUDED.execution_ms,
+      last_error_code = NULL,
+      last_error_message = NULL,
+      failing_statement = NULL,
+      updated_at = NOW()`,
+    [migration.id, checksum, Math.max(0, Math.round(executionMs))],
+  );
+}
+
+async function recordMigrationFailed(
+  executor: DbExecutor,
+  migration: PostgresMigration,
+  err: MigrationExecutionError,
+  executionMs: number,
+): Promise<void> {
+  const checksum = computeMigrationChecksum(migration.sql);
+  const safeStatement = err.failingStatement ? err.failingStatement.slice(0, 1200) : null;
+  const safeMessage = err.message.slice(0, 1000);
+  await executor.execute(
+    `INSERT INTO schema_migrations (
+      id, status, checksum, applied_at, execution_ms, last_error_code, last_error_message, failing_statement, updated_at
+    ) VALUES ($1, 'FAILED', $2, NOW(), $3, $4, $5, $6, NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      status = 'FAILED',
+      checksum = EXCLUDED.checksum,
+      execution_ms = EXCLUDED.execution_ms,
+      last_error_code = EXCLUDED.last_error_code,
+      last_error_message = EXCLUDED.last_error_message,
+      failing_statement = EXCLUDED.failing_statement,
+      updated_at = NOW()`,
+    [
+      migration.id,
+      checksum,
+      Math.max(0, Math.round(executionMs)),
+      err.code ?? null,
+      safeMessage,
+      safeStatement,
+    ],
+  );
+}
+
+async function executeStatementsSequentially(
+  executor: DbExecutor,
+  migration: PostgresMigration,
+): Promise<void> {
+  const statements = splitPostgresStatements(migration.sql);
+  for (let idx = 0; idx < statements.length; idx += 1) {
+    const stmt = statements[idx]!;
+    try {
+      await executor.exec(stmt);
+    } catch (stmtErr) {
+      if (isDatabaseConnectivityError(stmtErr)) {
+        throw stmtErr;
+      }
+      throw new MigrationExecutionError(migration.id, stmtErr, {
+        statementIndex: idx + 1,
+        failingStatement: stmt,
+      });
+    }
+  }
+}
+
+async function runMigrationsOnExecutor(
+  db: DbExecutor,
+  migrations: PostgresMigration[] = MIGRATIONS,
+): Promise<{ applied: string[]; skipped: string[] }> {
+  const applied: string[] = [];
+  const skipped: string[] = [];
+
+  const preCheck = await readMigrationRowsReadOnly(db);
+  if (preCheck.tableExists && preCheck.hasStatusColumn) {
+    const appliedSet = new Set(
+      preCheck.rows.filter((r) => r.status === 'APPLIED').map((r) => r.id),
+    );
+    if (migrations.every((m) => appliedSet.has(m.id))) {
+      return {
+        applied: [],
+        skipped: migrations.map((m) => m.id),
+      };
+    }
+  }
+
+  let i = 0;
+  while (i < migrations.length) {
+    // Batch consecutive transactional migrations inside a single advisory-locked transaction
+    const batchStart = i;
+    while (i < migrations.length && migrations[i]!.transactional !== false) {
+      i += 1;
+    }
+
+    if (i > batchStart) {
+      const txBatch = migrations.slice(batchStart, i);
+      let pendingFailure: MigrationExecutionError | null = null;
+
+      await db.withTransaction(async (tx) => {
+        // Transaction-scoped advisory lock works safely across direct PostgreSQL, Supavisor, and PGlite
+        await tx.queryOne('SELECT pg_advisory_xact_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
+        await ensureSchemaMigrationsTable(tx);
+
+        const existingRows = await tx.query<{ id: string; status: string }>(
+          "SELECT id, COALESCE(status, 'APPLIED') AS status FROM schema_migrations",
+        );
+        const appliedSet = new Set(
+          existingRows.rows.filter((r) => r.status === 'APPLIED').map((r) => r.id),
+        );
+
+        for (const migration of txBatch) {
+          if (appliedSet.has(migration.id)) {
+            skipped.push(migration.id);
+            continue;
+          }
+
+          const startedAt = Date.now();
+          try {
+            await tx.withTransaction(async (savepointTx) => {
+              await executeStatementsSequentially(savepointTx, migration);
+              await recordMigrationApplied(savepointTx, migration, Date.now() - startedAt);
+            });
+            applied.push(migration.id);
+            emitStructuredLog('info', 'migration_applied', {
+              migrationId: migration.id,
+              durationMs: Date.now() - startedAt,
+            });
+          } catch (migrationErr) {
+            if (isDatabaseConnectivityError(migrationErr)) {
+              throw migrationErr;
+            }
+            const wrapped =
+              migrationErr instanceof MigrationExecutionError
+                ? migrationErr
+                : new MigrationExecutionError(migration.id, migrationErr);
+
+            // Savepoint rolled back all partial DDL from the failed migration.
+            // Record FAILED state cleanly inside the outer locked transaction and commit earlier successes.
+            await recordMigrationFailed(tx, migration, wrapped, Date.now() - startedAt);
+            emitStructuredLog('error', 'migration_failed', {
+              migrationId: migration.id,
+              errorCode: wrapped.code,
+              schemaHint: wrapped.schemaHint,
+              statementIndex: wrapped.statementIndex,
+              message: wrapped.message,
+            });
+            pendingFailure = wrapped;
+            break;
+          }
+        }
+      });
+
+      if (pendingFailure) {
+        throw pendingFailure;
+      }
+    }
+
+    // Handle explicit non-transactional migration (e.g. CREATE INDEX CONCURRENTLY) outside BEGIN/COMMIT
+    if (i < migrations.length && migrations[i]!.transactional === false) {
+      const migration = migrations[i]!;
+      i += 1;
+
+      await ensureSchemaMigrationsTable(db);
+      const row = await db.queryOne<{ status: string }>(
+        "SELECT COALESCE(status, 'APPLIED') AS status FROM schema_migrations WHERE id = $1",
+        [migration.id],
+      );
+      if (row && row.status === 'APPLIED') {
         skipped.push(migration.id);
         continue;
       }
 
+      const startedAt = Date.now();
       try {
-        await tx.withTransaction(async (savepointTx) => {
-          await savepointTx.exec(migration.sql);
-          await savepointTx.execute(
-            'INSERT INTO schema_migrations (id, applied_at) VALUES ($1, NOW()) ON CONFLICT (id) DO NOTHING',
-            [migration.id],
-          );
+        await executeStatementsSequentially(db, migration);
+        await recordMigrationApplied(db, migration, Date.now() - startedAt);
+        applied.push(migration.id);
+        emitStructuredLog('info', 'migration_applied', {
+          migrationId: migration.id,
+          durationMs: Date.now() - startedAt,
         });
       } catch (migrationErr) {
         if (isDatabaseConnectivityError(migrationErr)) {
           throw migrationErr;
         }
-        throw new MigrationExecutionError(migration.id, migrationErr);
+        const wrapped =
+          migrationErr instanceof MigrationExecutionError
+            ? migrationErr
+            : new MigrationExecutionError(migration.id, migrationErr);
+        await recordMigrationFailed(db, migration, wrapped, Date.now() - startedAt).catch(() => {});
+        throw wrapped;
       }
-      applied.push(migration.id);
     }
+  }
 
-    return { applied, skipped };
-  });
+  return { applied, skipped };
+}
+
+export async function runMigrationsWithList(
+  executor: DbExecutor,
+  migrations: PostgresMigration[],
+): Promise<{ applied: string[]; skipped: string[] }> {
+  return runMigrationsOnExecutor(executor, migrations);
 }
 
 export async function runMigrations(executor?: DbExecutor): Promise<{ applied: string[]; skipped: string[] }> {
   if (executor) {
-    return runMigrationsOnExecutor(executor);
+    return runMigrationsOnExecutor(executor, MIGRATIONS);
   }
 
   const hasDirectUrl = Boolean(process.env.DIRECT_DATABASE_URL?.trim());
   const primary = hasDirectUrl ? getDirectDb() : getDb();
 
   try {
-    return await runMigrationsOnExecutor(primary);
+    return await runMigrationsOnExecutor(primary, MIGRATIONS);
   } catch (err) {
     if (hasDirectUrl && isDatabaseConnectivityError(err)) {
       emitStructuredLog('warn', 'migrations_direct_db_fallback_to_pool', {
         errorCode: extractSafeErrorCode(err) || 'CONNECTIVITY_ERROR',
       });
-      return runMigrationsOnExecutor(getDb());
+      return runMigrationsOnExecutor(getDb(), MIGRATIONS);
     }
     throw err;
   }

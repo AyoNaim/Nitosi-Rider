@@ -236,10 +236,13 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
-  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
   if (shouldUseCrossSiteCookie(req)) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
-  } else if (isHttpsRequest(req)) {
+    res.append('Set-Cookie', `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; SameSite=None; Secure; Partitioned`);
+    res.append('Set-Cookie', `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; SameSite=None; Secure`);
+    return;
+  }
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  if (isHttpsRequest(req)) {
     parts.push('SameSite=Lax', 'Secure');
   } else {
     parts.push('SameSite=Lax');
@@ -381,7 +384,7 @@ export async function attachOptionalAuth(req: Request, res: Response, next: Next
         emitStructuredLog('info', 'stale_session_cookie_cleared', {
           requestId: req.requestId,
           route: `${req.baseUrl || ''}${req.path}`,
-          errorCategory: 'INVALID_OR_EXPIRED_SESSION',
+          reason: 'stale_or_expired_cookie',
         });
       } else if (!isCronBearer) {
         emitStructuredLog('warn', 'auth_token_rejected', {

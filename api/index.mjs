@@ -1,7 +1,12 @@
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
-var __esm = (fn, res) => function __init() {
-  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+var __esm = (fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
 };
 var __export = (target, all) => {
   for (var name in all)
@@ -118,15 +123,75 @@ function asyncHandler(fn) {
     Promise.resolve(fn(req, res, next)).catch(next);
   };
 }
-function isDatabaseConnectivityError(err) {
-  if (!err || typeof err !== "object") return false;
+function extractSafeErrorCode(err, depth = 0) {
+  if (!err || typeof err !== "object" || depth > 4) return void 0;
+  const e = err;
+  if (typeof e.code === "string" && e.code.trim()) {
+    return e.code.trim();
+  }
+  if (Array.isArray(e.errors)) {
+    for (const inner of e.errors) {
+      const code = extractSafeErrorCode(inner, depth + 1);
+      if (code) return code;
+    }
+  }
+  if (e.cause) {
+    const code = extractSafeErrorCode(e.cause, depth + 1);
+    if (code) return code;
+  }
+  if (e.causeErr) {
+    const code = extractSafeErrorCode(e.causeErr, depth + 1);
+    if (code) return code;
+  }
+  return void 0;
+}
+function extractSafeSchemaErrorHint(err, depth = 0) {
+  if (!err || typeof err !== "object" || depth > 4) return void 0;
+  const e = err;
+  if (typeof e.schemaHint === "string" && e.schemaHint.trim()) {
+    return e.schemaHint.trim();
+  }
+  if (typeof e.message === "string") {
+    const match = e.message.match(
+      /(?:column\s+"?[a-zA-Z0-9_.]+"?(?:\s+of\s+relation\s+"?[a-zA-Z0-9_.]+"?)?\s+does\s+not\s+exist|relation\s+"?[a-zA-Z0-9_.]+"?\s+does\s+not\s+exist)/i
+    );
+    if (match) {
+      return match[0];
+    }
+  }
+  if (e.causeErr) {
+    const hint = extractSafeSchemaErrorHint(e.causeErr, depth + 1);
+    if (hint) return hint;
+  }
+  if (e.cause) {
+    const hint = extractSafeSchemaErrorHint(e.cause, depth + 1);
+    if (hint) return hint;
+  }
+  if (Array.isArray(e.errors)) {
+    for (const inner of e.errors) {
+      const hint = extractSafeSchemaErrorHint(inner, depth + 1);
+      if (hint) return hint;
+    }
+  }
+  return void 0;
+}
+function isDatabaseConnectivityError(err, depth = 0) {
+  if (!err || typeof err !== "object" || depth > 4) return false;
   const e = err;
   const pgConnectivityCodes = /* @__PURE__ */ new Set([
     "ECONNREFUSED",
     "ENOTFOUND",
+    "ENETUNREACH",
+    "EAI_AGAIN",
     "ETIMEDOUT",
     "ECONNRESET",
     "EHOSTUNREACH",
+    "EPIPE",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "CERT_HAS_EXPIRED",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "ERR_SSL_WRONG_VERSION_NUMBER",
     "08000",
     "08001",
     "08003",
@@ -138,8 +203,17 @@ function isDatabaseConnectivityError(err) {
     "53300"
   ]);
   if (e.code && pgConnectivityCodes.has(e.code)) return true;
+  if (Array.isArray(e.errors) && e.errors.some((inner) => isDatabaseConnectivityError(inner, depth + 1))) {
+    return true;
+  }
+  if (e.cause && isDatabaseConnectivityError(e.cause, depth + 1)) {
+    return true;
+  }
+  if (e.causeErr && isDatabaseConnectivityError(e.causeErr, depth + 1)) {
+    return true;
+  }
   const msg = String(e.message || "").toLowerCase();
-  return msg.includes("connection terminated") || msg.includes("timeout exceeded when trying to connect") || msg.includes("connect econnrefused") || msg.includes("the database system is starting up");
+  return msg.includes("connection terminated") || msg.includes("timeout exceeded when trying to connect") || msg.includes("connect econnrefused") || msg.includes("connect enetunreach") || msg.includes("getaddrinfo") || msg.includes("the database system is starting up") || msg.includes("maxclientsinsessionmode") || msg.includes("remaining connection slots are reserved") || msg.includes("too many clients already") || msg.includes("self-signed certificate");
 }
 function logObservedError(context, err, requestId) {
   emitStructuredLog("error", "observed_error", {
@@ -900,104 +974,495 @@ var init_client = __esm({
 });
 
 // src/server/db/migrations.ts
+import crypto3 from "node:crypto";
 async function isPostGisEnabled(executor) {
-  if (postGisSupportChecked) return postGisEnabled;
+  if (!executor && postGisSupportChecked) return postGisEnabled;
   try {
-    const db = executor ?? getDirectDb();
+    const db = executor ?? getDb();
     const row = await db.queryOne(
       "SELECT extname FROM pg_extension WHERE extname = 'postgis' LIMIT 1"
     );
-    postGisEnabled = Boolean(row);
+    const enabled = Boolean(row);
+    if (!executor) {
+      postGisEnabled = enabled;
+      postGisSupportChecked = true;
+    }
+    return enabled;
   } catch {
-    postGisEnabled = false;
-  }
-  postGisSupportChecked = true;
-  return postGisEnabled;
-}
-async function ensureOptionalPostGisSpatialIndex(executor) {
-  try {
-    const db = executor ?? getDirectDb();
-    await db.exec("CREATE EXTENSION IF NOT EXISTS postgis");
-    await db.exec(
-      `ALTER TABLE rider_latest_location
-       ADD COLUMN IF NOT EXISTS geo_point geography(Point, 4326)
-       GENERATED ALWAYS AS (ST_SetSRID(ST_MakePoint(longitude, latitude), 4326)::geography) STORED`
-    );
-    await db.exec(
-      "CREATE INDEX IF NOT EXISTS idx_rider_latest_location_gist ON rider_latest_location USING GIST (geo_point)"
-    );
-    postGisSupportChecked = true;
-    postGisEnabled = true;
-    return true;
-  } catch {
-    postGisSupportChecked = true;
-    postGisEnabled = false;
+    if (!executor) {
+      postGisEnabled = false;
+      postGisSupportChecked = true;
+    }
     return false;
   }
 }
-async function runMigrations(executor) {
-  const db = executor ?? getDirectDb();
-  const applied = [];
-  const skipped = [];
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      id TEXT PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  const preCheckRes = await db.query("SELECT id FROM schema_migrations");
-  const preCheckSet = new Set(preCheckRes.rows.map((r) => r.id));
-  if (MIGRATIONS.every((m) => preCheckSet.has(m.id))) {
-    return {
-      applied: [],
-      skipped: MIGRATIONS.map((m) => m.id)
-    };
-  }
-  let lockAcquired = false;
-  for (let attempt = 0; attempt < 15; attempt++) {
+async function ensureOptionalPostGisSpatialIndex(executor) {
+  const candidates = executor ? [executor] : process.env.DIRECT_DATABASE_URL?.trim() ? [getDirectDb(), getDb()] : [getDb()];
+  for (const db of candidates) {
     try {
-      const lockRes = await db.queryOne(
-        "SELECT pg_try_advisory_lock($1) AS acquired",
-        [MIGRATION_ADVISORY_LOCK_KEY]
+      await db.exec("CREATE EXTENSION IF NOT EXISTS postgis");
+      await db.exec(
+        `ALTER TABLE rider_latest_location
+         ADD COLUMN IF NOT EXISTS geo_point geography(Point, 4326)
+         GENERATED ALWAYS AS (ST_SetSRID(ST_MakePoint(longitude, latitude), 4326)::geography) STORED`
       );
-      if (lockRes?.acquired) {
-        lockAcquired = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    } catch {
-      break;
-    }
-  }
-  try {
-    const appliedRes = await db.query("SELECT id FROM schema_migrations");
-    const appliedSet = new Set(appliedRes.rows.map((r) => r.id));
-    for (const migration of MIGRATIONS) {
-      if (appliedSet.has(migration.id)) {
-        skipped.push(migration.id);
+      await db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_rider_latest_location_gist ON rider_latest_location USING GIST (geo_point)"
+      );
+      postGisSupportChecked = true;
+      postGisEnabled = true;
+      return true;
+    } catch (err) {
+      if (isDatabaseConnectivityError(err) && db !== candidates[candidates.length - 1]) {
         continue;
       }
-      await db.withTransaction(async (tx) => {
-        await tx.exec(migration.sql);
-        await tx.execute(
-          "INSERT INTO schema_migrations (id, applied_at) VALUES ($1, NOW()) ON CONFLICT (id) DO NOTHING",
-          [migration.id]
-        );
-      });
-      applied.push(migration.id);
+      postGisSupportChecked = true;
+      postGisEnabled = false;
+      return false;
     }
-    return { applied, skipped };
-  } finally {
-    if (lockAcquired) {
-      await db.query("SELECT pg_advisory_unlock($1)", [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {
+  }
+  postGisSupportChecked = true;
+  postGisEnabled = false;
+  return false;
+}
+function computeMigrationChecksum(sql) {
+  return crypto3.createHash("sha256").update(sql.trim(), "utf8").digest("hex").slice(0, 16);
+}
+function splitPostgresStatements(sql) {
+  const statements = [];
+  let start = 0;
+  let i = 0;
+  const len = sql.length;
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let inLineComment = false;
+  let blockCommentDepth = 0;
+  let dollarTag = null;
+  let hasNonTrivia = false;
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : "";
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockCommentDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === "*" && next === "/") {
+        blockCommentDepth -= 1;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (dollarTag !== null) {
+      if (sql.startsWith(dollarTag, i)) {
+        i += dollarTag.length;
+        dollarTag = null;
+        continue;
+      }
+      hasNonTrivia = true;
+      i += 1;
+      continue;
+    }
+    if (inSingleQuote) {
+      hasNonTrivia = true;
+      if (ch === "'" && next === "'") {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (inDoubleQuote) {
+      hasNonTrivia = true;
+      if (ch === '"' && next === '"') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      inLineComment = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      blockCommentDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      inSingleQuote = true;
+      hasNonTrivia = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      hasNonTrivia = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "$") {
+      const rest = sql.slice(i);
+      const tagMatch = rest.match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
+      if (tagMatch) {
+        dollarTag = tagMatch[0];
+        hasNonTrivia = true;
+        i += dollarTag.length;
+        continue;
+      }
+    }
+    if (ch === ";") {
+      if (hasNonTrivia) {
+        const stmt = sql.slice(start, i).trim();
+        if (stmt) statements.push(stmt);
+      }
+      start = i + 1;
+      hasNonTrivia = false;
+      i += 1;
+      continue;
+    }
+    if (!/\s/.test(ch)) {
+      hasNonTrivia = true;
+    }
+    i += 1;
+  }
+  if (hasNonTrivia) {
+    const tail = sql.slice(start).trim();
+    if (tail) statements.push(tail);
+  }
+  return statements;
+}
+async function ensureSchemaMigrationsTable(executor) {
+  const statements = splitPostgresStatements(SCHEMA_MIGRATIONS_BOOTSTRAP_SQL);
+  for (const stmt of statements) {
+    await executor.exec(stmt);
+  }
+}
+async function readMigrationRowsReadOnly(db) {
+  const regRow = await db.queryOne(
+    "SELECT to_regclass('schema_migrations')::text AS tbl"
+  );
+  if (!regRow?.tbl) {
+    return { tableExists: false, hasStatusColumn: false, rows: [] };
+  }
+  const colRes = await db.query(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = 'schema_migrations'`
+  );
+  const colNames = new Set(colRes.rows.map((r) => r.column_name));
+  const hasStatusColumn = colNames.has("status");
+  if (!hasStatusColumn) {
+    const rows2 = await db.query(
+      "SELECT id, applied_at FROM schema_migrations"
+    );
+    return {
+      tableExists: true,
+      hasStatusColumn: false,
+      rows: rows2.rows.map((r) => ({ ...r, status: "APPLIED" }))
+    };
+  }
+  const rows = await db.query(
+    `SELECT id, COALESCE(status, 'APPLIED') AS status, applied_at, execution_ms, last_error_code, last_error_message, failing_statement
+     FROM schema_migrations`
+  );
+  return { tableExists: true, hasStatusColumn: true, rows: rows.rows };
+}
+async function verifyDatabaseSchemaReady(executor, migrations = MIGRATIONS) {
+  const db = executor ?? getDb();
+  const migrationState = await readMigrationRowsReadOnly(db);
+  const rowMap = new Map(migrationState.rows.map((r) => [r.id, r]));
+  const appliedMigrations = [];
+  const pendingMigrations = [];
+  const failedMigrations = [];
+  for (const migration of migrations) {
+    const row = rowMap.get(migration.id);
+    if (!row) {
+      pendingMigrations.push(migration.id);
+    } else if (row.status === "FAILED") {
+      failedMigrations.push({
+        id: migration.id,
+        code: row.last_error_code || void 0,
+        message: row.last_error_message || void 0,
+        failingStatement: row.failing_statement || void 0
+      });
+    } else {
+      appliedMigrations.push(migration.id);
+    }
+  }
+  const requiredTables = Object.keys(REQUIRED_SCHEMA_COLUMNS);
+  const tableInList = requiredTables.map((t) => `'${t}'`).join(", ");
+  const colsRes = await db.query(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name IN (${tableInList})`
+  );
+  const presentByTable = /* @__PURE__ */ new Map();
+  for (const row of colsRes.rows) {
+    let set = presentByTable.get(row.table_name);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      presentByTable.set(row.table_name, set);
+    }
+    set.add(row.column_name);
+  }
+  const missingSchemaObjects = [];
+  for (const [tableName, requiredCols] of Object.entries(REQUIRED_SCHEMA_COLUMNS)) {
+    const presentCols = presentByTable.get(tableName);
+    if (!presentCols) {
+      missingSchemaObjects.push(tableName);
+      continue;
+    }
+    for (const col of requiredCols) {
+      if (!presentCols.has(col)) {
+        missingSchemaObjects.push(`${tableName}.${col}`);
+      }
+    }
+  }
+  return {
+    ready: migrationState.tableExists && failedMigrations.length === 0 && pendingMigrations.length === 0 && missingSchemaObjects.length === 0,
+    appliedMigrations,
+    pendingMigrations,
+    failedMigrations,
+    missingSchemaObjects
+  };
+}
+async function recordMigrationApplied(executor, migration, executionMs) {
+  const checksum = computeMigrationChecksum(migration.sql);
+  await executor.execute(
+    `INSERT INTO schema_migrations (
+      id, status, checksum, applied_at, execution_ms, last_error_code, last_error_message, failing_statement, updated_at
+    ) VALUES ($1, 'APPLIED', $2, NOW(), $3, NULL, NULL, NULL, NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      status = 'APPLIED',
+      checksum = EXCLUDED.checksum,
+      applied_at = NOW(),
+      execution_ms = EXCLUDED.execution_ms,
+      last_error_code = NULL,
+      last_error_message = NULL,
+      failing_statement = NULL,
+      updated_at = NOW()`,
+    [migration.id, checksum, Math.max(0, Math.round(executionMs))]
+  );
+}
+async function recordMigrationFailed(executor, migration, err, executionMs) {
+  const checksum = computeMigrationChecksum(migration.sql);
+  const safeStatement = err.failingStatement ? err.failingStatement.slice(0, 1200) : null;
+  const safeMessage = err.message.slice(0, 1e3);
+  await executor.execute(
+    `INSERT INTO schema_migrations (
+      id, status, checksum, applied_at, execution_ms, last_error_code, last_error_message, failing_statement, updated_at
+    ) VALUES ($1, 'FAILED', $2, NOW(), $3, $4, $5, $6, NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      status = 'FAILED',
+      checksum = EXCLUDED.checksum,
+      execution_ms = EXCLUDED.execution_ms,
+      last_error_code = EXCLUDED.last_error_code,
+      last_error_message = EXCLUDED.last_error_message,
+      failing_statement = EXCLUDED.failing_statement,
+      updated_at = NOW()`,
+    [
+      migration.id,
+      checksum,
+      Math.max(0, Math.round(executionMs)),
+      err.code ?? null,
+      safeMessage,
+      safeStatement
+    ]
+  );
+}
+async function executeStatementsSequentially(executor, migration) {
+  const statements = splitPostgresStatements(migration.sql);
+  for (let idx = 0; idx < statements.length; idx += 1) {
+    const stmt = statements[idx];
+    try {
+      await executor.exec(stmt);
+    } catch (stmtErr) {
+      if (isDatabaseConnectivityError(stmtErr)) {
+        throw stmtErr;
+      }
+      throw new MigrationExecutionError(migration.id, stmtErr, {
+        statementIndex: idx + 1,
+        failingStatement: stmt
       });
     }
   }
 }
-var INITIAL_POSTGRES_MIGRATION_SQL, PAYMENT_INTEGRITY_MIGRATION_SQL, RIDER_DISPATCH_POSTGIS_MIGRATION_SQL, DEMO_ISOLATION_MIGRATION_SQL, MIGRATIONS, postGisSupportChecked, postGisEnabled, MIGRATION_ADVISORY_LOCK_KEY;
+async function runMigrationsOnExecutor(db, migrations = MIGRATIONS) {
+  const applied = [];
+  const skipped = [];
+  const preCheck = await readMigrationRowsReadOnly(db);
+  if (preCheck.tableExists && preCheck.hasStatusColumn) {
+    const appliedSet = new Set(
+      preCheck.rows.filter((r) => r.status === "APPLIED").map((r) => r.id)
+    );
+    if (migrations.every((m) => appliedSet.has(m.id))) {
+      return {
+        applied: [],
+        skipped: migrations.map((m) => m.id)
+      };
+    }
+  }
+  let i = 0;
+  while (i < migrations.length) {
+    const batchStart = i;
+    while (i < migrations.length && migrations[i].transactional !== false) {
+      i += 1;
+    }
+    if (i > batchStart) {
+      const txBatch = migrations.slice(batchStart, i);
+      let pendingFailure = null;
+      await db.withTransaction(async (tx) => {
+        await tx.queryOne("SELECT pg_advisory_xact_lock($1)", [MIGRATION_ADVISORY_LOCK_KEY]);
+        await ensureSchemaMigrationsTable(tx);
+        const existingRows = await tx.query(
+          "SELECT id, COALESCE(status, 'APPLIED') AS status FROM schema_migrations"
+        );
+        const appliedSet = new Set(
+          existingRows.rows.filter((r) => r.status === "APPLIED").map((r) => r.id)
+        );
+        for (const migration of txBatch) {
+          if (appliedSet.has(migration.id)) {
+            skipped.push(migration.id);
+            continue;
+          }
+          const startedAt = Date.now();
+          try {
+            await tx.withTransaction(async (savepointTx) => {
+              await executeStatementsSequentially(savepointTx, migration);
+              await recordMigrationApplied(savepointTx, migration, Date.now() - startedAt);
+            });
+            applied.push(migration.id);
+            emitStructuredLog("info", "migration_applied", {
+              migrationId: migration.id,
+              durationMs: Date.now() - startedAt
+            });
+          } catch (migrationErr) {
+            if (isDatabaseConnectivityError(migrationErr)) {
+              throw migrationErr;
+            }
+            const wrapped = migrationErr instanceof MigrationExecutionError ? migrationErr : new MigrationExecutionError(migration.id, migrationErr);
+            await recordMigrationFailed(tx, migration, wrapped, Date.now() - startedAt);
+            emitStructuredLog("error", "migration_failed", {
+              migrationId: migration.id,
+              errorCode: wrapped.code,
+              schemaHint: wrapped.schemaHint,
+              statementIndex: wrapped.statementIndex,
+              message: wrapped.message
+            });
+            pendingFailure = wrapped;
+            break;
+          }
+        }
+      });
+      if (pendingFailure) {
+        throw pendingFailure;
+      }
+    }
+    if (i < migrations.length && migrations[i].transactional === false) {
+      const migration = migrations[i];
+      i += 1;
+      await ensureSchemaMigrationsTable(db);
+      const row = await db.queryOne(
+        "SELECT COALESCE(status, 'APPLIED') AS status FROM schema_migrations WHERE id = $1",
+        [migration.id]
+      );
+      if (row && row.status === "APPLIED") {
+        skipped.push(migration.id);
+        continue;
+      }
+      const startedAt = Date.now();
+      try {
+        await executeStatementsSequentially(db, migration);
+        await recordMigrationApplied(db, migration, Date.now() - startedAt);
+        applied.push(migration.id);
+        emitStructuredLog("info", "migration_applied", {
+          migrationId: migration.id,
+          durationMs: Date.now() - startedAt
+        });
+      } catch (migrationErr) {
+        if (isDatabaseConnectivityError(migrationErr)) {
+          throw migrationErr;
+        }
+        const wrapped = migrationErr instanceof MigrationExecutionError ? migrationErr : new MigrationExecutionError(migration.id, migrationErr);
+        await recordMigrationFailed(db, migration, wrapped, Date.now() - startedAt).catch(() => {
+        });
+        throw wrapped;
+      }
+    }
+  }
+  return { applied, skipped };
+}
+async function runMigrations(executor) {
+  if (executor) {
+    return runMigrationsOnExecutor(executor, MIGRATIONS);
+  }
+  const hasDirectUrl = Boolean(process.env.DIRECT_DATABASE_URL?.trim());
+  const primary = hasDirectUrl ? getDirectDb() : getDb();
+  try {
+    return await runMigrationsOnExecutor(primary, MIGRATIONS);
+  } catch (err) {
+    if (hasDirectUrl && isDatabaseConnectivityError(err)) {
+      emitStructuredLog("warn", "migrations_direct_db_fallback_to_pool", {
+        errorCode: extractSafeErrorCode(err) || "CONNECTIVITY_ERROR"
+      });
+      return runMigrationsOnExecutor(getDb(), MIGRATIONS);
+    }
+    throw err;
+  }
+}
+var MigrationExecutionError, SchemaNotReadyError, INITIAL_POSTGRES_MIGRATION_SQL, PAYMENT_INTEGRITY_MIGRATION_SQL, RIDER_DISPATCH_POSTGIS_MIGRATION_SQL, DEMO_ISOLATION_MIGRATION_SQL, SCHEMA_COLUMN_RECONCILIATION_SQL, RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL, MIGRATIONS, postGisSupportChecked, postGisEnabled, MIGRATION_ADVISORY_LOCK_KEY, SCHEMA_MIGRATIONS_BOOTSTRAP_SQL, REQUIRED_SCHEMA_COLUMNS;
 var init_migrations = __esm({
   "src/server/db/migrations.ts"() {
     init_client();
+    init_errorHandler();
+    init_requestLogger();
+    MigrationExecutionError = class extends Error {
+      constructor(migrationId, causeErr, details) {
+        const code = extractSafeErrorCode(causeErr);
+        const schemaHint = extractSafeSchemaErrorHint(causeErr);
+        super(
+          `Migration ${migrationId} failed${details?.statementIndex ? ` at statement #${details.statementIndex}` : ""}${code ? ` (${code})` : ""}${schemaHint ? `: ${schemaHint}` : ""}`
+        );
+        this.migrationId = migrationId;
+        this.code = code;
+        this.schemaHint = schemaHint;
+        this.statementIndex = details?.statementIndex;
+        this.failingStatement = details?.failingStatement;
+        this.causeErr = causeErr;
+      }
+    };
+    SchemaNotReadyError = class extends Error {
+      constructor(report) {
+        const failed = report.failedMigrations[0];
+        const pending = report.pendingMigrations[0];
+        const missing = report.missingSchemaObjects[0];
+        const detail = failed ? `migration ${failed.id} is in FAILED state${failed.code ? ` (${failed.code})` : ""}` : pending ? `pending migration ${pending} has not been applied` : missing ? `missing required schema object ${missing}` : "database schema is not ready";
+        super(`Database schema requires migrations before serving requests (${detail}). Run npm run db:migrate.`);
+        this.code = "SCHEMA_MIGRATION_REQUIRED";
+        this.report = report;
+      }
+    };
     INITIAL_POSTGRES_MIGRATION_SQL = `
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
@@ -1024,6 +1489,22 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_normalized TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_ussd_guest BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS saved_address TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_sms BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_email BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower
   ON users (LOWER(email))
   WHERE email IS NOT NULL;
@@ -1040,6 +1521,12 @@ CREATE TABLE IF NOT EXISTS user_sessions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active
   ON user_sessions (user_id, revoked_at, expires_at);
 
@@ -1050,6 +1537,10 @@ CREATE TABLE IF NOT EXISTS organisations (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE organisations ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE organisations ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE organisations ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE TABLE IF NOT EXISTS organisation_memberships (
   id TEXT PRIMARY KEY,
   organisation_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
@@ -1058,6 +1549,11 @@ CREATE TABLE IF NOT EXISTS organisation_memberships (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (organisation_id, user_id)
 );
+
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS organisation_id TEXT;
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'MERCHANT_STAFF';
+ALTER TABLE organisation_memberships ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_org_memberships_user_unique
   ON organisation_memberships (user_id);
@@ -1092,6 +1588,31 @@ CREATE TABLE IF NOT EXISTS businesses (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS organisation_id TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'LOCAL_BUSINESS';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS category_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS tagline TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS pcn_license_ref TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS superintendent_pharmacist TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS address TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS landmark TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 7.771;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 4.556;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hero_image_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hours_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS average_response_minutes INTEGER;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_businesses_type_area ON businesses (type, area);
 CREATE INDEX IF NOT EXISTS idx_businesses_org ON businesses (organisation_id);
@@ -1134,6 +1655,11 @@ CREATE TABLE IF NOT EXISTS business_verifications (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ;
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE business_verifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_business_verifications_biz
   ON business_verifications (business_id, reviewed_at DESC, submitted_at DESC, created_at DESC);
 
@@ -1148,6 +1674,9 @@ CREATE TABLE IF NOT EXISTS business_verification_photos (
   uploaded_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS verification_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_verification_photos_biz
   ON business_verification_photos (business_id, verification_id);
@@ -1192,6 +1721,26 @@ CREATE TABLE IF NOT EXISTS pharmacy_products (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS brand TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS generic_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS strength_or_pack TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS requires_pharmacist_review BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS requires_prescription BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS regulatory_classification TEXT NOT NULL DEFAULT 'NOT_APPROVED';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS listing_status TEXT NOT NULL DEFAULT 'PENDING_ADMIN_APPROVAL';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS availability_confidence TEXT NOT NULL DEFAULT 'UNVERIFIED';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS indicative_price_kobo INTEGER;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS stock_quantity INTEGER NOT NULL DEFAULT 15;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS last_confirmed_at TIMESTAMPTZ;
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE pharmacy_products ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_pharmacy_products_biz ON pharmacy_products (business_id);
 CREATE INDEX IF NOT EXISTS idx_pharmacy_products_fts ON pharmacy_products USING GIN (
   to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(brand, '') || ' ' || coalesce(generic_name, '') || ' ' || coalesce(category, ''))
@@ -1216,6 +1765,10 @@ CREATE TABLE IF NOT EXISTS availability_enquiries (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE availability_enquiries ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE availability_enquiries ADD COLUMN IF NOT EXISTS customer_id TEXT;
+ALTER TABLE availability_enquiries ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
 
 CREATE INDEX IF NOT EXISTS idx_enquiries_biz_status ON availability_enquiries (business_id, status);
 CREATE INDEX IF NOT EXISTS idx_enquiries_customer ON availability_enquiries (customer_id);
@@ -1248,6 +1801,17 @@ CREATE TABLE IF NOT EXISTS menu_items (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS menu_category TEXT NOT NULL DEFAULT '';
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS prep_time_minutes INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS is_available BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS dietary_note TEXT;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_menu_items_biz ON menu_items (business_id);
 CREATE INDEX IF NOT EXISTS idx_menu_items_fts ON menu_items USING GIN (
@@ -1301,6 +1865,24 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_number TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_category TEXT NOT NULL DEFAULT 'RESTAURANT';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS business_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS requires_pharmacist_confirmation BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS requires_prescription_validation BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS prescription_reference TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS prescription_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reference TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_channel TEXT NOT NULL DEFAULT 'WEB';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS ussd_session_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_orders_biz_status ON orders (business_id, status);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders (customer_id);
@@ -1387,6 +1969,10 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, is_read);
 
 CREATE TABLE IF NOT EXISTS support_tickets (
@@ -1418,6 +2004,13 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS actor_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT 'SUCCESS';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs (action, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs (actor_id, created_at DESC);
@@ -1441,6 +2034,9 @@ CREATE TABLE IF NOT EXISTS background_jobs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE background_jobs ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE background_jobs ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_run ON background_jobs (status, run_at);
 
@@ -1578,6 +2174,8 @@ ALTER TABLE ussd_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ussd_callback_events ENABLE ROW LEVEL SECURITY;
 `;
     PAYMENT_INTEGRITY_MIGRATION_SQL = `
+ALTER TABLE payment_webhook_events ADD COLUMN IF NOT EXISTS reference TEXT NOT NULL DEFAULT '';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
 ALTER TABLE payments
   ADD COLUMN IF NOT EXISTS payment_mode TEXT NOT NULL DEFAULT 'LIVE'
     CHECK (payment_mode IN ('LIVE', 'SANDBOX')),
@@ -1650,6 +2248,35 @@ CREATE TABLE IF NOT EXISTS rider_profiles (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS residential_address TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operating_area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_type TEXT NOT NULL DEFAULT 'MOTORCYCLE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS plate_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_model TEXT NOT NULL DEFAULT 'Bajaj Boxer BM150';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS emergency_contact_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS emergency_contact_phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'NOT_SUBMITTED';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS availability_status TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operational_state TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS location_permission_granted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS approved_by TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS suspension_reason TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS idle_since_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS completed_deliveries_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS declined_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS expired_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_profiles_status
   ON rider_profiles (verification_status, availability_status, operating_area);
 
@@ -1669,6 +2296,18 @@ CREATE TABLE IF NOT EXISTS rider_verification_documents (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS document_type TEXT NOT NULL DEFAULT 'MOTORCYCLE_OWNERSHIP';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS original_filename TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS storage_path TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_by TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_verif_docs_rider
   ON rider_verification_documents (rider_id, created_at DESC);
 
@@ -1679,6 +2318,10 @@ CREATE TABLE IF NOT EXISTS rider_verification_photo_blobs (
   data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE TABLE IF NOT EXISTS rider_latest_location (
   rider_id TEXT PRIMARY KEY REFERENCES rider_profiles(id) ON DELETE CASCADE,
@@ -1691,6 +2334,15 @@ CREATE TABLE IF NOT EXISTS rider_latest_location (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   active_delivery_id TEXT
 );
+
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_rider_latest_location_coords
   ON rider_latest_location (latitude, longitude, received_at DESC);
@@ -1708,9 +2360,21 @@ CREATE TABLE IF NOT EXISTS rider_location_history (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_rider_location_history_rider_time
   ON rider_location_history (rider_id, received_at DESC);
 
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS partner_id TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'REQUESTED';
 ALTER TABLE delivery_requests ALTER COLUMN partner_id DROP NOT NULL;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS rider_id TEXT REFERENCES rider_profiles(id) ON DELETE SET NULL;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
@@ -1720,6 +2384,12 @@ ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS arrived_dropoff_at TIMEST
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS emergency_status TEXT;
 ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER NOT NULL DEFAULT 30;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS is_approaching_destination BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS proof_note TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS issue_report TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_delivery_requests_rider
   ON delivery_requests (rider_id, status);
@@ -1740,6 +2410,20 @@ CREATE TABLE IF NOT EXISTS dispatch_cycles (
   candidates_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_radius_meters INTEGER NOT NULL DEFAULT 2000;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'SEARCHING';
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS next_wave_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_rider_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS escalation_reason TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS candidates_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_cycles_active
   ON dispatch_cycles (status, next_wave_at);
@@ -1765,6 +2449,23 @@ CREATE TABLE IF NOT EXISTS delivery_offers (
   declined_at TIMESTAMPTZ
 );
 
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'PENDING';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_seconds INTEGER NOT NULL DEFAULT 300;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_distance_meters INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS ranking_summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_delivery_offers_rider_status
   ON delivery_offers (rider_id, status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_delivery_offers_order_status
@@ -1783,6 +2484,14 @@ CREATE TABLE IF NOT EXISTS dispatch_audit_events (
   details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS event_type TEXT NOT NULL DEFAULT 'UNKNOWN';
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS details_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_audit_order
   ON dispatch_audit_events (order_id, created_at DESC);
@@ -1811,6 +2520,26 @@ CREATE TABLE IF NOT EXISTS emergency_incidents (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS delivery_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS order_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS incident_type TEXT NOT NULL DEFAULT 'VEHICLE_BREAKDOWN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'CRITICAL';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'OPEN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_dispatch_triggered BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rescue_offer_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolution_note TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE INDEX IF NOT EXISTS idx_emergency_incidents_status
   ON emergency_incidents (status, created_at DESC);
 
@@ -1825,10 +2554,22 @@ ALTER TABLE dispatch_audit_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE emergency_incidents ENABLE ROW LEVEL SECURITY;
 `;
     DEMO_ISOLATION_MIGRATION_SQL = `
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'NOT_SUBMITTED';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS availability_status TEXT NOT NULL DEFAULT 'OFFLINE';
 ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_number TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reference TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS order_id TEXT;
 ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS order_id TEXT;
 ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_users_is_demo ON users (is_demo);
@@ -1883,35 +2624,271 @@ SET is_demo = TRUE
 WHERE rider_id IN (SELECT id FROM rider_profiles WHERE is_demo = TRUE)
    OR order_id IN (SELECT id FROM orders WHERE is_demo = TRUE);
 `;
+    SCHEMA_COLUMN_RECONCILIATION_SQL = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_normalized TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_ussd_guest BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_area TEXT NOT NULL DEFAULT 'Oke-Fia';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS saved_address TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_sms BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_email BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'CUSTOMER';
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hours_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS average_response_minutes INTEGER;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS pcn_license_ref TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS superintendent_pharmacist TEXT;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS landmark TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_category TEXT NOT NULL DEFAULT 'RESTAURANT';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_channel TEXT NOT NULL DEFAULT 'WEB';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS ussd_session_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT 'SUCCESS';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS operational_state TEXT NOT NULL DEFAULT 'OFFLINE';
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS location_permission_granted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS idle_since_at TIMESTAMPTZ;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS completed_deliveries_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS declined_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS expired_offers_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE;
+`;
+    RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL = `
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS document_type TEXT NOT NULL DEFAULT 'MOTORCYCLE_OWNERSHIP';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS original_filename TEXT NOT NULL DEFAULT '';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS storage_path TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW';
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_by TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+ALTER TABLE rider_verification_documents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_rider_verif_docs_rider
+  ON rider_verification_documents (rider_id, created_at DESC);
+
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rider_verification_photo_blobs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_latest_location ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_rider_latest_location_coords
+  ON rider_latest_location (latitude, longitude, received_at DESC);
+
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS accuracy_meters DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS heading_degrees DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS active_delivery_id TEXT;
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE rider_location_history ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_rider_location_history_rider_time
+  ON rider_location_history (rider_id, received_at DESC);
+
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER NOT NULL DEFAULT 30;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS is_approaching_destination BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS proof_note TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS issue_report TEXT;
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS current_radius_meters INTEGER NOT NULL DEFAULT 2000;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_rider_id TEXT;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
+ALTER TABLE dispatch_cycles ADD COLUMN IF NOT EXISTS escalation_reason TEXT;
+
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_seconds INTEGER NOT NULL DEFAULT 300;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_pickup_distance_meters INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS estimated_earnings_kobo INTEGER NOT NULL DEFAULT 60000;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS is_emergency_rescue BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS ranking_summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
+ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
+
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_cycle_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS event_type TEXT NOT NULL DEFAULT 'UNKNOWN';
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS dispatch_wave INTEGER;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS rider_id TEXT;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS details_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE dispatch_audit_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_audit_order
+  ON dispatch_audit_events (order_id, created_at DESC);
+
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS delivery_id TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS incident_type TEXT NOT NULL DEFAULT 'VEHICLE_BREAKDOWN';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'CRITICAL';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS resolution_note TEXT;
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE emergency_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE INDEX IF NOT EXISTS idx_emergency_incidents_status
+  ON emergency_incidents (status, created_at DESC);
+
+ALTER TABLE order_status_history ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+CREATE INDEX IF NOT EXISTS idx_order_status_history_order
+  ON order_status_history (order_id, created_at ASC);
+
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS original_filename TEXT NOT NULL DEFAULT '';
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS size_bytes INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS storage_key TEXT;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS uploaded_by TEXT;
+ALTER TABLE business_verification_photos ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_transaction_id TEXT;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'NGN';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = 'realtime'
+      AND table_name = 'messages'
+  ) THEN
+    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+
+    DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
+    CREATE POLICY nitosi_rider_private_realtime_read
+      ON realtime.messages
+      FOR SELECT
+      TO authenticated
+      USING (
+        realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+      );
+  END IF;
+END $$;
+`;
     MIGRATIONS = [
       {
         id: "001_initial_nitosi_postgres",
-        sql: INITIAL_POSTGRES_MIGRATION_SQL
+        sql: INITIAL_POSTGRES_MIGRATION_SQL,
+        transactional: true
       },
       {
         id: "002_payment_integrity_and_reconciliation",
-        sql: PAYMENT_INTEGRITY_MIGRATION_SQL
+        sql: PAYMENT_INTEGRITY_MIGRATION_SQL,
+        transactional: true
       },
       {
         id: "003_rider_dispatch_postgis",
-        sql: RIDER_DISPATCH_POSTGIS_MIGRATION_SQL
+        sql: RIDER_DISPATCH_POSTGIS_MIGRATION_SQL,
+        transactional: true
       },
       {
         id: "004_demo_record_isolation",
-        sql: DEMO_ISOLATION_MIGRATION_SQL
+        sql: DEMO_ISOLATION_MIGRATION_SQL,
+        transactional: true
+      },
+      {
+        id: "005_schema_column_reconciliation",
+        sql: SCHEMA_COLUMN_RECONCILIATION_SQL,
+        transactional: true
+      },
+      {
+        id: "006_rider_schema_and_realtime_reconciliation",
+        sql: RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL,
+        transactional: true
       }
     ];
     postGisSupportChecked = false;
     postGisEnabled = false;
     MIGRATION_ADVISORY_LOCK_KEY = 72839104;
+    SCHEMA_MIGRATIONS_BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'APPLIED',
+  checksum TEXT,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  execution_ms INTEGER,
+  last_error_code TEXT,
+  last_error_message TEXT,
+  failing_statement TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'APPLIED';
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS execution_ms INTEGER;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS last_error_code TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS last_error_message TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS failing_statement TEXT;
+ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+`;
+    REQUIRED_SCHEMA_COLUMNS = {
+      users: ["id", "email", "password_hash", "role", "phone_normalized", "is_ussd_guest", "is_suspended", "is_demo", "created_at"],
+      user_sessions: ["id", "user_id", "role", "expires_at", "revoked_at", "created_at"],
+      businesses: ["id", "verification_status", "is_demo", "created_at"],
+      orders: ["id", "order_number", "payment_reference", "is_demo", "created_at"],
+      rider_profiles: ["id", "user_id", "verification_status", "availability_status", "operational_state", "is_demo", "created_at"],
+      rider_verification_documents: ["id", "rider_id", "storage_path", "created_at"],
+      rider_latest_location: ["rider_id", "latitude", "longitude", "received_at"],
+      rider_location_history: ["id", "rider_id", "received_at"],
+      delivery_requests: ["id", "order_id", "rider_id", "status", "created_at"],
+      dispatch_cycles: ["id", "order_id", "status", "is_demo"],
+      delivery_offers: ["id", "order_id", "rider_id", "status", "created_at", "expires_at"],
+      dispatch_audit_events: ["id", "order_id", "event_type", "created_at"],
+      emergency_incidents: ["id", "rider_id", "status", "is_demo", "created_at"],
+      audit_logs: ["id", "event_id", "request_id", "outcome", "created_at"]
+    };
   }
 });
 
 // src/server/middleware/auth.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 function hashPassword(password) {
-  const salt = crypto3.randomBytes(16).toString("hex");
-  const derived = crypto3.scryptSync(password, salt, 64).toString("hex");
+  const salt = crypto4.randomBytes(16).toString("hex");
+  const derived = crypto4.scryptSync(password, salt, 64).toString("hex");
   return `${salt}:${derived}`;
 }
 function verifyPassword(password, storedHash) {
@@ -1921,16 +2898,16 @@ function verifyPassword(password, storedHash) {
   if (!salt || !keyHex) return false;
   try {
     const keyBuf = Buffer.from(keyHex, "hex");
-    const derivedBuf = crypto3.scryptSync(password, salt, 64);
+    const derivedBuf = crypto4.scryptSync(password, salt, 64);
     if (keyBuf.length !== derivedBuf.length) return false;
-    return crypto3.timingSafeEqual(keyBuf, derivedBuf);
+    return crypto4.timingSafeEqual(keyBuf, derivedBuf);
   } catch {
     return false;
   }
 }
 async function signAuthToken(userId, role) {
   const secret = getRequiredSessionSecret();
-  const sid = crypto3.randomUUID();
+  const sid = crypto4.randomUUID();
   const nowMs = Date.now();
   const expMs = nowMs + SESSION_TTL_MS;
   const createdAt = new Date(nowMs).toISOString();
@@ -1949,7 +2926,7 @@ async function signAuthToken(userId, role) {
     exp: expMs
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = crypto3.createHmac("sha256", secret).update(payloadB64).digest("base64url");
+  const sig = crypto4.createHmac("sha256", secret).update(payloadB64).digest("base64url");
   return `${payloadB64}.${sig}`;
 }
 function verifyAuthTokenSignature(token) {
@@ -1961,11 +2938,11 @@ function verifyAuthTokenSignature(token) {
     return null;
   }
   const secret = getRequiredSessionSecret();
-  const expectedSig = crypto3.createHmac("sha256", secret).update(payloadB64).digest("base64url");
+  const expectedSig = crypto4.createHmac("sha256", secret).update(payloadB64).digest("base64url");
   try {
     const sigBuf = Buffer.from(sig, "utf8");
     const expectedBuf = Buffer.from(expectedSig, "utf8");
-    if (sigBuf.length !== expectedBuf.length || !crypto3.timingSafeEqual(sigBuf, expectedBuf)) {
+    if (sigBuf.length !== expectedBuf.length || !crypto4.timingSafeEqual(sigBuf, expectedBuf)) {
       return null;
     }
     const decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
@@ -2011,7 +2988,7 @@ async function verifyAuthToken(token, requestId) {
       `INSERT INTO audit_logs (id, event_id, actor_id, actor_email, actor_role, action, entity_type, entity_id, outcome, request_id, details, metadata_json, created_at)
          VALUES ($1, $2, $3, '', $4, 'SESSION_EXPIRED', 'SESSION', $5, 'FAILURE', $6, 'Session expired before request', '{}'::jsonb, NOW())
          ON CONFLICT (event_id) DO NOTHING`,
-      [crypto3.randomUUID(), `session-expired-${decoded.sid}`, decoded.sub, decoded.role, decoded.sid, requestId || null]
+      [crypto4.randomUUID(), `session-expired-${decoded.sid}`, decoded.sub, decoded.role, decoded.sid, requestId || null]
     ).catch(() => {
     });
     return null;
@@ -2074,10 +3051,13 @@ function setSessionCookie(req, res, token) {
   res.append("Set-Cookie", parts.join("; "));
 }
 function clearSessionCookie(req, res) {
-  const parts = [`${SESSION_COOKIE_NAME}=`, "Path=/", "HttpOnly", "Max-Age=0"];
   if (shouldUseCrossSiteCookie(req)) {
-    parts.push("SameSite=None", "Secure", "Partitioned");
-  } else if (isHttpsRequest(req)) {
+    res.append("Set-Cookie", `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; SameSite=None; Secure; Partitioned`);
+    res.append("Set-Cookie", `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; SameSite=None; Secure`);
+    return;
+  }
+  const parts = [`${SESSION_COOKIE_NAME}=`, "Path=/", "HttpOnly", "Max-Age=0"];
+  if (isHttpsRequest(req)) {
     parts.push("SameSite=Lax", "Secure");
   } else {
     parts.push("SameSite=Lax");
@@ -2171,14 +3151,14 @@ async function attachOptionalAuth(req, res, next) {
       if (isCronRoute && !viaCookie && cronSecret && token) {
         const expected = Buffer.from(cronSecret, "utf8");
         const provided = Buffer.from(token, "utf8");
-        isCronBearer = expected.length === provided.length && crypto3.timingSafeEqual(expected, provided);
+        isCronBearer = expected.length === provided.length && crypto4.timingSafeEqual(expected, provided);
       }
       if (viaCookie) {
         clearSessionCookie(req, res);
         emitStructuredLog("info", "stale_session_cookie_cleared", {
           requestId: req.requestId,
           route: `${req.baseUrl || ""}${req.path}`,
-          errorCategory: "INVALID_OR_EXPIRED_SESSION"
+          reason: "stale_or_expired_cookie"
         });
       } else if (!isCronBearer) {
         emitStructuredLog("warn", "auth_token_rejected", {
@@ -2303,7 +3283,7 @@ var init_auth = __esm({
 });
 
 // src/server/services/realtimeService.ts
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 function issueRiderSupabaseRealtimeToken(userId, riderId) {
   const channel = `rider:${riderId}`;
@@ -2332,7 +3312,7 @@ function issueRiderSupabaseRealtimeToken(userId, riderId) {
     }),
     "utf8"
   ).toString("base64url");
-  const sig = crypto4.createHmac("sha256", supabaseJwtSecret).update(`${headerB64}.${payloadB64}`).digest("base64url");
+  const sig = crypto5.createHmac("sha256", supabaseJwtSecret).update(`${headerB64}.${payloadB64}`).digest("base64url");
   return {
     mode: "supabase",
     channel,
@@ -2855,7 +3835,7 @@ __export(locationService_exports, {
   recordRiderLocationUpdate: () => recordRiderLocationUpdate,
   validateIncomingGpsPoint: () => validateIncomingGpsPoint
 });
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 function validateIncomingGpsPoint(input) {
   const { latitude, longitude, accuracyMeters, recordedAt } = input;
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
@@ -2985,7 +3965,7 @@ async function recordRiderLocationUpdate(riderId, input) {
        active_delivery_id, recorded_at, received_at
      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
     [
-      crypto5.randomUUID(),
+      crypto6.randomUUID(),
       riderId,
       input.latitude,
       input.longitude,
@@ -3078,7 +4058,7 @@ __export(dispatchService_exports, {
   listRiderPendingOffers: () => listRiderPendingOffers,
   processExpiredDispatchOffers: () => processExpiredDispatchOffers
 });
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 function computeRiderEarningsKobo(deliveryFeeKobo, isEmergencyRescue) {
   const base = Math.max(5e4, Math.round((deliveryFeeKobo || 75e3) * 0.8));
   return isEmergencyRescue ? base + 25e3 : base;
@@ -3236,7 +4216,7 @@ async function logDispatchAudit(db, params) {
     `INSERT INTO dispatch_audit_events (id, dispatch_cycle_id, order_id, event_type, dispatch_wave, rider_id, details_json, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW())`,
     [
-      crypto6.randomUUID(),
+      crypto7.randomUUID(),
       params.dispatchCycleId,
       params.orderId,
       params.eventType,
@@ -3266,7 +4246,7 @@ async function dispatchOrderWave(orderId, options = {}) {
   const waveIdx = Math.max(0, Math.min(3, targetWave - 1));
   const initialRadius = options.isEmergencyRescue ? cfg.waveRadiiMeters[Math.min(3, waveIdx + 1)] : cfg.waveRadiiMeters[waveIdx];
   if (!cycle) {
-    const cycleId = crypto6.randomUUID();
+    const cycleId = crypto7.randomUUID();
     await db.execute(
       `INSERT INTO dispatch_cycles (
          id, order_id, current_wave, current_radius_meters, status, is_emergency_rescue, is_demo, started_at, updated_at
@@ -3436,7 +4416,7 @@ async function dispatchOrderWave(orderId, options = {}) {
       ]
     );
     for (const candidate of selected) {
-      const offerId = crypto6.randomUUID();
+      const offerId = crypto7.randomUUID();
       const idempotencyKey = `offer:${cycle.id}:w${targetWave}:${candidate.riderId}`;
       const rankingSummary = `Wave ${targetWave} \xB7 Road ETA ${Math.round(candidate.roadEtaSeconds / 60)}m (${candidate.routingProvider}) \xB7 Score ${candidate.candidateScore}`;
       await db.execute(
@@ -3715,7 +4695,7 @@ async function acceptDeliveryOffer(riderId, offerId) {
         [riderId, nowIso, estMinutes, offer.estimated_earnings_kobo, nextEmergencyStatus, deliveryId]
       );
     } else {
-      deliveryId = crypto6.randomUUID();
+      deliveryId = crypto7.randomUUID();
       await tx.execute(
         `INSERT INTO delivery_requests (
            id, order_id, partner_id, rider_id, status, estimated_minutes,
@@ -3744,7 +4724,7 @@ async function acceptDeliveryOffer(riderId, offerId) {
       `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
        VALUES ($1, $2, $3, $4, $5, $6)`,
       [
-        crypto6.randomUUID(),
+        crypto7.randomUUID(),
         offer.order_id,
         order.status,
         `Rider ${rider.full_name} accepted dispatch and is riding to pickup.`,
@@ -3951,13 +4931,13 @@ var init_dispatchService = __esm({
 });
 
 // src/server/services/jobScheduler.ts
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 async function createNotificationSafe(params) {
   try {
     const db = getDb();
     await db.execute(
       "INSERT INTO notifications (id, user_id, title, message, category, is_read, created_at) VALUES ($1, $2, $3, $4, $5, FALSE, $6)",
-      [crypto7.randomUUID(), params.userId, params.title, params.message, params.category, (/* @__PURE__ */ new Date()).toISOString()]
+      [crypto8.randomUUID(), params.userId, params.title, params.message, params.category, (/* @__PURE__ */ new Date()).toISOString()]
     );
   } catch (err) {
     logObservedError("notification_dispatch", err);
@@ -4093,11 +5073,11 @@ init_client();
 init_auth();
 init_errorHandler();
 init_jobScheduler();
-import crypto14 from "node:crypto";
+import crypto15 from "node:crypto";
 
 // src/server/services/analyticsService.ts
 init_client();
-import crypto8 from "node:crypto";
+import crypto9 from "node:crypto";
 var FORBIDDEN_HEALTH_KEYS = /* @__PURE__ */ new Set([
   "requestedQuery",
   "medicineName",
@@ -4118,7 +5098,7 @@ async function trackAnalyticsEvent(eventName, actorRole, metadata = {}) {
     const db = getDb();
     await db.execute(
       "INSERT INTO analytics_events (id, event_name, actor_role, metadata_json, created_at) VALUES ($1, $2, $3, $4::jsonb, $5)",
-      [crypto8.randomUUID(), eventName, actorRole, JSON.stringify(sanitized), (/* @__PURE__ */ new Date()).toISOString()]
+      [crypto9.randomUUID(), eventName, actorRole, JSON.stringify(sanitized), (/* @__PURE__ */ new Date()).toISOString()]
     );
   } catch {
   }
@@ -4161,7 +5141,7 @@ async function getAnalyticsSummary() {
 init_client();
 init_errorHandler();
 init_requestLogger();
-import crypto13 from "node:crypto";
+import crypto14 from "node:crypto";
 
 // src/server/services/searchService.ts
 init_demoConfig();
@@ -4593,7 +5573,7 @@ init_stateMachines();
 init_errorHandler();
 init_jobScheduler();
 init_dispatchService();
-import crypto10 from "node:crypto";
+import crypto11 from "node:crypto";
 init_env();
 
 // src/server/services/paymentService.ts
@@ -4603,7 +5583,7 @@ init_client();
 init_errorHandler();
 init_requestLogger();
 init_jobScheduler();
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 var DEFAULT_GATEWAY_TIMEOUT_MS = 12e3;
 var GatewayTimeoutError = class extends Error {
   constructor(message = "Gateway request timed out.") {
@@ -4699,7 +5679,7 @@ function isGatewayAuthFailure(httpStatus, message) {
 function generatePaymentReference(provider) {
   const prefix = provider === "FLUTTERWAVE" ? "FLW" : "PSK";
   const timePart = Date.now().toString(36).toUpperCase().slice(-5);
-  const randPart = crypto9.randomBytes(3).toString("hex").toUpperCase();
+  const randPart = crypto10.randomBytes(3).toString("hex").toUpperCase();
   return `${prefix}-NIT-${timePart}${randPart}`;
 }
 function canUseSandboxPaymentFallback() {
@@ -4746,10 +5726,10 @@ function timingSafeHexOrStringEqual(actual, expected) {
   const aBuf = Buffer.from(actual, "utf8");
   const bBuf = Buffer.from(expected, "utf8");
   if (aBuf.length !== bBuf.length) return false;
-  return crypto9.timingSafeEqual(aBuf, bBuf);
+  return crypto10.timingSafeEqual(aBuf, bBuf);
 }
 function getDeterministicSandboxWebhookSecret() {
-  return crypto9.createHmac("sha256", getRequiredSessionSecret()).update("nitosi-sandbox-webhook-v1").digest("hex");
+  return crypto10.createHmac("sha256", getRequiredSessionSecret()).update("nitosi-sandbox-webhook-v1").digest("hex");
 }
 function getSandboxWebhookSecret() {
   if (!canUseSandboxPaymentFallback()) {
@@ -4758,7 +5738,7 @@ function getSandboxWebhookSecret() {
   return getDeterministicSandboxWebhookSecret();
 }
 function signSandboxWebhookPayload(_provider, reference, amountKobo) {
-  return crypto9.createHmac("sha256", getSandboxWebhookSecret()).update(`${reference}:${amountKobo}`).digest("hex");
+  return crypto10.createHmac("sha256", getSandboxWebhookSecret()).update(`${reference}:${amountKobo}`).digest("hex");
 }
 async function recordPaymentErrorDiagnosticBestEffort(params) {
   try {
@@ -5537,7 +6517,7 @@ async function recordVerifiedPaymentOutcome(params) {
       `INSERT INTO payment_webhook_events (id, provider, event_id, reference, payload_json, verified, processed_at)
        VALUES ($1, $2, $3, $4, $5::jsonb, TRUE, $6)`,
       [
-        crypto9.randomUUID(),
+        crypto10.randomUUID(),
         params.provider,
         params.eventId,
         params.reference,
@@ -5571,7 +6551,7 @@ async function recordVerifiedPaymentOutcome(params) {
       await tx.execute(
         "INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
         [
-          crypto9.randomUUID(),
+          crypto10.randomUUID(),
           order.id,
           order.status,
           `Payment verified via ${params.provider} (${params.gatewayTransactionId.trim()}).`,
@@ -5694,7 +6674,7 @@ async function verifyAndProcessPaymentWebhook(params) {
     if (!params.rawBody || params.rawBody.length === 0) {
       throw new UnauthorizedError("Missing raw webhook request body for signature verification.");
     }
-    const expectedHmac = crypto9.createHmac("sha512", paystackCred.key).update(params.rawBody).digest("hex");
+    const expectedHmac = crypto10.createHmac("sha512", paystackCred.key).update(params.rawBody).digest("hex");
     if (!sig || !timingSafeHexOrStringEqual(sig.toLowerCase(), expectedHmac.toLowerCase())) {
       throw new UnauthorizedError("Invalid payment webhook signature.");
     }
@@ -6495,8 +7475,8 @@ async function hydrateOrders(orderRows) {
 }
 async function createOrder(customer, input, requestId) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const orderId = crypto10.randomUUID();
-  const orderNumber = `ORD-OSG-${crypto10.randomBytes(3).toString("hex").toUpperCase()}`;
+  const orderId = crypto11.randomUUID();
+  const orderNumber = `ORD-OSG-${crypto11.randomBytes(3).toString("hex").toUpperCase()}`;
   const paymentReference = generatePaymentReference(input.paymentProvider);
   const businessId = input.businessId.trim();
   if (!businessId) {
@@ -6724,7 +7704,7 @@ async function createOrder(customer, input, requestId) {
       await tx.execute(
         "INSERT INTO order_items (id, order_id, menu_item_id, pharmacy_product_id, item_name, unit_price_kobo, quantity, line_total_kobo) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         [
-          crypto10.randomUUID(),
+          crypto11.randomUUID(),
           orderId,
           item.menuItemId,
           item.pharmacyProductId,
@@ -6738,7 +7718,7 @@ async function createOrder(customer, input, requestId) {
     const initialNote = isPharmacy ? requiresPrescriptionValidation ? "Lovely! Your pharmacy order is in and queued for pharmacist prescription verification." : requiresPharmacistConfirmation ? "Lovely! Your pharmacy order is in and awaiting pharmacist shelf confirmation." : "Lovely! Your pharmacy order is in and awaiting payment confirmation." : "Lovely! Your order is in and awaiting payment verification.";
     await tx.execute(
       "INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-      [crypto10.randomUUID(), orderId, initialStatus, initialNote, customer.fullName, nowIso]
+      [crypto11.randomUUID(), orderId, initialStatus, initialNote, customer.fullName, nowIso]
     );
     const initialCred = inspectGatewayCredential(input.paymentProvider);
     const initialPaymentMode = canUseSandboxPaymentFallback() && !initialCred.configured ? "SANDBOX" : "LIVE";
@@ -6746,7 +7726,7 @@ async function createOrder(customer, input, requestId) {
       `INSERT INTO payments (id, order_id, provider, reference, amount_kobo, currency, status, payment_mode, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, 'NGN', 'PENDING', $6, $7, $8)`,
       [
-        crypto10.randomUUID(),
+        crypto11.randomUUID(),
         orderId,
         input.paymentProvider,
         paymentReference,
@@ -6870,7 +7850,7 @@ async function transitionMerchantOrderStatus(merchantUser, organisationId, order
     await tx.execute(
       "INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
       [
-        crypto10.randomUUID(),
+        crypto11.randomUUID(),
         orderId,
         nextStatus,
         note || `Status updated to ${nextStatus.replace(/_/g, " ").toLowerCase()}`,
@@ -6942,13 +7922,13 @@ init_auth();
 // src/server/services/verificationService.ts
 init_client();
 init_errorHandler();
-import crypto12 from "node:crypto";
+import crypto13 from "node:crypto";
 import path from "node:path";
 
 // src/server/services/storageService.ts
 init_client();
 init_errorHandler();
-import crypto11 from "node:crypto";
+import crypto12 from "node:crypto";
 var MAX_VERIFICATION_IMAGE_BYTES = 5 * 1024 * 1024;
 var ALLOWED_MIME_TYPES = /* @__PURE__ */ new Set(["image/jpeg", "image/png", "image/webp"]);
 var EXT_BY_MIME = {
@@ -6997,7 +7977,7 @@ function validateVerificationImageBuffer(params) {
     );
   }
   const ext = EXT_BY_MIME[detectedMime];
-  const storageKey = `${crypto11.randomUUID()}.${ext}`;
+  const storageKey = `${crypto12.randomUUID()}.${ext}`;
   return {
     storageKey,
     mimeType: detectedMime,
@@ -7119,7 +8099,7 @@ async function uploadBusinessVerificationPhoto(params) {
     buffer: params.buffer,
     declaredMimeType: params.declaredMimeType
   });
-  const id = crypto12.randomUUID();
+  const id = crypto13.randomUUID();
   const createdAt = (/* @__PURE__ */ new Date()).toISOString();
   const cleanName = sanitizeFilename(params.originalFilename);
   const businessId = await withTransaction(async (tx) => {
@@ -7217,7 +8197,7 @@ async function submitBusinessVerification(params) {
         "One or more uploaded premises photographs could not be verified for your business."
       );
     }
-    const verificationId = crypto12.randomUUID();
+    const verificationId = crypto13.randomUUID();
     const cleanPcn = params.input.pcnLicenseRef?.trim() || biz.pcn_license_ref || "";
     const cleanPharm = params.input.superintendentPharmacist?.trim() || biz.superintendent_pharmacist || "";
     await tx.execute(
@@ -7254,13 +8234,13 @@ async function submitBusinessVerification(params) {
             id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, uploaded_by, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
           [
-            crypto12.randomUUID(),
+            crypto13.randomUUID(),
             biz.id,
             verificationId,
             String(pRow.original_filename),
             String(pRow.mime_type),
             toInt(pRow.size_bytes),
-            `${crypto12.randomUUID()}-ref-${baseStorageKey}`,
+            `${crypto13.randomUUID()}-ref-${baseStorageKey}`,
             params.userId,
             nowIso
           ]
@@ -7346,8 +8326,8 @@ async function getAuthorizedVerificationPhoto(actor, photoId) {
 // src/server/services/adminService.ts
 async function recordAuditLog(params, executor) {
   const db = executor ?? getDb();
-  const id = crypto13.randomUUID();
-  const eventId = crypto13.randomUUID();
+  const id = crypto14.randomUUID();
+  const eventId = crypto14.randomUUID();
   const actorId = params.actor?.id ?? params.actorId ?? "anonymous";
   const actorEmail = params.actor?.email ?? params.actorEmail ?? "";
   const actorRole = params.actor?.role ?? params.actorRole ?? "SYSTEM";
@@ -7552,7 +8532,7 @@ async function verifyOrSuspendBusiness(admin, businessId, input, requestId) {
           reviewer_id, decision_status, review_note, reviewed_at, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL, $10, $11, $12, $13, $14)`,
         [
-          crypto13.randomUUID(),
+          crypto14.randomUUID(),
           businessId,
           biz.name,
           biz.type,
@@ -7667,7 +8647,7 @@ function normalizeSafeReturnRoute(raw) {
   return "home";
 }
 function hashOAuthCode(code) {
-  return crypto14.createHash("sha256").update(code).digest("hex");
+  return crypto15.createHash("sha256").update(code).digest("hex");
 }
 function getGoogleOAuthDiagnostics() {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || "";
@@ -7831,10 +8811,10 @@ async function verifyGoogleIdTokenWithJwks(idToken, expectedNonce, expectedClien
   }
   let signatureValid = false;
   try {
-    const publicKey = crypto14.createPublicKey({ key: jwk, format: "jwk" });
+    const publicKey = crypto15.createPublicKey({ key: jwk, format: "jwk" });
     const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
     const signature = Buffer.from(signatureB64, "base64url");
-    signatureValid = crypto14.verify("RSA-SHA256", signingInput, publicKey, signature);
+    signatureValid = crypto15.verify("RSA-SHA256", signingInput, publicKey, signature);
   } catch {
     signatureValid = false;
   }
@@ -7883,10 +8863,10 @@ async function createGoogleAuthUrl(params) {
     );
   }
   const db = getDb();
-  const state = crypto14.randomBytes(24).toString("base64url");
-  const nonce = crypto14.randomBytes(24).toString("base64url");
-  const codeVerifier = crypto14.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto14.createHash("sha256").update(codeVerifier).digest("base64url");
+  const state = crypto15.randomBytes(24).toString("base64url");
+  const nonce = crypto15.randomBytes(24).toString("base64url");
+  const codeVerifier = crypto15.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto15.createHash("sha256").update(codeVerifier).digest("base64url");
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAtIso = new Date(nowMs + 10 * 60 * 1e3).toISOString();
@@ -8116,7 +9096,7 @@ async function handleGoogleCallback(query, deps = {}) {
               `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
                VALUES ($1, $2, 'GOOGLE', $3, $4, TRUE, $5, $6, $7)`,
               [
-                crypto14.randomUUID(),
+                crypto15.randomUUID(),
                 existingUser.id,
                 identity.sub,
                 identity.email,
@@ -8127,7 +9107,7 @@ async function handleGoogleCallback(query, deps = {}) {
             );
           }
         } else {
-          userId = crypto14.randomUUID();
+          userId = crypto15.randomUUID();
           isNewAccount = true;
           await tx.execute(
             `INSERT INTO users (
@@ -8138,7 +9118,7 @@ async function handleGoogleCallback(query, deps = {}) {
           await tx.execute(
             `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
              VALUES ($1, $2, 'GOOGLE', $3, $4, TRUE, $5, $6, $7)`,
-            [crypto14.randomUUID(), userId, identity.sub, identity.email, identity.picture || null, txNow, txNow]
+            [crypto15.randomUUID(), userId, identity.sub, identity.email, identity.picture || null, txNow, txNow]
           );
         }
       }
@@ -8149,7 +9129,7 @@ async function handleGoogleCallback(query, deps = {}) {
           consumedState.intent_id
         ]);
       }
-      const handoffCode = crypto14.randomBytes(32).toString("base64url");
+      const handoffCode = crypto15.randomBytes(32).toString("base64url");
       const codeHash = hashOAuthCode(handoffCode);
       const handoffExpires = new Date(Date.now() + 2 * 60 * 1e3).toISOString();
       await tx.execute(
@@ -8268,14 +9248,14 @@ init_auth();
 init_errorHandler();
 init_requestLogger();
 import express4 from "express";
-import crypto26 from "node:crypto";
+import crypto27 from "node:crypto";
 import fs from "node:fs";
 import path3 from "node:path";
 
 // src/server/routes/authRoutes.ts
 init_client();
 init_auth();
-import crypto15 from "node:crypto";
+import crypto16 from "node:crypto";
 import { Router } from "express";
 import { z as z2 } from "zod";
 
@@ -8630,7 +9610,7 @@ authRouter.post(
     if (existing) {
       throw new ConflictError("An account with this email already exists.");
     }
-    const id = crypto15.randomUUID();
+    const id = crypto16.randomUUID();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.execute(
       `INSERT INTO users (
@@ -8686,11 +9666,11 @@ authRouter.post(
       if (existing) {
         throw new ConflictError("An account with this email already exists.");
       }
-      const newUserId = crypto15.randomUUID();
-      const orgId = crypto15.randomUUID();
-      const newBizId = crypto15.randomUUID();
+      const newUserId = crypto16.randomUUID();
+      const orgId = crypto16.randomUUID();
+      const newBizId = crypto16.randomUUID();
       const baseSlug = input.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-      const slug = `${baseSlug || "business"}-${crypto15.randomInt(100, 999)}`;
+      const slug = `${baseSlug || "business"}-${crypto16.randomInt(100, 999)}`;
       await tx.execute(
         `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, 'MERCHANT_OWNER', $6, '', $7, $8)`,
@@ -8704,7 +9684,7 @@ authRouter.post(
       ]);
       await tx.execute(
         "INSERT INTO organisation_memberships (id, organisation_id, user_id, role, created_at) VALUES ($1, $2, $3, 'MERCHANT_OWNER', $4)",
-        [crypto15.randomUUID(), orgId, newUserId, nowIso]
+        [crypto16.randomUUID(), orgId, newUserId, nowIso]
       );
       const defaultHero = input.businessType === "PHARMACY" ? "/images/pharm_oluyole_store.jpg" : input.businessType === "RESTAURANT" ? "/images/rest_oriolokun_dining.jpg" : "/images/local_odua_botanical.jpg";
       await tx.execute(
@@ -8738,7 +9718,7 @@ authRouter.post(
       for (let day = 0; day < 7; day++) {
         await tx.execute(
           "INSERT INTO business_hours (id, business_id, day_of_week, open_time, close_time, is_closed) VALUES ($1, $2, $3, $4, $5, FALSE)",
-          [crypto15.randomUUID(), newBizId, day, "08:30", "20:30"]
+          [crypto16.randomUUID(), newBizId, day, "08:30", "20:30"]
         );
       }
       return { userId: newUserId, bizId: newBizId };
@@ -8876,7 +9856,7 @@ authRouter.post(
     if (envPasscode) {
       const passBuf = Buffer.from(input.password, "utf8");
       const envBuf = Buffer.from(envPasscode, "utf8");
-      if (passBuf.length !== envBuf.length || !crypto15.timingSafeEqual(passBuf, envBuf)) {
+      if (passBuf.length !== envBuf.length || !crypto16.timingSafeEqual(passBuf, envBuf)) {
         emitStructuredLog("warn", "admin_claim_failed", {
           requestId: req.requestId,
           route: "/api/auth/admin/claim",
@@ -8912,7 +9892,7 @@ authRouter.post(
           }
           return existingByEmail.id;
         }
-        const id = crypto15.randomUUID();
+        const id = crypto16.randomUUID();
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         await tx.execute(
           `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
@@ -8982,7 +9962,7 @@ authRouter.post(
       if (emailConflict) {
         throw new ConflictError("Use a dedicated operations email not already registered as a customer or merchant.");
       }
-      const id = crypto15.randomUUID();
+      const id = crypto16.randomUUID();
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       await tx.execute(
         `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
@@ -9124,8 +10104,8 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     const input = createSupportTicketSchema.parse(req.body);
     const db = getDb();
-    const id = crypto15.randomUUID();
-    const ref = `TKT-OSG-${crypto15.randomInt(1e3, 9999)}`;
+    const id = crypto16.randomUUID();
+    const ref = `TKT-OSG-${crypto16.randomInt(1e3, 9999)}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.execute(
       `INSERT INTO support_tickets (id, reference_code, user_id, subject, category, description, status, created_at, updated_at)
@@ -9372,7 +10352,7 @@ init_client();
 init_stateMachines();
 init_errorHandler();
 init_jobScheduler();
-import crypto16 from "node:crypto";
+import crypto17 from "node:crypto";
 async function getConfiguredExpiryMinutes() {
   const db = getDb();
   const row = await db.queryOne(
@@ -9437,8 +10417,8 @@ async function createAvailabilityEnquiry(customer, input) {
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + expiryMins * 60 * 1e3).toISOString();
-  const id = crypto16.randomUUID();
-  const referenceCode = `ENQ-OSG-${crypto16.randomInt(1e3, 9999)}`;
+  const id = crypto17.randomUUID();
+  const referenceCode = `ENQ-OSG-${crypto17.randomInt(1e3, 9999)}`;
   const { createdRow, staffIds } = await withTransaction(async (tx) => {
     const biz = await tx.queryOne(
       "SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = $1 AND type = 'PHARMACY' LIMIT 1",
@@ -9584,7 +10564,7 @@ async function respondToEnquiry(merchantUser, organisationId, enquiryId, input) 
         pharmacist_note = excluded.pharmacist_note,
         created_at = excluded.created_at`,
       [
-        crypto16.randomUUID(),
+        crypto17.randomUUID(),
         enquiryId,
         merchantUser.id,
         merchantUser.fullName,
@@ -9708,14 +10688,14 @@ init_demoConfig();
 init_client();
 init_migrations();
 init_errorHandler();
-import crypto20 from "node:crypto";
+import crypto21 from "node:crypto";
 
 // src/server/services/emergencyService.ts
 init_demoConfig();
 init_client();
 init_errorHandler();
 init_jobScheduler();
-import crypto17 from "node:crypto";
+import crypto18 from "node:crypto";
 init_realtimeService();
 init_dispatchService();
 function mapEmergencyRow(r) {
@@ -9747,7 +10727,7 @@ function mapEmergencyRow(r) {
 }
 async function reportRiderEmergency(riderId, userId, input) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const incidentId = crypto17.randomUUID();
+  const incidentId = crypto18.randomUUID();
   const txData = await withTransaction(async (tx) => {
     const rider = await tx.queryOne(
       "SELECT id, full_name, phone, emergency_contact_name, emergency_contact_phone, is_demo FROM rider_profiles WHERE id = $1 LIMIT 1",
@@ -9839,7 +10819,7 @@ async function reportRiderEmergency(riderId, userId, input) {
         `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
          VALUES ($1, $2, $3, $4, $5, $6)`,
         [
-          crypto17.randomUUID(),
+          crypto18.randomUUID(),
           activeDelivery.order_id,
           activeDelivery.order_status,
           `Rider reported ${input.incidentType.toLowerCase().replace(/_/g, " ")}; N\xEDt\xF2s\xED emergency rescue dispatch initiated.`,
@@ -9987,7 +10967,7 @@ init_dispatchService();
 init_client();
 init_errorHandler();
 init_auth();
-import crypto19 from "node:crypto";
+import crypto20 from "node:crypto";
 import path2 from "node:path";
 init_jobScheduler();
 
@@ -9999,7 +10979,7 @@ init_requestLogger();
 init_auth();
 import { betterAuth } from "better-auth";
 import { toNodeHandler } from "better-auth/node";
-import crypto18 from "node:crypto";
+import crypto19 from "node:crypto";
 import { Pool as Pool2 } from "pg";
 var betterAuthPool = null;
 function getBetterAuthPool(databaseUrl) {
@@ -10108,7 +11088,7 @@ async function resolveOrLinkUserForRiderRegistration(params) {
       }
       return { userId: existing.id, linkedExisting: true };
     }
-    const newId = crypto18.randomUUID();
+    const newId = crypto19.randomUUID();
     await tx.execute(
       `INSERT INTO users (
          id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
@@ -10191,7 +11171,7 @@ function mapRiderDocRow(row) {
   };
 }
 async function registerRiderAccount(input) {
-  const passwordHash = input.password ? hashPassword(input.password) : `!OAUTH_OR_MOBILE_${crypto19.randomBytes(16).toString("hex")}`;
+  const passwordHash = input.password ? hashPassword(input.password) : `!OAUTH_OR_MOBILE_${crypto20.randomBytes(16).toString("hex")}`;
   let bridgeResult;
   try {
     bridgeResult = await resolveOrLinkUserForRiderRegistration({
@@ -10209,7 +11189,7 @@ async function registerRiderAccount(input) {
     throw err;
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const riderId = crypto19.randomUUID();
+  const riderId = crypto20.randomUUID();
   const db = getDb();
   await db.execute(
     `INSERT INTO rider_profiles (
@@ -10326,7 +11306,7 @@ async function uploadRiderVehiclePhoto(params) {
     buffer: params.buffer,
     declaredMimeType: params.declaredMimeType
   });
-  const docId = crypto19.randomUUID();
+  const docId = crypto20.randomUUID();
   const storagePath = `private/riders/${params.riderId}/${validated.storageKey}`;
   const cleanName = sanitizeFilename2(params.originalFilename);
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -11011,9 +11991,9 @@ async function simulateReadyOrderDispatch(params) {
     [params.category === "PHARMACY" ? "PHARMACY" : "RESTAURANT"]
   );
   if (!business) throw new NotFoundError(`No verified ${params.category} found.`);
-  const orderId = crypto20.randomUUID();
-  const orderNumber = `ORD-OPS-${crypto20.randomInt(1e3, 9999)}`;
-  const paymentRef = `SIM-${crypto20.randomUUID().slice(0, 10).toUpperCase()}`;
+  const orderId = crypto21.randomUUID();
+  const orderNumber = `ORD-OPS-${crypto21.randomInt(1e3, 9999)}`;
+  const paymentRef = `SIM-${crypto21.randomUUID().slice(0, 10).toUpperCase()}`;
   if (params.category === "PHARMACY") {
     const product = await db.queryOne(
       `SELECT id, name, COALESCE(indicative_price_kobo, 180000) AS indicative_price_kobo
@@ -11049,7 +12029,7 @@ async function simulateReadyOrderDispatch(params) {
     await db.execute(
       `INSERT INTO order_items (id, order_id, menu_item_id, pharmacy_product_id, item_name, unit_price_kobo, quantity, line_total_kobo)
        VALUES ($1, $2, NULL, $3, $4, $5, 1, $5)`,
-      [crypto20.randomUUID(), orderId, product.id, product.name, price]
+      [crypto21.randomUUID(), orderId, product.id, product.name, price]
     );
   } else {
     const menuItem = await db.queryOne(
@@ -11083,7 +12063,7 @@ async function simulateReadyOrderDispatch(params) {
     await db.execute(
       `INSERT INTO order_items (id, order_id, menu_item_id, pharmacy_product_id, item_name, unit_price_kobo, quantity, line_total_kobo)
        VALUES ($1, $2, $3, NULL, $4, $5, 1, $5)`,
-      [crypto20.randomUUID(), orderId, menuItem.id, menuItem.name, price]
+      [crypto21.randomUUID(), orderId, menuItem.id, menuItem.name, price]
     );
   }
   const cycle = await dispatchOrderWave(orderId);
@@ -11367,7 +12347,7 @@ init_errorHandler();
 // src/server/services/merchantService.ts
 init_client();
 init_errorHandler();
-import crypto21 from "node:crypto";
+import crypto22 from "node:crypto";
 async function getMerchantBusiness(organisationId) {
   const db = getDb();
   const row = await db.queryOne(
@@ -11438,7 +12418,7 @@ async function updateMerchantBusinessHours(organisationId, hours) {
            open_time = excluded.open_time,
            close_time = excluded.close_time,
            is_closed = excluded.is_closed`,
-        [crypto21.randomUUID(), biz.id, h.dayOfWeek, h.openTime, h.closeTime, Boolean(h.isClosed)]
+        [crypto22.randomUUID(), biz.id, h.dayOfWeek, h.openTime, h.closeTime, Boolean(h.isClosed)]
       );
     }
     await tx.execute("UPDATE businesses SET hours_verified = TRUE, updated_at = $1 WHERE id = $2", [
@@ -11460,7 +12440,7 @@ async function upsertMerchantPharmacyProduct(organisationId, input, actor, reque
     if (biz.type !== "PHARMACY") {
       throw new ForbiddenError("Only pharmacy accounts may manage pharmaceutical catalogue entries.");
     }
-    const id = crypto21.randomUUID();
+    const id = crypto22.randomUUID();
     const priceKobo = typeof input.indicativePriceNaira === "number" ? Math.round(input.indicativePriceNaira * 100) : null;
     const confirmedAt = input.availabilityConfidence === "PROVIDER_CONFIRMED" || input.availabilityConfidence === "UNAVAILABLE" ? nowIso : null;
     const stockQty = typeof input.stockQuantity === "number" ? Math.max(0, input.stockQuantity) : 10;
@@ -11557,7 +12537,7 @@ async function createMerchantMenuItem(organisationId, input, actor, requestId) {
     if (biz.type === "PHARMACY") {
       throw new ForbiddenError("Pharmacies manage items through the pharmaceutical catalogue rather than food menus.");
     }
-    const id = crypto21.randomUUID();
+    const id = crypto22.randomUUID();
     const priceKobo = Math.round(input.priceNaira * 100);
     await tx.execute(
       `INSERT INTO menu_items (
@@ -12179,7 +13159,7 @@ import { Router as Router9 } from "express";
 init_client();
 init_stateMachines();
 init_errorHandler();
-import crypto22 from "node:crypto";
+import crypto23 from "node:crypto";
 var INTENT_TTL_MS = 30 * 60 * 1e3;
 async function createPurchaseIntent(input, authUser) {
   const db = getDb();
@@ -12205,7 +13185,7 @@ async function createPurchaseIntent(input, authUser) {
     items: input.items,
     enquiry: input.enquiry
   };
-  const id = crypto22.randomUUID();
+  const id = crypto23.randomUUID();
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + INTENT_TTL_MS).toISOString();
@@ -12578,7 +13558,7 @@ import express2, { Router as Router10 } from "express";
 
 // src/server/services/ussd/africasTalkingAdapter.ts
 init_errorHandler();
-import crypto23 from "node:crypto";
+import crypto24 from "node:crypto";
 function normalizeNigerianPhone(raw) {
   const digits = raw.replace(/[^\d]/g, "");
   if (!digits || digits.length < 10 || digits.length > 15) {
@@ -12603,7 +13583,7 @@ function timingSafeMatch(expected, actual) {
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(actual, "utf8");
   if (a.length !== b.length) return false;
-  return crypto23.timingSafeEqual(a, b);
+  return crypto24.timingSafeEqual(a, b);
 }
 function verifyAfricasTalkingRequest(req, serviceCode) {
   const allowedServiceCode = process.env.USSD_SERVICE_CODE?.trim();
@@ -12670,7 +13650,7 @@ init_env();
 
 // src/server/services/ussd/ussdSessionManager.ts
 init_client();
-import crypto24 from "node:crypto";
+import crypto25 from "node:crypto";
 var USSD_SESSION_TTL_MS = 5 * 60 * 1e3;
 function parseSessionContext(rawJson) {
   const parsed = parseJsonColumn(rawJson, {});
@@ -12692,7 +13672,7 @@ async function recordUssdCallbackResponse(db, provider, providerSessionId, input
     ) VALUES ($1, $2, $3, $4, $5, $6, $7)
     ON CONFLICT (provider, provider_session_id, input_seq, raw_text) DO NOTHING`,
     [
-      crypto24.randomUUID(),
+      crypto25.randomUUID(),
       provider,
       providerSessionId,
       inputSeq,
@@ -12712,7 +13692,7 @@ async function createUssdSession(db, params) {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const expiresAtIso = new Date(now + USSD_SESSION_TTL_MS).toISOString();
-  const id = crypto24.randomUUID();
+  const id = crypto25.randomUUID();
   await db.execute(
     `INSERT INTO ussd_sessions (
       id, provider, provider_session_id, phone_number, service_code,
@@ -12817,7 +13797,7 @@ async function findOrCreateUssdCustomer(db, normalizedPhone, preferredArea = "Ok
     }
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const userId = crypto24.randomUUID();
+  const userId = crypto25.randomUUID();
   const displayName = `USSD Customer ${normalizedPhone.slice(-4)}`;
   await db.execute(
     `INSERT INTO users (
@@ -13878,7 +14858,7 @@ init_jobScheduler();
 init_realtimeService();
 init_routingService();
 init_stateMachines();
-import crypto25 from "node:crypto";
+import crypto26 from "node:crypto";
 var PICKUP_PROXIMITY_METERS = 350;
 async function getRiderActiveDelivery(riderId) {
   const db = getDb();
@@ -14052,7 +15032,7 @@ async function confirmOrderPickedUp(riderId, deliveryId, proofNote) {
       `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
        VALUES ($1, $2, 'OUT_FOR_DELIVERY', $3, $4, $5)`,
       [
-        crypto25.randomUUID(),
+        crypto26.randomUUID(),
         row.order_id,
         proofNote ? `Picked up by rider (${proofNote})` : "Picked up by rider and en route to customer.",
         row.rider_name,
@@ -14167,7 +15147,7 @@ async function completeDelivery(riderId, deliveryId, proofNote) {
       `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
        VALUES ($1, $2, 'DELIVERED', $3, $4, $5)`,
       [
-        crypto25.randomUUID(),
+        crypto26.randomUUID(),
         row.order_id,
         proofNote || "Delivered to customer and confirmed by rider.",
         row.rider_name,
@@ -14761,7 +15741,7 @@ function createApiApp() {
       if (cronSecret && bearerToken) {
         const expected = Buffer.from(cronSecret, "utf8");
         const provided = Buffer.from(bearerToken, "utf8");
-        hasValidCronSecret = expected.length === provided.length && crypto26.timingSafeEqual(expected, provided);
+        hasValidCronSecret = expected.length === provided.length && crypto27.timingSafeEqual(expected, provided);
       }
       if (!hasValidCronSecret) {
         if (req.authUser) {
@@ -14893,25 +15873,63 @@ data: ${JSON.stringify({
 }
 
 // src/server/vercelHandler.ts
+var StageError = class extends Error {
+  constructor(stage, causeErr) {
+    super(causeErr instanceof Error ? causeErr.message : String(causeErr));
+    this.stage = stage;
+    this.causeErr = causeErr;
+  }
+};
 var appPromise = null;
 async function initializeServerlessApp() {
   const startedAt = Date.now();
   const demoConfig = getDemoDataConfig();
   const env = getAppEnvironment();
+  const autoMigrateOnBoot = process.env.NITOSI_AUTO_MIGRATE_ON_BOOT === "true";
   emitStructuredLog("info", "vercel_cold_start_start", {
     environment: env,
     demoDataEnabled: demoConfig.enabled,
+    autoMigrateOnBoot,
     hasDatabaseUrl: Boolean(process.env.DATABASE_URL?.trim()),
     hasDirectDatabaseUrl: Boolean(process.env.DIRECT_DATABASE_URL?.trim()),
     hasSessionSecret: Boolean(process.env.SESSION_SECRET?.trim())
   });
-  validateServerEnv({
-    requireDatabase: isProductionLikeRuntime() || Boolean(process.env.DATABASE_URL?.trim())
-  });
-  await runMigrations();
-  await ensureOptionalPostGisSpatialIndex();
-  logGoogleOAuthStartupDiagnostics();
-  const app = createApiApp();
+  try {
+    validateServerEnv({
+      requireDatabase: isProductionLikeRuntime() || Boolean(process.env.DATABASE_URL?.trim())
+    });
+  } catch (err) {
+    throw new StageError("env_validation", err);
+  }
+  if (autoMigrateOnBoot) {
+    try {
+      await runMigrations();
+    } catch (err) {
+      throw new StageError("migrations", err);
+    }
+    try {
+      await ensureOptionalPostGisSpatialIndex();
+    } catch (err) {
+      throw new StageError("postgis_check", err);
+    }
+  } else {
+    try {
+      const readiness = await verifyDatabaseSchemaReady();
+      if (!readiness.ready) {
+        throw new SchemaNotReadyError(readiness);
+      }
+      await isPostGisEnabled();
+    } catch (err) {
+      throw new StageError("schema_readiness", err);
+    }
+  }
+  let app;
+  try {
+    logGoogleOAuthStartupDiagnostics();
+    app = createApiApp();
+  } catch (err) {
+    throw new StageError("app_init", err);
+  }
   emitStructuredLog("info", "vercel_cold_start_ready", {
     environment: env,
     demoDataEnabled: demoConfig.enabled,
@@ -14966,6 +15984,16 @@ function dispatchExpressRequest(app, req, res) {
     }
   });
 }
+function sendJsonResponse(res, statusCode, payload) {
+  const maybeExpressRes = res;
+  if (typeof maybeExpressRes.status === "function" && typeof maybeExpressRes.json === "function") {
+    maybeExpressRes.status(statusCode).json(payload);
+    return;
+  }
+  res.statusCode = statusCode;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(payload));
+}
 async function handler(req, res) {
   const startedAt = Date.now();
   const requestId = getRequestId(req);
@@ -14974,25 +16002,53 @@ async function handler(req, res) {
   }
   try {
     const app = await getInitializedApp();
-    await dispatchExpressRequest(app, req, res);
-  } catch (err) {
-    const isConfigErr = err instanceof EnvConfigurationError;
-    const isDbErr = isDatabaseConnectivityError(err);
-    const statusCode = isDbErr ? 503 : 500;
-    const errorCode = isConfigErr ? err.code : isDbErr ? "DATABASE_UNAVAILABLE" : "INTERNAL_SERVER_ERROR";
+    try {
+      await dispatchExpressRequest(app, req, res);
+    } catch (dispatchErr) {
+      throw new StageError("request_dispatch", dispatchErr);
+    }
+  } catch (caught) {
+    const stage = caught instanceof StageError ? caught.stage : "request_dispatch";
+    const rootErr = caught instanceof StageError ? caught.causeErr : caught;
+    const isConfigErr = rootErr instanceof EnvConfigurationError;
+    const isSchemaErr = rootErr instanceof SchemaNotReadyError;
+    const isDbErr = isDatabaseConnectivityError(rootErr);
+    const reasonCode = extractSafeErrorCode(rootErr) ?? (isSchemaErr ? rootErr.report.failedMigrations[0]?.code : void 0);
+    const migrationId = rootErr instanceof MigrationExecutionError ? rootErr.migrationId : isSchemaErr ? rootErr.report.failedMigrations[0]?.id ?? rootErr.report.pendingMigrations[0] : void 0;
+    const schemaHint = extractSafeSchemaErrorHint(rootErr) ?? (isSchemaErr ? rootErr.report.failedMigrations[0]?.message ?? (rootErr.report.missingSchemaObjects.length > 0 ? `Missing schema objects: ${rootErr.report.missingSchemaObjects.slice(0, 5).join(", ")}` : void 0) : void 0);
+    const statusCode = isDbErr || isSchemaErr ? 503 : 500;
+    const errorCode = isConfigErr ? rootErr.code : isSchemaErr ? rootErr.code : isDbErr ? "DATABASE_UNAVAILABLE" : "INTERNAL_SERVER_ERROR";
     emitStructuredLog("error", "vercel_handler_failed", {
       requestId,
+      stage,
       route: req.url,
       method: req.method,
       errorCategory: errorCode,
+      reasonCode,
+      ...migrationId ? { migrationId } : {},
+      ...schemaHint ? { schemaHint } : {},
+      ...isSchemaErr ? {
+        pendingMigrations: rootErr.report.pendingMigrations,
+        failedMigrations: rootErr.report.failedMigrations.map((f) => f.id),
+        missingSchemaObjects: rootErr.report.missingSchemaObjects
+      } : {},
       durationMs: Date.now() - startedAt,
-      message: err instanceof Error ? err.message : String(err)
+      message: rootErr instanceof Error ? rootErr.message : String(rootErr)
     });
     if (!res.headersSent) {
-      res.status(statusCode).json({
+      sendJsonResponse(res, statusCode, {
         error: {
           code: errorCode,
-          message: isConfigErr ? err.message : isDbErr ? "Database temporarily unavailable. Please try again shortly." : "Service temporarily unavailable. Please try again.",
+          stage,
+          ...reasonCode ? { reasonCode } : {},
+          ...migrationId ? { migrationId } : {},
+          ...schemaHint ? { schemaHint } : {},
+          ...isSchemaErr ? {
+            pendingMigrations: rootErr.report.pendingMigrations,
+            failedMigrations: rootErr.report.failedMigrations,
+            missingSchemaObjects: rootErr.report.missingSchemaObjects
+          } : {},
+          message: isConfigErr || isSchemaErr ? rootErr.message : isDbErr ? "Database temporarily unavailable. Please try again shortly." : `Service temporarily unavailable during ${stage}${reasonCode ? ` (${reasonCode})` : ""}. Please try again.`,
           requestId
         }
       });

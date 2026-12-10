@@ -90,7 +90,46 @@ export async function createLocalDevPgExecutor(dataDirPath?: string): Promise<Db
   }
 
   let txQueue: Promise<void> = Promise.resolve();
-  let insideTx = false;
+
+  const createTxExecutor = (): DbExecutor => ({
+    async query<T extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<DbQueryResult<T>> {
+      const res = await pglite.query<Record<string, unknown>>(sql, sanitizeParams(params));
+      return {
+        rows: res.rows.map((r) => normalizeRow<T>(r)),
+        rowCount: res.affectedRows ?? res.rows.length,
+      };
+    },
+    async queryOne<T extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T | undefined> {
+      const res = await pglite.query<Record<string, unknown>>(sql, sanitizeParams(params));
+      if (!res.rows[0]) return undefined;
+      return normalizeRow<T>(res.rows[0]);
+    },
+    async execute(sql: string, params: unknown[] = []): Promise<{ rowCount: number }> {
+      const res = await pglite.query(sql, sanitizeParams(params));
+      return { rowCount: res.affectedRows ?? res.rows.length ?? 0 };
+    },
+    async exec(sql: string): Promise<void> {
+      await pglite.exec(sql);
+    },
+    async withTransaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+      const sp = `sp_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+      await pglite.exec(`SAVEPOINT ${sp}`);
+      try {
+        const result = await fn(createTxExecutor());
+        await pglite.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        await pglite.exec(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+        throw err;
+      }
+    },
+  });
 
   const executor: DbExecutor = {
     async query<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -119,19 +158,6 @@ export async function createLocalDevPgExecutor(dataDirPath?: string): Promise<Db
       await pglite.exec(sql);
     },
     async withTransaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
-      if (insideTx) {
-        const sp = `sp_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-        await pglite.exec(`SAVEPOINT ${sp}`);
-        try {
-          const result = await fn(executor);
-          await pglite.exec(`RELEASE SAVEPOINT ${sp}`);
-          return result;
-        } catch (err) {
-          await pglite.exec(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-          throw err;
-        }
-      }
-
       const prevQueue = txQueue;
       let releaseLock!: () => void;
       txQueue = new Promise<void>((resolve) => {
@@ -139,11 +165,10 @@ export async function createLocalDevPgExecutor(dataDirPath?: string): Promise<Db
       });
       await prevQueue;
 
-      insideTx = true;
       try {
         await pglite.exec('BEGIN');
         try {
-          const result = await fn(executor);
+          const result = await fn(createTxExecutor());
           await pglite.exec('COMMIT');
           return result;
         } catch (err) {
@@ -151,7 +176,6 @@ export async function createLocalDevPgExecutor(dataDirPath?: string): Promise<Db
           throw err;
         }
       } finally {
-        insideTx = false;
         releaseLock();
       }
     },

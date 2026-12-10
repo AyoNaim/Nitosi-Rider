@@ -641,4 +641,41 @@ describe('Centralized ENABLE_DEMO_DATA Isolation, Claim Console & Serverless Sta
       await legacyPg.close();
     }
   });
+
+  it('9. Clears stale session cookies on /api/auth/admin/status and /api/auth/session cleanly with HTTP 200 and no errorCategory', async () => {
+    const staleCookie = 'nitosi_session=stale.invalid.cookie.value';
+    const loggedLines: string[] = [];
+    const origLog = console.log;
+    const prevLogInTest = process.env.NITOSI_LOG_IN_TEST;
+    process.env.NITOSI_LOG_IN_TEST = 'true';
+    console.log = (...args: unknown[]) => {
+      loggedLines.push(args.map((a) => String(a)).join(' '));
+    };
+
+    try {
+      const statusRes = await api<{ hasClaimedAdmin: boolean }>('/api/auth/admin/status', {
+        cookie: staleCookie,
+      });
+      expect(statusRes.status).toBe(200);
+      expect(statusRes.headers.get('set-cookie')).toContain('nitosi_session=;');
+      expect(statusRes.headers.get('set-cookie')).toContain('Max-Age=0');
+
+      const sessionRes = await api<{ authenticated: boolean; user: unknown }>('/api/auth/session', {
+        cookie: staleCookie,
+      });
+      expect(sessionRes.status).toBe(200);
+      expect(sessionRes.data).toEqual({ authenticated: false, user: null });
+      expect(sessionRes.headers.get('set-cookie')).toContain('Max-Age=0');
+
+      const clearedLogs = loggedLines.filter((line) => line.includes('stale_session_cookie_cleared'));
+      expect(clearedLogs.length).toBeGreaterThanOrEqual(2);
+      for (const entry of clearedLogs) {
+        expect(entry).not.toContain('errorCategory');
+      }
+    } finally {
+      console.log = origLog;
+      if (prevLogInTest !== undefined) process.env.NITOSI_LOG_IN_TEST = prevLogInTest;
+      else delete process.env.NITOSI_LOG_IN_TEST;
+    }
+  });
 });
