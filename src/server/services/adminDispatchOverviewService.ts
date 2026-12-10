@@ -8,7 +8,7 @@ import { acceptDeliveryOffer, dispatchOrderWave, evaluateFleetDispatchEligibilit
 import { mapRiderProfileRow } from './riderService';
 import { RIDER_LOCATION_STALE_THRESHOLD_MS } from './locationService';
 import { estimateMotorcycleRoute } from './routingService';
-import { canSubscribeToChannel } from './realtimeService';
+import { canSubscribeToChannel, getRealtimeServerDiagnostics } from './realtimeService';
 import { resolveOsogboAreaCoordinates } from '../../shared/stateMachines';
 import type { AuthUser, DispatchCandidateDebug } from '../../shared/types';
 
@@ -234,6 +234,7 @@ export async function getAdminDispatchOverview() {
     demoDataEnabled: demoEnabled,
     postGisEnabled,
     dispatchConfig: fleetEligibility.runtimeConfig,
+    realtimeDiagnostics: getRealtimeServerDiagnostics(),
     routingProvider: process.env.VALHALLA_URL?.trim()
       ? 'VALHALLA'
       : process.env.OSRM_URL?.trim()

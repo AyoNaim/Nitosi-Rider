@@ -800,4 +800,76 @@ describe('Nítòsí End-to-End Delivery Dispatch & 12 Edge-Case Verification Sui
     // Ensure hydrateOrders accepts empty arrays cleanly without throwing
     expect(await hydrateOrders([])).toEqual([]);
   });
+
+  it('Stale GPS recovery: ONLINE rider with >5m stale GPS refreshes via POST /api/rider/location and auto-dispatches waiting ESCALATED_TO_OPS orders', async () => {
+    const db = getDb();
+    await api('/api/rider/availability/online', {
+      method: 'POST',
+      token: primaryRider.token,
+      body: { locationPermissionGranted: true, ...OSOGBO_COORDS },
+    });
+
+    // Simulate stationary GPS drift (>6m old) while rider remains ONLINE
+    await db.execute(
+      `UPDATE rider_latest_location SET received_at = NOW() - INTERVAL '6 minutes' WHERE rider_id = $1`,
+      [primaryRider.riderId],
+    );
+
+    // Paid ready order arrives while sole online rider has stale GPS -> cycle enters ESCALATED_TO_OPS with 0 offers
+    const escalatedOrder = await createPaidReadyRestaurantOrder(
+      customerToken,
+      merchantToken,
+      restaurantBusinessId,
+      restaurantMenuItemId,
+    );
+
+    const preCycle = await db.queryOne<{ status: string }>(
+      `SELECT status FROM dispatch_cycles WHERE order_id = $1`,
+      [escalatedOrder.orderId],
+    );
+    expect(preCycle?.status).toBe('ESCALATED_TO_OPS');
+
+    const preOffers = await api<{ offers: Array<{ orderId: string }> }>('/api/rider/jobs', {
+      token: primaryRider.token,
+    });
+    expect(preOffers.data.offers.some((o) => o.orderId === escalatedOrder.orderId)).toBe(false);
+
+    // Rider app sends fresh stationary heartbeat via POST /api/rider/location
+    const locRes = await api<{ accepted: boolean; deduplicated: boolean }>('/api/rider/location', {
+      method: 'POST',
+      token: primaryRider.token,
+      body: {
+        ...OSOGBO_COORDS,
+        headingDegrees: null,
+        speedMps: null,
+        recordedAt: new Date().toISOString(),
+      },
+    });
+    expect(locRes.status).toBe(200);
+    expect(locRes.data.accepted).toBe(true);
+    expect(locRes.data.deduplicated).toBe(false);
+
+    // Waiting escalated order must now be auto-dispatched and visible in both /me and /jobs
+    const [meRes, jobsRes, postCycle, ovRes] = await Promise.all([
+      api<{ pendingOffers: Array<{ orderId: string }> }>('/api/rider/me', { token: primaryRider.token }),
+      api<{ offers: Array<{ orderId: string }> }>('/api/rider/jobs', { token: primaryRider.token }),
+      db.queryOne<{ status: string }>(`SELECT status FROM dispatch_cycles WHERE order_id = $1`, [
+        escalatedOrder.orderId,
+      ]),
+      api<{
+        realtimeDiagnostics?: {
+          supabaseBroadcastConfigured: boolean;
+          supabaseClientTokenConfigured: boolean;
+          missingBroadcastVars: string[];
+          missingClientTokenVars: string[];
+        };
+      }>('/api/admin/dispatch/overview', { token: adminToken }),
+    ]);
+
+    expect(postCycle?.status).toBe('SEARCHING');
+    expect(meRes.data.pendingOffers.some((o) => o.orderId === escalatedOrder.orderId)).toBe(true);
+    expect(jobsRes.data.offers.some((o) => o.orderId === escalatedOrder.orderId)).toBe(true);
+    expect(ovRes.data.realtimeDiagnostics).toBeDefined();
+    expect(typeof ovRes.data.realtimeDiagnostics?.supabaseClientTokenConfigured).toBe('boolean');
+  });
 });

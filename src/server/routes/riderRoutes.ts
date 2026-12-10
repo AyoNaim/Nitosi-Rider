@@ -52,7 +52,7 @@ import { reportRiderEmergency } from '../services/emergencyService';
 import { estimateMotorcycleRoute } from '../services/routingService';
 import { MAX_VERIFICATION_IMAGE_BYTES } from '../services/storageService';
 import { recordAuditLogSafe } from '../services/adminService';
-import { issueRiderSupabaseRealtimeToken } from '../services/realtimeService';
+import { getRealtimeServerDiagnostics, issueRiderSupabaseRealtimeToken } from '../services/realtimeService';
 import { isServerlessRuntime } from '../config/env';
 import { runPendingBackgroundJobsThrottled } from '../services/jobScheduler';
 
@@ -166,6 +166,16 @@ riderRouter.post(
   asyncHandler(async (req, res) => {
     const ctx = await requireApprovedRider(req);
     const sessionInfo = issueRiderSupabaseRealtimeToken(ctx.user.id, ctx.riderId);
+    const diagnostics = getRealtimeServerDiagnostics();
+    emitStructuredLog(sessionInfo.mode === 'supabase' ? 'info' : 'warn', 'rider_realtime_token_issued', {
+      tag: '[DISPATCH]',
+      message: `[DISPATCH] Rider realtime token mode=${sessionInfo.mode}`,
+      riderId: ctx.riderId,
+      userId: ctx.user.id,
+      mode: sessionInfo.mode,
+      missingClientTokenVars: diagnostics.missingClientTokenVars,
+      missingBroadcastVars: diagnostics.missingBroadcastVars,
+    });
     res.json(sessionInfo);
   }),
 );

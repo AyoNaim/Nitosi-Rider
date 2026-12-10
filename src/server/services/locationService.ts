@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
-import { getDb, toNum } from '../db/client';
+import { getDb, toBool, toNum } from '../db/client';
 import { AppError, ConflictError } from '../middleware/errorHandler';
 import type { RiderLocationRecord } from '../../shared/types';
 import { haversineDistanceMeters, estimateMotorcycleRoute } from './routingService';
-import { publishRealtimeEvent } from './realtimeService';
+import { flushRealtimeBroadcasts, publishRealtimeEvent } from './realtimeService';
+import { emitStructuredLog } from '../middleware/requestLogger';
 import { resolveOsogboAreaCoordinates } from '../../shared/stateMachines';
 
 export const GPS_MAX_ACCURACY_METERS = 150;
@@ -12,6 +13,8 @@ export const RIDER_LOCATION_STALE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
 export const STATIONARY_DEDUP_DISTANCE_METERS = 8;
 export const STATIONARY_DEDUP_WINDOW_MS = 12_000;
 export const LOCATION_HISTORY_RETENTION_HOURS = 48;
+const ESCALATED_RECOVERY_THROTTLE_MS = 30_000;
+const lastEscalatedRecoveryCheckByRider = new Map<string, number>();
 
 export function validateIncomingGpsPoint(input: {
   latitude: number;
@@ -78,8 +81,9 @@ export async function recordRiderLocationUpdate(
     verification_status: string;
     availability_status: string;
     location_permission_granted: boolean | number;
+    is_demo: boolean | number;
   }>(
-    `SELECT id, verification_status, availability_status, location_permission_granted
+    `SELECT id, verification_status, availability_status, location_permission_granted, is_demo
      FROM rider_profiles
      WHERE id = $1 LIMIT 1`,
     [riderId],
@@ -129,6 +133,11 @@ export async function recordRiderLocationUpdate(
     'SELECT latitude, longitude, received_at FROM rider_latest_location WHERE rider_id = $1 LIMIT 1',
     [riderId],
   );
+
+  const nowMs = Date.now();
+  const prevReceivedMs = prev ? Date.parse(prev.received_at) : Number.NaN;
+  const prevWasMissingOrStale =
+    !prev || Number.isNaN(prevReceivedMs) || nowMs - prevReceivedMs > RIDER_LOCATION_STALE_THRESHOLD_MS;
 
   if (prev) {
     const movedMeters = haversineDistanceMeters(
@@ -251,7 +260,30 @@ export async function recordRiderLocationUpdate(
       routeGeometry: route.geometry,
       recordedAt: recordedAtIso,
     });
+  } else if (rider.availability_status === 'ONLINE') {
+    const lastRecoveryMs = lastEscalatedRecoveryCheckByRider.get(riderId) ?? 0;
+    const shouldCheckEscalated = prevWasMissingOrStale || nowMs - lastRecoveryMs >= ESCALATED_RECOVERY_THROTTLE_MS;
+    if (shouldCheckEscalated) {
+      lastEscalatedRecoveryCheckByRider.set(riderId, nowMs);
+      const { dispatchWaitingEscalatedOrdersForRider } = await import('./riderService');
+      const recoveredOrderIds = await dispatchWaitingEscalatedOrdersForRider(
+        riderId,
+        toBool(rider.is_demo),
+        'gps_recovery',
+      );
+      if (recoveredOrderIds.length > 0) {
+        emitStructuredLog('info', 'rider_gps_recovery_dispatched_orders', {
+          tag: '[DISPATCH]',
+          message: `[DISPATCH] Rider GPS update triggered auto-dispatch for ${recoveredOrderIds.length} waiting order(s)`,
+          riderId,
+          prevWasMissingOrStale,
+          recoveredOrderIds,
+        });
+      }
+    }
   }
+
+  await flushRealtimeBroadcasts();
 
   return {
     accepted: true,

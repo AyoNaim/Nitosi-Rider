@@ -50,13 +50,25 @@ export function DispatchObservabilityTab({
                           DEMO
                         </span>
                       )}
+                      {c.offers.length === 0 && (
+                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-mono bg-[#B8332A]/15 text-[#B8332A] rounded">
+                          0 OFFERS SENT
+                        </span>
+                      )}
                     </span>
-                    <span className="text-xs font-semibold text-[#B86B49]">
+                    <span
+                      className={`text-xs font-semibold ${
+                        c.status === 'ESCALATED_TO_OPS' || c.offers.length === 0
+                          ? 'text-[#B8332A]'
+                          : 'text-[#B86B49]'
+                      }`}
+                    >
                       Wave {c.currentWave} · {c.status}
                     </span>
                   </div>
                   <p className="text-xs text-[#45443F] mt-1">
-                    {c.businessName} → {c.deliveryArea} · {(c.currentRadiusMeters / 1000).toFixed(1)} km radius
+                    {c.businessName} → {c.deliveryArea} · {(c.currentRadiusMeters / 1000).toFixed(1)} km radius ·{' '}
+                    <span className="font-mono">{c.offers.length} offer(s)</span>
                   </p>
                 </button>
               ))}
@@ -77,10 +89,33 @@ export function DispatchObservabilityTab({
                     Ranked by road pickup ETA + workload + reliability - idle fairness (lower score wins Wave 1)
                   </p>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-[#45443F]">
+                <span
+                  className={`text-xs font-mono tabular-nums font-semibold ${
+                    selectedCycle.offers.length === 0 ? 'text-[#B8332A]' : 'text-[#45443F]'
+                  }`}
+                >
                   {selectedCycle.offers.length} offer(s) issued
                 </span>
               </div>
+
+              {(selectedCycle.offers.length === 0 || selectedCycle.status === 'ESCALATED_TO_OPS') && (
+                <div className="bg-[#FBE8E6] border border-[#B8332A]/35 rounded-md px-3.5 py-2.5 text-xs text-[#6E1E18] space-y-1">
+                  <p className="font-bold text-[#B8332A]">
+                    {selectedCycle.offers.length === 0
+                      ? '0 Offers Sent — No Rider App Received This Order'
+                      : `Cycle Status: ${selectedCycle.status}`}
+                  </p>
+                  <p>
+                    {selectedCycle.escalationReason ||
+                      selectedCycle.candidatesSnapshot
+                        .map((cand) => cand.exclusionReason || cand.excludedReason)
+                        .filter(Boolean)
+                        .slice(0, 2)
+                        .join('; ') ||
+                      'All candidate riders were excluded or declined; waiting for an eligible online rider with fresh GPS.'}
+                  </p>
+                </div>
+              )}
 
               <div className="overflow-x-auto border border-[#22221F]/10 rounded-md bg-white">
                 <table className="w-full text-left border-collapse text-xs">

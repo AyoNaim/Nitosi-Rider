@@ -1,4 +1,8 @@
-import type { DispatchEligibilitySummary, DispatchRuntimeConfigSummary } from '../shared/types';
+import type {
+  DispatchEligibilitySummary,
+  DispatchRuntimeConfigSummary,
+  RealtimeServerDiagnostics,
+} from '../shared/types';
 
 export interface OpsRiderLocation {
   riderId: string;
@@ -197,6 +201,7 @@ export interface OpsDispatchOverview {
   postGisEnabled: boolean;
   demoDataEnabled?: boolean;
   dispatchConfig?: DispatchRuntimeConfigSummary;
+  realtimeDiagnostics?: RealtimeServerDiagnostics;
   routingProvider: 'VALHALLA' | 'OSRM' | 'OSOGBO_FALLBACK';
   riders: OpsRider[];
   cycles: OpsDispatchCycle[];

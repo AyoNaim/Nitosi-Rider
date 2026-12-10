@@ -272,6 +272,27 @@ export function LiveDispatchMapTab({
         </div>
       )}
 
+      {overview.realtimeDiagnostics &&
+        (!overview.realtimeDiagnostics.supabaseClientTokenConfigured ||
+          !overview.realtimeDiagnostics.supabaseBroadcastConfigured) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#F5F2EA] border border-[#B86B49]/35 rounded-lg px-4 py-2.5 text-xs text-[#45443F]">
+            <span>
+              <strong className="text-[#22221F]">Realtime Push Fallback (Polling Mode 6s)</strong> · Mobile rider push
+              channels fall back to polling because{' '}
+              <span className="font-mono">
+                {Array.from(
+                  new Set([
+                    ...overview.realtimeDiagnostics.missingClientTokenVars,
+                    ...overview.realtimeDiagnostics.missingBroadcastVars,
+                  ]),
+                ).join(', ')}
+              </span>{' '}
+              not set on this server.
+            </span>
+            <span className="font-mono text-[#8F4C30] font-semibold">POLLING FALLBACK</span>
+          </div>
+        )}
+
       {/* Active Emergency SOS Command Surface */}
       {activeEmergencies.length > 0 && (
         <section className="space-y-3" aria-label="Active emergency incidents">
@@ -359,6 +380,11 @@ export function LiveDispatchMapTab({
           <p className="text-[11px] font-mono text-[#6E6C65] mt-0.5">
             {onlineRiders.length} online · {overview.dispatchConfig?.maxRadiusKm ?? 10} km radius
           </p>
+          {onlineRiders.length > eligibleRiders.length && (
+            <p className="text-[11px] font-medium text-[#B8332A] mt-1">
+              {onlineRiders.length - eligibleRiders.length} online rider(s) ineligible — check telemetry
+            </p>
+          )}
         </div>
         <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-4">
           <p className="text-xs text-[#45443F]">Active Dispatch Cycles</p>

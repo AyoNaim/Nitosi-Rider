@@ -5,7 +5,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { getDb } from '../db/client';
 import { loadAuthUserById, verifyAuthToken } from '../middleware/auth';
 import { emitStructuredLog } from '../middleware/requestLogger';
-import type { AuthUser } from '../../shared/types';
+import type { AuthUser, RealtimeServerDiagnostics } from '../../shared/types';
 
 export type RealtimeChannel =
   | `rider:${string}`
@@ -26,6 +26,29 @@ export interface RiderRealtimeTokenResponse {
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   accessToken?: string;
+}
+
+export function getRealtimeServerDiagnostics(): RealtimeServerDiagnostics {
+  const supabaseUrl = process.env.SUPABASE_URL?.trim();
+  const supabaseAnonKey = process.env.SUPABASE_ANON_KEY?.trim();
+  const supabaseJwtSecret = process.env.SUPABASE_JWT_SECRET?.trim();
+  const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  const missingClientTokenVars: string[] = [];
+  if (!supabaseUrl) missingClientTokenVars.push('SUPABASE_URL');
+  if (!supabaseAnonKey) missingClientTokenVars.push('SUPABASE_ANON_KEY');
+  if (!supabaseJwtSecret) missingClientTokenVars.push('SUPABASE_JWT_SECRET');
+
+  const missingBroadcastVars: string[] = [];
+  if (!supabaseUrl) missingBroadcastVars.push('SUPABASE_URL');
+  if (!supabaseServiceRoleKey) missingBroadcastVars.push('SUPABASE_SERVICE_ROLE_KEY');
+
+  return {
+    supabaseBroadcastConfigured: missingBroadcastVars.length === 0,
+    supabaseClientTokenConfigured: missingClientTokenVars.length === 0,
+    missingBroadcastVars,
+    missingClientTokenVars,
+  };
 }
 
 /**

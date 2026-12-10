@@ -740,6 +740,54 @@ export async function reviewRiderVerification(
   return mapRiderProfileRow(updated);
 }
 
+export async function dispatchWaitingEscalatedOrdersForRider(
+  riderId: string,
+  riderIsDemo: boolean,
+  triggerReason: 'rider_online' | 'gps_recovery' = 'rider_online',
+): Promise<string[]> {
+  const db = getDb();
+  const waitingOrders = await db.query<{ order_id: string }>(
+    `SELECT dc.order_id
+     FROM dispatch_cycles dc
+     JOIN orders o ON o.id = dc.order_id
+     LEFT JOIN delivery_requests dr ON dr.order_id = o.id
+     WHERE dc.status = 'ESCALATED_TO_OPS'
+       AND o.fulfilment_method = 'DELIVERY'
+       AND o.payment_status = 'PAID'
+       AND o.status IN ('READY', 'READY_FOR_DISPATCH')
+       AND o.is_demo = $1
+       AND dc.updated_at >= NOW() - INTERVAL '24 hours'
+       AND (dr.id IS NULL OR dr.rider_id IS NULL)
+       AND NOT EXISTS (
+         SELECT 1 FROM delivery_offers df
+         WHERE df.dispatch_cycle_id = dc.id AND df.status = 'PENDING'
+       )
+     ORDER BY dc.started_at ASC
+     LIMIT 5`,
+    [riderIsDemo],
+  );
+
+  const dispatchedOrderIds: string[] = [];
+  if (waitingOrders.rows.length > 0) {
+    const { dispatchOrderWave } = await import('./dispatchService');
+    for (const row of waitingOrders.rows) {
+      try {
+        await dispatchOrderWave(row.order_id);
+        dispatchedOrderIds.push(row.order_id);
+      } catch (err) {
+        emitStructuredLog('warn', 'rider_waiting_order_dispatch_skipped', {
+          tag: '[DISPATCH]',
+          triggerReason,
+          riderId,
+          orderId: row.order_id,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+  return dispatchedOrderIds;
+}
+
 export async function setRiderOnline(
   riderId: string,
   input: {
@@ -830,41 +878,7 @@ export async function setRiderOnline(
 
   // If approved rider just came online available, check for waiting ESCALATED_TO_OPS orders
   if (nextAvailability === 'ONLINE') {
-    const riderIsDemo = toBool(rider.is_demo);
-    const waitingOrders = await db.query<{ order_id: string }>(
-      `SELECT dc.order_id
-       FROM dispatch_cycles dc
-       JOIN orders o ON o.id = dc.order_id
-       LEFT JOIN delivery_requests dr ON dr.order_id = o.id
-       WHERE dc.status = 'ESCALATED_TO_OPS'
-         AND o.fulfilment_method = 'DELIVERY'
-         AND o.payment_status = 'PAID'
-         AND o.status IN ('READY', 'READY_FOR_DISPATCH')
-         AND o.is_demo = $1
-         AND dc.updated_at >= NOW() - INTERVAL '24 hours'
-         AND (dr.id IS NULL OR dr.rider_id IS NULL)
-         AND NOT EXISTS (
-           SELECT 1 FROM delivery_offers df
-           WHERE df.dispatch_cycle_id = dc.id AND df.status = 'PENDING'
-         )
-       ORDER BY dc.started_at ASC
-       LIMIT 3`,
-      [riderIsDemo],
-    );
-
-    if (waitingOrders.rows.length > 0) {
-      const { dispatchOrderWave } = await import('./dispatchService');
-      for (const row of waitingOrders.rows) {
-        await dispatchOrderWave(row.order_id).catch((err) => {
-          emitStructuredLog('warn', 'rider_online_waiting_order_dispatch_skipped', {
-            tag: '[DISPATCH]',
-            riderId,
-            orderId: row.order_id,
-            reason: err instanceof Error ? err.message : String(err),
-          });
-        });
-      }
-    }
+    await dispatchWaitingEscalatedOrdersForRider(riderId, toBool(rider.is_demo), 'rider_online');
   }
 
   const updated = (await db.queryOne(

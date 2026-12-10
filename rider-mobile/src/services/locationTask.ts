@@ -30,6 +30,7 @@ TaskManager.defineTask(RIDER_BACKGROUND_LOCATION_TASK, async ({ data, error }) =
   const latest = locations[locations.length - 1];
   const { latitude, longitude, accuracy, heading, speed } = latest.coords;
 
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
   if (latitude === 0 && longitude === 0) return;
   if (accuracy !== null && accuracy > MAX_ACCEPTABLE_ACCURACY_METERS) return;
 
@@ -42,6 +43,12 @@ TaskManager.defineTask(RIDER_BACKGROUND_LOCATION_TASK, async ({ data, error }) =
 
   lastUploadedCoords = { lat: latitude, lng: longitude, atMs: nowMs };
 
+  // Stationary Android FusedLocation background callbacks may attach cached fix timestamps >2m old;
+  // clamp stale fix timestamps to nowMs for a live stationary check-in so backend does not reject 422.
+  const fixAgeMs =
+    typeof latest.timestamp === 'number' && Number.isFinite(latest.timestamp) ? nowMs - latest.timestamp : 0;
+  const effectiveRecordedMs = fixAgeMs >= -30_000 && fixAgeMs <= 60_000 ? latest.timestamp! : nowMs;
+
   await riderApi
     .sendLocation({
       latitude,
@@ -49,7 +56,7 @@ TaskManager.defineTask(RIDER_BACKGROUND_LOCATION_TASK, async ({ data, error }) =
       accuracyMeters: accuracy ?? 15,
       headingDegrees: heading !== null && heading >= 0 ? heading : null,
       speedMps: speed !== null && speed >= 0 ? speed : null,
-      recordedAt: new Date(latest.timestamp || nowMs).toISOString(),
+      recordedAt: new Date(effectiveRecordedMs).toISOString(),
     })
     .catch(() => {
       // Network interruptions are handled cleanly on the next GPS interval
@@ -79,11 +86,11 @@ export async function syncBackgroundLocationTracking(
     await Location.stopLocationUpdatesAsync(RIDER_BACKGROUND_LOCATION_TASK).catch(() => {});
   }
 
-  // Adaptive GPS frequency: 4s/10m during active delivery, 15s/25m when idle online
+  // Adaptive GPS frequency: 4s/10m during active delivery, 45s/0m when idle online so stationary riders stay fresh
   await Location.startLocationUpdatesAsync(RIDER_BACKGROUND_LOCATION_TASK, {
     accuracy: mode === 'ACTIVE_DELIVERY' ? Location.Accuracy.BestForNavigation : Location.Accuracy.Balanced,
-    timeInterval: mode === 'ACTIVE_DELIVERY' ? 4000 : 15000,
-    distanceInterval: mode === 'ACTIVE_DELIVERY' ? 10 : 25,
+    timeInterval: mode === 'ACTIVE_DELIVERY' ? 4000 : 45000,
+    distanceInterval: mode === 'ACTIVE_DELIVERY' ? 10 : 0,
     pausesUpdatesAutomatically: false,
     foregroundService: {
       notificationTitle: mode === 'ACTIVE_DELIVERY' ? 'Nítòsí Active Delivery' : 'Nítòsí Rider Online',

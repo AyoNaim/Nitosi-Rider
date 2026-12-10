@@ -43,6 +43,14 @@ export default function App() {
   const [networkConnected, setNetworkConnected] = useState(true);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [gpsAvailable, setGpsAvailable] = useState(true);
+  const [gpsWarning, setGpsWarning] = useState<string | null>(null);
+  const [lastGpsSyncAt, setLastGpsSyncAt] = useState<string | null>(null);
+  const [syncedGpsCoords, setSyncedGpsCoords] = useState<{
+    latitude: number;
+    longitude: number;
+    accuracy: number;
+  } | null>(null);
+  const [syncingGps, setSyncingGps] = useState(false);
   const [queuedActionCount, setQueuedActionCount] = useState(0);
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
   const realtimeRef = useRef<RiderRealtimeClient | null>(null);
@@ -52,6 +60,10 @@ export default function App() {
   const lastOtaCheckRef = useRef(0);
   const activeDeliveryRef = useRef<ActiveDelivery | null>(null);
   activeDeliveryRef.current = activeDelivery;
+  const riderRef = useRef<RiderProfile | null>(null);
+  riderRef.current = rider;
+  const minimizedOfferIdsRef = useRef<Set<string>>(new Set());
+  const gpsHeartbeatInFlightRef = useRef(false);
 
   const checkForOtaUpdate = useCallback(async (force = false) => {
     if (__DEV__ || !Updates.isEnabled) return;
@@ -111,8 +123,19 @@ export default function App() {
       setQueuedActionCount(await getOfflineQueueCount());
 
       if (me.pendingOffers.length > 0 && !me.activeDelivery) {
-        setActiveOfferModal(me.pendingOffers[0]);
+        const currentIds = new Set(me.pendingOffers.map((o) => o.id));
+        for (const id of Array.from(minimizedOfferIdsRef.current)) {
+          if (!currentIds.has(id)) minimizedOfferIdsRef.current.delete(id);
+        }
+        const firstUnminimized = me.pendingOffers.find((o) => !minimizedOfferIdsRef.current.has(o.id));
+        setActiveOfferModal((prev) => {
+          if (prev && currentIds.has(prev.id)) {
+            return me.pendingOffers.find((o) => o.id === prev.id) ?? prev;
+          }
+          return firstUnminimized ?? null;
+        });
       } else if (me.activeDelivery || me.pendingOffers.length === 0) {
+        minimizedOfferIdsRef.current.clear();
         setActiveOfferModal(null);
       }
 
@@ -234,18 +257,152 @@ export default function App() {
     return () => unsub();
   }, [refreshWorkspace]);
 
+  const pushLiveGpsHeartbeat = useCallback(
+    async (reason: 'mount' | 'resume' | 'interval' | 'manual'): Promise<boolean> => {
+      const currentRider = riderRef.current;
+      if (
+        !currentRider ||
+        currentRider.verificationStatus !== 'APPROVED' ||
+        (currentRider.availabilityStatus !== 'ONLINE' && currentRider.availabilityStatus !== 'ON_DELIVERY')
+      ) {
+        return false;
+      }
+      if (gpsHeartbeatInFlightRef.current) return false;
+      gpsHeartbeatInFlightRef.current = true;
+      if (reason === 'manual') setSyncingGps(true);
+
+      try {
+        const fg = await Location.getForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
+        if (fg.status !== 'granted') {
+          setGpsWarning('Location permission required so dispatch can match orders.');
+          return false;
+        }
+        const servicesOn = await Location.hasServicesEnabledAsync().catch(() => true);
+        setGpsAvailable(Boolean(servicesOn));
+        if (!servicesOn) {
+          setGpsWarning('Turn on device Location (GPS) to remain eligible for offers.');
+          return false;
+        }
+
+        let pos = await Location.getCurrentPositionAsync({
+          accuracy: reason === 'manual' ? Location.Accuracy.High : Location.Accuracy.Balanced,
+        }).catch(() => null);
+
+        const isInvalidOrOld =
+          !pos ||
+          (pos.coords.latitude === 0 && pos.coords.longitude === 0) ||
+          (pos.coords.accuracy ?? 999) > 150 ||
+          (typeof pos.timestamp === 'number' && Date.now() - pos.timestamp > 45_000);
+
+        if (isInvalidOrOld && reason !== 'manual') {
+          const highPos = await Location.getCurrentPositionAsync({
+            accuracy: Location.Accuracy.High,
+          }).catch(() => null);
+          if (highPos && !(highPos.coords.latitude === 0 && highPos.coords.longitude === 0)) {
+            pos = highPos;
+          }
+        }
+
+        if (!pos || (pos.coords.latitude === 0 && pos.coords.longitude === 0)) {
+          setGpsWarning('Waiting for a valid GPS fix — move near an open area and tap Refresh GPS.');
+          return false;
+        }
+
+        const acc = pos.coords.accuracy ?? 18;
+        setSyncedGpsCoords({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: acc,
+        });
+
+        if (acc > 150) {
+          setGpsWarning(
+            `GPS accuracy is weak (±${Math.round(acc)}m, max 150m). Move near a window or outdoors and tap Refresh GPS.`,
+          );
+          return false;
+        }
+
+        const nowMs = Date.now();
+        const fixAgeMs =
+          typeof pos.timestamp === 'number' && Number.isFinite(pos.timestamp) ? nowMs - pos.timestamp : 0;
+        const effectiveRecordedAt = new Date(
+          fixAgeMs >= -30_000 && fixAgeMs <= 60_000 ? pos.timestamp : nowMs,
+        ).toISOString();
+
+        await riderApi.sendLocation({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracyMeters: acc,
+          headingDegrees: pos.coords.heading !== null && pos.coords.heading >= 0 ? pos.coords.heading : null,
+          speedMps: pos.coords.speed !== null && pos.coords.speed >= 0 ? pos.coords.speed : null,
+          recordedAt: effectiveRecordedAt,
+          activeDeliveryId: activeDeliveryRef.current?.deliveryId ?? null,
+        });
+
+        setGpsWarning(null);
+        setLastGpsSyncAt(new Date().toISOString());
+        return true;
+      } catch (err) {
+        if (err instanceof ApiRequestError && err.status === 409) {
+          refreshWorkspace().catch(() => {});
+          return false;
+        }
+        setGpsWarning(err instanceof Error ? err.message : 'Unable to sync GPS position with dispatch.');
+        return false;
+      } finally {
+        gpsHeartbeatInFlightRef.current = false;
+        if (reason === 'manual') setSyncingGps(false);
+      }
+    },
+    [refreshWorkspace],
+  );
+
   // Foreground resume check
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         checkLocationPermissions().catch(() => {});
         realtimeRef.current?.reconnectIfNeeded();
-        refreshWorkspace().catch(() => {});
+        pushLiveGpsHeartbeat('resume')
+          .then(() => refreshWorkspace())
+          .catch(() => refreshWorkspace().catch(() => {}));
         checkForOtaUpdate(false).catch(() => {});
       }
     });
     return () => sub.remove();
-  }, [checkForOtaUpdate, checkLocationPermissions, refreshWorkspace]);
+  }, [checkForOtaUpdate, checkLocationPermissions, pushLiveGpsHeartbeat, refreshWorkspace]);
+
+  // Immediate + 45s foreground stationary GPS heartbeat across all screens while ONLINE or ON_DELIVERY
+  useEffect(() => {
+    if (
+      !rider ||
+      rider.verificationStatus !== 'APPROVED' ||
+      (rider.availabilityStatus !== 'ONLINE' && rider.availabilityStatus !== 'ON_DELIVERY') ||
+      !permissionsReady
+    ) {
+      return;
+    }
+
+    pushLiveGpsHeartbeat('mount')
+      .then((sent) => {
+        if (sent) {
+          refreshWorkspace().catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    const timer = setInterval(() => {
+      pushLiveGpsHeartbeat('interval')
+        .then((sent) => {
+          if (sent) {
+            refreshWorkspace().catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 45_000);
+
+    return () => clearInterval(timer);
+  }, [rider?.id, rider?.verificationStatus, rider?.availabilityStatus, permissionsReady, pushLiveGpsHeartbeat, refreshWorkspace]);
 
   // Private Realtime WebSocket subscription for approved riders
   useEffect(() => {
@@ -413,7 +570,15 @@ export default function App() {
                   realtimeConnected={realtimeConnected}
                   queuedActionCount={queuedActionCount}
                   gpsAvailable={gpsAvailable}
+                  gpsWarning={gpsWarning}
+                  lastGpsSyncAt={lastGpsSyncAt}
+                  syncedGpsCoords={syncedGpsCoords}
+                  syncingGps={syncingGps}
                   onRefresh={refreshWorkspace}
+                  onSyncGpsAndJobs={async () => {
+                    await pushLiveGpsHeartbeat('manual');
+                    await refreshWorkspace();
+                  }}
                   onOpenOffer={(offer) => setActiveOfferModal(offer)}
                   onOpenSos={() => setSosOpen(true)}
                   onOpenHistory={() => setSubScreen('HISTORY')}
@@ -424,12 +589,23 @@ export default function App() {
               <OfferModal
                 offer={activeOfferModal}
                 clockOffsetMs={serverClockOffsetMs}
-                onDismiss={() => setActiveOfferModal(null)}
+                onDismiss={() => {
+                  if (activeOfferModal) {
+                    minimizedOfferIdsRef.current.add(activeOfferModal.id);
+                  }
+                  setActiveOfferModal(null);
+                }}
                 onAccepted={async () => {
+                  if (activeOfferModal) {
+                    minimizedOfferIdsRef.current.delete(activeOfferModal.id);
+                  }
                   setActiveOfferModal(null);
                   await refreshWorkspace();
                 }}
                 onDeclined={async () => {
+                  if (activeOfferModal) {
+                    minimizedOfferIdsRef.current.delete(activeOfferModal.id);
+                  }
                   setActiveOfferModal(null);
                   await refreshWorkspace();
                 }}

@@ -21,18 +21,26 @@ interface OfferModalProps {
   onDeclined: () => Promise<void>;
 }
 
+function computeRemainingSeconds(expiresAt?: string | null, clockOffsetMs = 0): number {
+  if (!expiresAt) return 0;
+  const expiresMs = Date.parse(expiresAt);
+  if (Number.isNaN(expiresMs)) return 0;
+  const alignedNowMs = Date.now() + clockOffsetMs;
+  return Math.max(0, Math.ceil((expiresMs - alignedNowMs) / 1000));
+}
+
 export function OfferModal({ offer, clockOffsetMs = 0, onDismiss, onAccepted, onDeclined }: OfferModalProps) {
   const notify = useNotify();
-  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(() =>
+    computeRemainingSeconds(offer?.expiresAt, clockOffsetMs),
+  );
   const [submitting, setSubmitting] = useState<'accept' | 'decline' | null>(null);
 
   useEffect(() => {
     if (!offer) return;
     notify.dismissByKey('offer-outcome');
     const updateRemaining = () => {
-      const alignedNowMs = Date.now() + clockOffsetMs;
-      const diffSec = Math.max(0, Math.ceil((Date.parse(offer.expiresAt) - alignedNowMs) / 1000));
-      setSecondsLeft(diffSec);
+      setSecondsLeft(computeRemainingSeconds(offer.expiresAt, clockOffsetMs));
     };
     updateRemaining();
     const id = setInterval(updateRemaining, 500);

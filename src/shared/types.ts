@@ -264,6 +264,13 @@ export interface DispatchRuntimeConfigSummary {
   testingModeActive: boolean;
 }
 
+export interface RealtimeServerDiagnostics {
+  supabaseBroadcastConfigured: boolean;
+  supabaseClientTokenConfigured: boolean;
+  missingBroadcastVars: string[];
+  missingClientTokenVars: string[];
+}
+
 export interface DispatchCycleRecord {
   id: string;
   orderId: string;
