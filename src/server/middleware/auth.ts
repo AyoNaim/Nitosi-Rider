@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getRequiredSessionSecret } from '../config/env';
-import { getDb, toBool } from '../db/client';
+import { getDb, toBool, type DbExecutor } from '../db/client';
 import type { AuthUser, UserRole } from '../../shared/types';
 import { ConflictError, ForbiddenError, UnauthorizedError } from './errorHandler';
 import { emitStructuredLog } from './requestLogger';
@@ -44,7 +44,11 @@ export interface TokenPayload {
   exp: number;
 }
 
-export async function signAuthToken(userId: string, role: UserRole): Promise<string> {
+export async function signAuthToken(
+  userId: string,
+  role: UserRole,
+  executor?: DbExecutor,
+): Promise<string> {
   const secret = getRequiredSessionSecret();
   const sid = crypto.randomUUID();
   const nowMs = Date.now();
@@ -52,7 +56,7 @@ export async function signAuthToken(userId: string, role: UserRole): Promise<str
   const createdAt = new Date(nowMs).toISOString();
   const expiresAt = new Date(expMs).toISOString();
 
-  const db = getDb();
+  const db = executor ?? getDb();
   await db.execute(
     `INSERT INTO user_sessions (id, user_id, role, expires_at, revoked_at, created_at)
      VALUES ($1, $2, $3, $4, NULL, $5)`,
@@ -282,8 +286,8 @@ function isSafeCookieMutationRequest(req: Request): boolean {
   return Boolean(originHeader && hostHeader);
 }
 
-export async function loadAuthUserById(userId: string): Promise<AuthUser | null> {
-  const db = getDb();
+export async function loadAuthUserById(userId: string, executor?: DbExecutor): Promise<AuthUser | null> {
+  const db = executor ?? getDb();
   const row = await db.queryOne<{
     id: string;
     email: string | null;

@@ -20,6 +20,15 @@ import { logGoogleOAuthStartupDiagnostics } from './services/googleAuthService';
 import { createApiApp } from './app';
 
 type ApiApp = ReturnType<typeof createApiApp>;
+<<<<<<< HEAD
+=======
+
+export const config = {
+  api: {
+    bodyParser: false,
+  },
+};
+>>>>>>> 0940e18 (fix: rider submit application error)
 type ServerlessStage =
   | 'env_validation'
   | 'migrations'

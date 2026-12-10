@@ -11,7 +11,7 @@ import {
   getRequiredSessionSecret,
   isServerlessRuntime,
 } from '../config/env';
-import { getDb, withTransaction } from '../db/client';
+import { getDb, withTransaction, type DbExecutor } from '../db/client';
 import { asyncHandler } from '../middleware/errorHandler';
 import { emitStructuredLog } from '../middleware/requestLogger';
 import { loadAuthUserById, signAuthToken } from '../middleware/auth';
@@ -137,11 +137,12 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
   passwordHash: string;
   defaultArea: string;
   residentialAddress: string;
+  txExecutor?: DbExecutor;
 }): Promise<{ user: AuthUser; token: string; linkedExisting: boolean }> {
   const normalizedEmail = params.email.trim().toLowerCase();
   const nowIso = new Date().toISOString();
 
-  const { userId, linkedExisting } = await withTransaction(async (tx) => {
+  const runWithTx = async (tx: DbExecutor) => {
     const existing = await tx.queryOne<{
       id: string;
       role: string;
@@ -166,7 +167,9 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
       if (existingRider) {
         throw new Error('CONFLICT:A rider profile already exists for this email address.');
       }
-      return { userId: existing.id, linkedExisting: true };
+      throw new Error(
+        'CONFLICT:An account with this email address already exists. Sign in with your existing password or Google account.',
+      );
     }
 
     const newId = crypto.randomUUID();
@@ -186,10 +189,14 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
         nowIso,
       ],
     );
-    return { userId: newId, linkedExisting: false };
-  });
 
-  const user = (await loadAuthUserById(userId))!;
-  const token = await signAuthToken(user.id, user.role);
-  return { user, token, linkedExisting };
+    const user = (await loadAuthUserById(newId, tx))!;
+    const token = await signAuthToken(user.id, user.role, tx);
+    return { user, token, linkedExisting: false };
+  };
+
+  if (params.txExecutor) {
+    return runWithTx(params.txExecutor);
+  }
+  return withTransaction(runWithTx);
 }

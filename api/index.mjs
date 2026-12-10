@@ -215,17 +215,150 @@ function isDatabaseConnectivityError(err, depth = 0) {
   const msg = String(e.message || "").toLowerCase();
   return msg.includes("connection terminated") || msg.includes("timeout exceeded when trying to connect") || msg.includes("connect econnrefused") || msg.includes("connect enetunreach") || msg.includes("getaddrinfo") || msg.includes("the database system is starting up") || msg.includes("maxclientsinsessionmode") || msg.includes("remaining connection slots are reserved") || msg.includes("too many clients already") || msg.includes("self-signed certificate");
 }
-function logObservedError(context, err, requestId) {
+function extractPgErrorDetails(err, depth = 0) {
+  if (!err || typeof err !== "object" || depth > 4) return {};
+  const e = err;
+  if (typeof e.code === "string" && e.code.trim()) {
+    return {
+      code: e.code.trim(),
+      constraint: typeof e.constraint === "string" ? e.constraint : void 0,
+      table: typeof e.table === "string" ? e.table : void 0,
+      column: typeof e.column === "string" ? e.column : void 0
+    };
+  }
+  if (Array.isArray(e.errors)) {
+    for (const inner of e.errors) {
+      const found = extractPgErrorDetails(inner, depth + 1);
+      if (found.code) return found;
+    }
+  }
+  if (e.cause) {
+    const found = extractPgErrorDetails(e.cause, depth + 1);
+    if (found.code) return found;
+  }
+  if (e.causeErr) {
+    const found = extractPgErrorDetails(e.causeErr, depth + 1);
+    if (found.code) return found;
+  }
+  return {};
+}
+function classifyBodyParserError(err, routePath) {
+  if (!err || typeof err !== "object") return null;
+  const e = err;
+  const type = typeof e.type === "string" ? e.type : "";
+  const rawStatus = typeof e.statusCode === "number" ? e.statusCode : typeof e.status === "number" ? e.status : void 0;
+  const isVerificationUpload = routePath.includes("vehicle-photo") || routePath.includes("verification");
+  if (type === "entity.too.large" || rawStatus === 413 || e.name === "PayloadTooLargeError") {
+    return {
+      statusCode: 413,
+      code: isVerificationUpload ? "FILE_TOO_LARGE" : "PAYLOAD_TOO_LARGE",
+      message: isVerificationUpload ? "Photograph exceeds the maximum allowed upload limit. Please compress or choose a smaller image." : "Request payload exceeds the maximum allowed size."
+    };
+  }
+  if (type === "entity.parse.failed" || err instanceof SyntaxError && "body" in e) {
+    return {
+      statusCode: 400,
+      code: "INVALID_JSON",
+      message: "Malformed JSON in request body."
+    };
+  }
+  if (type === "request.aborted") {
+    return {
+      statusCode: 400,
+      code: "REQUEST_ABORTED",
+      message: "The upload or request was interrupted before completion. Please try again."
+    };
+  }
+  if (type === "encoding.unsupported" || type === "charset.unsupported" || rawStatus === 415) {
+    return {
+      statusCode: 415,
+      code: "UNSUPPORTED_MEDIA_TYPE",
+      message: "Unsupported request content encoding."
+    };
+  }
+  if (typeof rawStatus === "number" && rawStatus >= 400 && rawStatus < 500) {
+    return {
+      statusCode: rawStatus,
+      code: "BAD_REQUEST",
+      message: "The request could not be processed. Check your input and try again."
+    };
+  }
+  return null;
+}
+function classifyPostgresError(pg) {
+  switch (pg.code) {
+    case "23505": {
+      const mentionsEmail = Boolean(pg.constraint && pg.constraint.toLowerCase().includes("email"));
+      return {
+        statusCode: 409,
+        code: "CONFLICT",
+        message: mentionsEmail ? "An account with this email address already exists." : "A record with this identifier or email already exists."
+      };
+    }
+    case "23502":
+      return {
+        statusCode: 400,
+        code: "DATABASE_CONSTRAINT_ERROR",
+        message: "A required application field is missing. Check your details and try again."
+      };
+    case "23503":
+      return {
+        statusCode: 409,
+        code: "DATABASE_REFERENCE_ERROR",
+        message: "Referenced account or verification record could not be linked."
+      };
+    case "23514":
+    case "22P02":
+    case "22001":
+    case "22003":
+      return {
+        statusCode: 400,
+        code: "DATABASE_CONSTRAINT_ERROR",
+        message: "Submitted application details did not match accepted field formats or limits."
+      };
+    case "42703":
+    case "42P01":
+    case "42883":
+      return {
+        statusCode: 503,
+        code: "SCHEMA_NOT_READY",
+        message: "Service database schema is updating. Please try again shortly."
+      };
+    case "40001":
+    case "40P01":
+      return {
+        statusCode: 409,
+        code: "CONCURRENT_MODIFICATION",
+        message: "Another update occurred simultaneously. Please retry your submission."
+      };
+    default:
+      return null;
+  }
+}
+function logObservedError(context, err, requestId, meta) {
+  const pg = extractPgErrorDetails(err);
+  const stage = meta?.failureStage ?? (err && typeof err === "object" && "failureStage" in err && typeof err.failureStage === "string" ? err.failureStage : void 0);
   emitStructuredLog("error", "observed_error", {
     requestId,
     context,
-    errorCategory: err instanceof AppError ? err.code : "UNHANDLED_ERROR",
+    ...stage ? { failureStage: stage } : {},
+    ...meta?.userId ? { userId: meta.userId } : {},
+    ...meta?.riderId ? { riderId: meta.riderId } : {},
+    errorCategory: meta?.errorCategory ?? (err instanceof AppError ? err.code : pg.code ? `PG_${pg.code}` : "UNHANDLED_ERROR"),
+    ...pg.code ? { dbCode: pg.code } : {},
+    ...pg.constraint ? { constraint: pg.constraint } : {},
+    ...pg.table ? { table: pg.table } : {},
+    ...pg.column ? { column: pg.column } : {},
+    ...meta?.durationMs !== void 0 ? { durationMs: meta.durationMs } : {},
     message: err instanceof Error ? err.message : String(err),
     stack: process.env.NODE_ENV !== "production" && err instanceof Error ? err.stack : void 0
   });
 }
 function errorHandler(err, req, res, _next) {
   const requestId = getRequestId(req);
+  const routePath = `${req.baseUrl || ""}${req.path || ""}` || req.originalUrl || "";
+  const failureStage = typeof res.locals?.failureStage === "string" ? res.locals.failureStage : void 0;
+  const userId = req.authUser?.id;
   if (err instanceof ZodError) {
     res.locals.errorCode = "VALIDATION_ERROR";
     res.status(400).json({
@@ -240,8 +373,12 @@ function errorHandler(err, req, res, _next) {
   }
   if (err instanceof AppError) {
     res.locals.errorCode = err.code;
-    if (err.statusCode >= 500) {
-      logObservedError(`${req.method} ${req.path}`, err, requestId);
+    if (err.statusCode >= 500 || failureStage) {
+      logObservedError(`${req.method} ${routePath}`, err, requestId, {
+        failureStage,
+        userId,
+        errorCategory: err.code
+      });
     }
     res.status(err.statusCode).json({
       error: {
@@ -252,9 +389,30 @@ function errorHandler(err, req, res, _next) {
     });
     return;
   }
+  const bodyErr = classifyBodyParserError(err, routePath);
+  if (bodyErr) {
+    res.locals.errorCode = bodyErr.code;
+    logObservedError(`${req.method} ${routePath}`, err, requestId, {
+      failureStage: failureStage ?? "request_body_parse",
+      userId,
+      errorCategory: bodyErr.code
+    });
+    res.status(bodyErr.statusCode).json({
+      error: {
+        code: bodyErr.code,
+        message: bodyErr.message,
+        requestId
+      }
+    });
+    return;
+  }
   if (isDatabaseConnectivityError(err)) {
     res.locals.errorCode = "DATABASE_UNAVAILABLE";
-    logObservedError(`${req.method} ${req.path}`, err, requestId);
+    logObservedError(`${req.method} ${routePath}`, err, requestId, {
+      failureStage: failureStage ?? "database_connection",
+      userId,
+      errorCategory: "DATABASE_UNAVAILABLE"
+    });
     res.status(503).json({
       error: {
         code: "DATABASE_UNAVAILABLE",
@@ -264,19 +422,30 @@ function errorHandler(err, req, res, _next) {
     });
     return;
   }
-  if (err && typeof err === "object" && err.code === "23505") {
-    res.locals.errorCode = "CONFLICT";
-    res.status(409).json({
+  const pg = extractPgErrorDetails(err);
+  const classifiedPg = classifyPostgresError(pg);
+  if (classifiedPg) {
+    res.locals.errorCode = classifiedPg.code;
+    logObservedError(`${req.method} ${routePath}`, err, requestId, {
+      failureStage: failureStage ?? "database_query",
+      userId,
+      errorCategory: classifiedPg.code
+    });
+    res.status(classifiedPg.statusCode).json({
       error: {
-        code: "CONFLICT",
-        message: "A record with this identifier or email already exists.",
+        code: classifiedPg.code,
+        message: classifiedPg.message,
         requestId
       }
     });
     return;
   }
   res.locals.errorCode = "INTERNAL_ERROR";
-  logObservedError(`${req.method} ${req.path}`, err, requestId);
+  logObservedError(`${req.method} ${routePath}`, err, requestId, {
+    failureStage,
+    userId,
+    errorCategory: "INTERNAL_ERROR"
+  });
   res.status(500).json({
     error: {
       code: "INTERNAL_ERROR",
@@ -823,13 +992,13 @@ function wrapPoolClient(client) {
   return executor;
 }
 function createPgPoolExecutor(connectionString) {
-  const config = getDatabaseConnectionConfig(connectionString);
+  const config2 = getDatabaseConnectionConfig(connectionString);
   const pool = new Pool({
-    connectionString: config.connectionString,
-    ssl: config.ssl,
-    max: config.maxPoolSize,
-    idleTimeoutMillis: config.idleTimeoutMillis,
-    connectionTimeoutMillis: config.connectionTimeoutMillis,
+    connectionString: config2.connectionString,
+    ssl: config2.ssl,
+    max: config2.maxPoolSize,
+    idleTimeoutMillis: config2.idleTimeoutMillis,
+    connectionTimeoutMillis: config2.connectionTimeoutMillis,
     allowExitOnIdle: true
   });
   pool.on("error", (err) => {
@@ -2959,14 +3128,14 @@ function verifyPassword(password, storedHash) {
     return false;
   }
 }
-async function signAuthToken(userId, role) {
+async function signAuthToken(userId, role, executor) {
   const secret = getRequiredSessionSecret();
   const sid = crypto4.randomUUID();
   const nowMs = Date.now();
   const expMs = nowMs + SESSION_TTL_MS;
   const createdAt = new Date(nowMs).toISOString();
   const expiresAt = new Date(expMs).toISOString();
-  const db = getDb();
+  const db = executor ?? getDb();
   await db.execute(
     `INSERT INTO user_sessions (id, user_id, role, expires_at, revoked_at, created_at)
      VALUES ($1, $2, $3, $4, NULL, $5)`,
@@ -3141,8 +3310,8 @@ function isSafeCookieMutationRequest(req) {
   }
   return Boolean(originHeader && hostHeader);
 }
-async function loadAuthUserById(userId) {
-  const db = getDb();
+async function loadAuthUserById(userId, executor) {
+  const db = executor ?? getDb();
   const row = await db.queryOne(
     `SELECT u.id, u.email, u.full_name, u.phone, u.role, u.default_area, u.saved_address,
             u.notify_sms, u.notify_email, u.is_suspended, u.is_ussd_guest,
@@ -11191,7 +11360,7 @@ function mountBetterAuthBridge(app) {
 async function resolveOrLinkUserForRiderRegistration(params) {
   const normalizedEmail = params.email.trim().toLowerCase();
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const { userId, linkedExisting } = await withTransaction(async (tx) => {
+  const runWithTx = async (tx) => {
     const existing = await tx.queryOne("SELECT id, role, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1", [normalizedEmail]);
     if (existing) {
       if (existing.role === "MERCHANT_OWNER" || existing.role === "MERCHANT_STAFF" || existing.role === "ADMIN") {
@@ -11211,7 +11380,9 @@ async function resolveOrLinkUserForRiderRegistration(params) {
       if (existingRider) {
         throw new Error("CONFLICT:A rider profile already exists for this email address.");
       }
-      return { userId: existing.id, linkedExisting: true };
+      throw new Error(
+        "CONFLICT:An account with this email address already exists. Sign in with your existing password or Google account."
+      );
     }
     const newId = crypto19.randomUUID();
     await tx.execute(
@@ -11230,11 +11401,14 @@ async function resolveOrLinkUserForRiderRegistration(params) {
         nowIso
       ]
     );
-    return { userId: newId, linkedExisting: false };
-  });
-  const user = await loadAuthUserById(userId);
-  const token = await signAuthToken(user.id, user.role);
-  return { user, token, linkedExisting };
+    const user = await loadAuthUserById(newId, tx);
+    const token = await signAuthToken(user.id, user.role, tx);
+    return { user, token, linkedExisting: false };
+  };
+  if (params.txExecutor) {
+    return runWithTx(params.txExecutor);
+  }
+  return withTransaction(runWithTx);
 }
 
 // src/server/services/riderService.ts
@@ -11244,6 +11418,20 @@ init_stateMachines();
 function sanitizeFilename2(name) {
   const base = path2.basename(name || "motorcycle-photo.jpg");
   return base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "motorcycle-photo.jpg";
+}
+var PHOTO_UPLOAD_IDEMPOTENCY_TTL_MS = 10 * 60 * 1e3;
+var recentVehiclePhotoUploads = /* @__PURE__ */ new Map();
+function prunePhotoUploadCache(nowMs) {
+  for (const [key, entry] of recentVehiclePhotoUploads.entries()) {
+    if (entry.expiresAtMs <= nowMs) {
+      recentVehiclePhotoUploads.delete(key);
+    }
+  }
+  while (recentVehiclePhotoUploads.size > 500) {
+    const oldest = recentVehiclePhotoUploads.keys().next().value;
+    if (!oldest) break;
+    recentVehiclePhotoUploads.delete(oldest);
+  }
 }
 function mapRiderProfileRow(row, emailOverride) {
   return {
@@ -11303,6 +11491,7 @@ async function registerRiderAccount(input) {
   const vehicleModel = (input.vehicleModel || "Motorcycle").trim() || "Motorcycle";
   const emergencyContactName = (input.emergencyContactName || "").trim();
   const emergencyContactPhone = (input.emergencyContactPhone || "").trim();
+<<<<<<< HEAD
   let bridgeResult;
   try {
     bridgeResult = await resolveOrLinkUserForRiderRegistration({
@@ -11312,13 +11501,69 @@ async function registerRiderAccount(input) {
       passwordHash,
       defaultArea: operatingArea,
       residentialAddress
+=======
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const riderId = crypto20.randomUUID();
+  let txResult;
+  try {
+    txResult = await withTransaction(async (tx) => {
+      let bridgeResult;
+      try {
+        bridgeResult = await resolveOrLinkUserForRiderRegistration({
+          email: input.email,
+          fullName: input.fullName,
+          phone: input.phone,
+          passwordHash,
+          defaultArea: operatingArea,
+          residentialAddress,
+          txExecutor: tx
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("CONFLICT:")) {
+          throw new ConflictError(err.message.slice("CONFLICT:".length));
+        }
+        throw err;
+      }
+      await tx.execute(
+        `INSERT INTO rider_profiles (
+           id, user_id, full_name, phone, residential_address, operating_area,
+           vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
+           verification_status, availability_status, operational_state, location_permission_granted,
+           created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $11, $12)`,
+        [
+          riderId,
+          bridgeResult.user.id,
+          input.fullName,
+          input.phone,
+          residentialAddress,
+          operatingArea,
+          plateNumber,
+          vehicleModel,
+          emergencyContactName,
+          emergencyContactPhone,
+          nowIso,
+          nowIso
+        ]
+      );
+      const riderRow = await tx.queryOne(
+        `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+        [riderId]
+      );
+      return {
+        user: bridgeResult.user,
+        token: bridgeResult.token,
+        riderRow
+      };
+>>>>>>> 0940e18 (fix: rider submit application error)
     });
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("CONFLICT:")) {
-      throw new ConflictError(err.message.slice("CONFLICT:".length));
+    if (err && typeof err === "object") {
+      err.failureStage = "rider_registration";
     }
     throw err;
   }
+<<<<<<< HEAD
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const riderId = crypto20.randomUUID();
   const db = getDb();
@@ -11344,20 +11589,18 @@ async function registerRiderAccount(input) {
       nowIso
     ]
   );
+=======
+>>>>>>> 0940e18 (fix: rider submit application error)
   await createNotificationSafe({
-    userId: bridgeResult.user.id,
+    userId: txResult.user.id,
     title: "Rider Profile Created",
     message: "Upload a clear photograph of your motorcycle to submit for N\xEDt\xF2s\xED verification.",
     category: "SYSTEM"
   });
-  const riderRow = await db.queryOne(
-    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
-    [riderId]
-  );
   return {
-    user: bridgeResult.user,
-    token: bridgeResult.token,
-    rider: mapRiderProfileRow(riderRow)
+    user: txResult.user,
+    token: txResult.token,
+    rider: mapRiderProfileRow(txResult.riderRow)
   };
 }
 async function getRiderWorkspaceByUserId(userId) {
@@ -11433,6 +11676,26 @@ async function updateRiderProfile(riderId, userId, patch) {
   return mapRiderProfileRow(updated);
 }
 async function uploadRiderVehiclePhoto(params) {
+  const cleanIdempotencyKey = params.idempotencyKey?.trim();
+  const cacheKey = cleanIdempotencyKey ? `${params.riderId}:${cleanIdempotencyKey}` : null;
+  if (cacheKey) {
+    const nowMs = Date.now();
+    prunePhotoUploadCache(nowMs);
+    const cached = recentVehiclePhotoUploads.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      const existingDoc = await getDb().queryOne(
+        "SELECT * FROM rider_verification_documents WHERE id = $1 AND rider_id = $2 LIMIT 1",
+        [cached.docId, params.riderId]
+      );
+      if (existingDoc) {
+        return {
+          document: mapRiderDocRow(existingDoc),
+          reapprovalTriggered: cached.reapprovalTriggered
+        };
+      }
+      recentVehiclePhotoUploads.delete(cacheKey);
+    }
+  }
   const validated = validateVerificationImageBuffer({
     buffer: params.buffer,
     declaredMimeType: params.declaredMimeType
@@ -11441,44 +11704,59 @@ async function uploadRiderVehiclePhoto(params) {
   const storagePath = `private/riders/${params.riderId}/${validated.storageKey}`;
   const cleanName = sanitizeFilename2(params.originalFilename);
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const reapprovalTriggered = await withTransaction(async (tx) => {
-    const rider = await tx.queryOne("SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1", [
-      params.riderId
-    ]);
-    if (!rider) throw new NotFoundError("Rider profile not found.");
-    if (rider.verification_status === "SUSPENDED") {
-      throw new ForbiddenError("Suspended rider accounts cannot upload verification documents.");
-    }
-    if (rider.availability_status === "ON_DELIVERY") {
-      throw new ConflictError("Cannot replace vehicle ownership photograph during an active delivery.");
-    }
-    await tx.execute(
-      `INSERT INTO rider_verification_documents (
-         id, rider_id, document_type, original_filename, mime_type, size_bytes,
-         storage_path, verification_status, created_at
-       ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
-      [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso]
-    );
-    await tx.execute(
-      `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [storagePath, validated.mimeType, validated.sizeBytes, params.buffer, nowIso]
-    );
-    const wasApproved = rider.verification_status === "APPROVED";
-    if (wasApproved) {
+  let reapprovalTriggered;
+  try {
+    reapprovalTriggered = await withTransaction(async (tx) => {
+      const rider = await tx.queryOne("SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1", [
+        params.riderId
+      ]);
+      if (!rider) throw new NotFoundError("Rider profile not found.");
+      if (rider.verification_status === "SUSPENDED") {
+        throw new ForbiddenError("Suspended rider accounts cannot upload verification documents.");
+      }
+      if (rider.availability_status === "ON_DELIVERY") {
+        throw new ConflictError("Cannot replace vehicle ownership photograph during an active delivery.");
+      }
       await tx.execute(
-        `UPDATE rider_profiles
-         SET verification_status = 'PENDING_REVIEW',
-             availability_status = 'OFFLINE',
-             operational_state = 'OFFLINE',
-             updated_at = $1
-         WHERE id = $2`,
-        [nowIso, params.riderId]
+        `INSERT INTO rider_verification_documents (
+           id, rider_id, document_type, original_filename, mime_type, size_bytes,
+           storage_path, verification_status, created_at
+         ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
+        [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso]
       );
+      await tx.execute(
+        `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [storagePath, validated.mimeType, validated.sizeBytes, params.buffer, nowIso]
+      );
+      const wasApproved = rider.verification_status === "APPROVED";
+      if (wasApproved) {
+        await tx.execute(
+          `UPDATE rider_profiles
+           SET verification_status = 'PENDING_REVIEW',
+               availability_status = 'OFFLINE',
+               operational_state = 'OFFLINE',
+               updated_at = $1
+           WHERE id = $2`,
+          [nowIso, params.riderId]
+        );
+      }
+      return wasApproved;
+    });
+  } catch (err) {
+    if (err && typeof err === "object") {
+      err.failureStage = "vehicle_photo_upload";
     }
-    return wasApproved;
-  });
+    throw err;
+  }
   const docRow = await getDb().queryOne("SELECT * FROM rider_verification_documents WHERE id = $1", [docId]);
+  if (cacheKey) {
+    recentVehiclePhotoUploads.set(cacheKey, {
+      docId,
+      reapprovalTriggered,
+      expiresAtMs: Date.now() + PHOTO_UPLOAD_IDEMPOTENCY_TTL_MS
+    });
+  }
   return {
     document: mapRiderDocRow(docRow),
     reapprovalTriggered
@@ -11486,43 +11764,57 @@ async function uploadRiderVehiclePhoto(params) {
 }
 async function submitRiderVerification(riderId, userId) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  await withTransaction(async (tx) => {
-    const rider = await tx.queryOne("SELECT id, verification_status FROM rider_profiles WHERE id = $1 LIMIT 1", [riderId]);
-    if (!rider) throw new NotFoundError("Rider profile not found.");
-    if (rider.verification_status === "SUSPENDED") {
-      throw new ForbiddenError("Suspended rider accounts must contact operations.");
-    }
-    if (rider.verification_status === "APPROVED") {
-      throw new ConflictError("Your rider profile is already approved.");
-    }
-    const docsCount = await tx.queryOne(
-      `SELECT COUNT(*)::int AS c FROM rider_verification_documents
-       WHERE rider_id = $1 AND document_type = 'MOTORCYCLE_OWNERSHIP'`,
-      [riderId]
-    );
-    if (Number(docsCount?.c ?? 0) === 0) {
-      throw new AppError(
-        400,
-        "VEHICLE_PHOTO_REQUIRED",
-        "Upload photographic proof of motorcycle ownership before submitting for review."
+  let wasAlreadyPending = false;
+  try {
+    await withTransaction(async (tx) => {
+      const rider = await tx.queryOne("SELECT id, verification_status FROM rider_profiles WHERE id = $1 LIMIT 1", [riderId]);
+      if (!rider) throw new NotFoundError("Rider profile not found.");
+      if (rider.verification_status === "SUSPENDED") {
+        throw new ForbiddenError("Suspended rider accounts must contact operations.");
+      }
+      if (rider.verification_status === "APPROVED") {
+        throw new ConflictError("Your rider profile is already approved.");
+      }
+      const docsCount = await tx.queryOne(
+        `SELECT COUNT(*)::int AS c FROM rider_verification_documents
+         WHERE rider_id = $1 AND document_type = 'MOTORCYCLE_OWNERSHIP'`,
+        [riderId]
       );
+      if (Number(docsCount?.c ?? 0) === 0) {
+        throw new AppError(
+          400,
+          "VEHICLE_PHOTO_REQUIRED",
+          "Upload photographic proof of motorcycle ownership before submitting for review."
+        );
+      }
+      if (rider.verification_status === "PENDING_REVIEW") {
+        wasAlreadyPending = true;
+        return;
+      }
+      await tx.execute(
+        `UPDATE rider_profiles
+         SET verification_status = 'PENDING_REVIEW',
+             rejection_reason = NULL,
+             updated_at = $1
+         WHERE id = $2`,
+        [nowIso, riderId]
+      );
+    });
+  } catch (err) {
+    if (err && typeof err === "object") {
+      err.failureStage = "verification_submission";
     }
-    await tx.execute(
-      `UPDATE rider_profiles
-       SET verification_status = 'PENDING_REVIEW',
-           rejection_reason = NULL,
-           updated_at = $1
-       WHERE id = $2`,
-      [nowIso, riderId]
-    );
-  });
-  await createNotificationSafe({
-    userId,
-    title: "Verification Submitted",
-    message: "Your motorcycle ownership document is queued for N\xEDt\xF2s\xED operations review.",
-    category: "SYSTEM"
-  });
-  publishRealtimeEvent("ops:dispatch", "rider:verification_submitted", { riderId });
+    throw err;
+  }
+  if (!wasAlreadyPending) {
+    await createNotificationSafe({
+      userId,
+      title: "Verification Submitted",
+      message: "Your motorcycle ownership document is queued for N\xEDt\xF2s\xED operations review.",
+      category: "SYSTEM"
+    });
+    publishRealtimeEvent("ops:dispatch", "rider:verification_submitted", { riderId });
+  }
   const updated = await getDb().queryOne(
     `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
     [riderId]
@@ -15382,6 +15674,7 @@ riderRouter.post(
   "/register",
   riderAuthLimiter,
   asyncHandler(async (req, res) => {
+    res.locals.failureStage = "rider_registration";
     rejectIfAuthenticated(req, "register a new delivery rider account");
     const input = registerRiderSchema.parse(req.body);
     const result = await registerRiderAccount({
@@ -15457,10 +15750,21 @@ riderRouter.post(
   })
 );
 var base64PhotoSchema = z6.object({
-  imageBase64: z6.string().min(16),
+  imageBase64: z6.string().min(16, "Uploaded photograph data is empty or incomplete."),
   mimeType: z6.string().optional(),
   filename: z6.string().trim().max(120).optional()
 });
+function safeDecodeFilenameHeader(rawHeader, fallback = "motorcycle-ownership.jpg") {
+  if (typeof rawHeader !== "string" || !rawHeader.trim()) {
+    return fallback;
+  }
+  const trimmed = rawHeader.trim();
+  try {
+    return decodeURIComponent(trimmed) || fallback;
+  } catch {
+    return trimmed.slice(0, 120) || fallback;
+  }
+}
 riderRouter.post(
   "/verification/vehicle-photo",
   riderWriteLimiter,
@@ -15468,36 +15772,53 @@ riderRouter.post(
     type: ["image/jpeg", "image/png", "image/webp", "application/octet-stream"],
     limit: MAX_VERIFICATION_IMAGE_BYTES + 1024
   }),
+  express3.json({
+    limit: "7mb"
+  }),
   asyncHandler(async (req, res) => {
+    res.locals.failureStage = "vehicle_photo_upload";
     const ctx = await requireRiderIdentity(req);
+    const contentTypeHeader = typeof req.headers["content-type"] === "string" ? req.headers["content-type"].toLowerCase() : "";
+    if (contentTypeHeader.includes("multipart/form-data")) {
+      throw new AppError(
+        400,
+        "UNSUPPORTED_UPLOAD_FORMAT",
+        "Upload your motorcycle photograph as a raw image binary or JSON base64 payload."
+      );
+    }
     let buffer;
     let declaredMimeType;
     let filename = "motorcycle-ownership.jpg";
     if (Buffer.isBuffer(req.body) && req.body.length > 0) {
       buffer = req.body;
       declaredMimeType = typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : void 0;
-      const rawName = req.headers["x-filename"];
-      if (typeof rawName === "string" && rawName.trim()) {
-        filename = decodeURIComponent(rawName.trim());
-      }
-    } else if (req.body && typeof req.body === "object" && "imageBase64" in req.body) {
+      filename = safeDecodeFilenameHeader(req.headers["x-filename"], filename);
+    } else if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body) && "imageBase64" in req.body) {
       const parsed = base64PhotoSchema.parse(req.body);
-      const cleaned = parsed.imageBase64.replace(/^data:[^;]+;base64,/, "");
+      const cleaned = parsed.imageBase64.replace(/^data:[^;]+;base64,/, "").trim();
       buffer = Buffer.from(cleaned, "base64");
+      if (buffer.length === 0) {
+        throw new AppError(400, "EMPTY_FILE", "Uploaded photograph file is empty.");
+      }
       declaredMimeType = parsed.mimeType;
       if (parsed.filename) filename = parsed.filename;
+    } else if (Buffer.isBuffer(req.body) && req.body.length === 0) {
+      throw new AppError(400, "EMPTY_FILE", "Uploaded photograph file is empty.");
     } else {
       throw new AppError(
         400,
-        "INVALID_IMAGE_UPLOAD",
-        "Upload a valid JPEG, PNG, or WebP photograph of your motorcycle (max 5 MB)."
+        "MISSING_IMAGE_UPLOAD",
+        "Select or capture a valid JPEG, PNG, or WebP photograph of your motorcycle before uploading."
       );
     }
+    const rawIdemKey = req.headers["x-upload-idempotency-key"];
+    const idempotencyKey = typeof rawIdemKey === "string" && /^[a-zA-Z0-9._:-]{8,128}$/.test(rawIdemKey.trim()) ? rawIdemKey.trim() : void 0;
     const result = await uploadRiderVehiclePhoto({
       riderId: ctx.riderId,
       buffer,
       declaredMimeType,
-      originalFilename: filename
+      originalFilename: filename,
+      idempotencyKey
     });
     res.status(201).json(result);
   })
@@ -15506,6 +15827,7 @@ riderRouter.post(
   "/verification/submit",
   riderWriteLimiter,
   asyncHandler(async (req, res) => {
+    res.locals.failureStage = "verification_submission";
     const ctx = await requireRiderIdentity(req);
     const rider = await submitRiderVerification(ctx.riderId, ctx.user.id);
     res.json({ rider });
@@ -15822,7 +16144,7 @@ function createApiApp() {
         res.setHeader("Access-Control-Allow-Credentials", "true");
         res.setHeader(
           "Access-Control-Allow-Headers",
-          "Content-Type, Authorization, X-Requested-With, X-Request-Id, X-Correlation-Id, X-Admin-Passcode, X-Filename"
+          "Content-Type, Authorization, X-Requested-With, X-Request-Id, X-Correlation-Id, X-Admin-Passcode, X-Filename, X-Upload-Idempotency-Key"
         );
         res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
       } else if (req.method === "OPTIONS") {
@@ -15836,14 +16158,19 @@ function createApiApp() {
     }
     next();
   });
-  app.use(
-    express4.json({
-      limit: "1mb",
-      verify: (req, _res, buf) => {
-        req.rawBody = buf.toString("utf8");
-      }
-    })
-  );
+  const defaultJsonParser = express4.json({
+    limit: "1mb",
+    verify: (req, _res, buf) => {
+      req.rawBody = buf.toString("utf8");
+    }
+  });
+  app.use((req, res, next) => {
+    if (req.method === "POST" && req.path === "/api/rider/verification/vehicle-photo") {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -16004,6 +16331,14 @@ data: ${JSON.stringify({
 }
 
 // src/server/vercelHandler.ts
+<<<<<<< HEAD
+=======
+var config = {
+  api: {
+    bodyParser: false
+  }
+};
+>>>>>>> 0940e18 (fix: rider submit application error)
 var StageError = class extends Error {
   constructor(stage, causeErr) {
     super(causeErr instanceof Error ? causeErr.message : String(causeErr));
@@ -16187,6 +16522,7 @@ async function handler(req, res) {
   }
 }
 export {
+  config,
   handler as default,
   resetVercelAppCacheForTest
 };

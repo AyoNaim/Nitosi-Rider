@@ -1,3 +1,5 @@
+import { Platform } from 'react-native';
+import * as FileSystem from 'expo-file-system';
 import * as SecureStore from 'expo-secure-store';
 import { API_BASE_URL, clearStoredRiderToken, getStoredRiderToken, setStoredRiderToken } from './authClient';
 import type {
@@ -10,35 +12,134 @@ import type {
   RouteEstimate,
 } from '../types';
 
+// Vercel Serverless Functions enforce a 4.5 MB request body ceiling; keep mobile binary uploads safely below it.
+export const VERCEL_SAFE_UPLOAD_BYTES = 4_250_000;
+
+export type UploadImageMimeType =
+  | 'image/jpeg'
+  | 'image/png'
+  | 'image/webp'
+  | 'application/octet-stream';
+
 export class ApiRequestError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  requestId?: string;
+  constructor(status: number, code: string, message: string, requestId?: string) {
     super(message);
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
   }
 }
 
-function extractMobileApiError(payload: unknown, fallbackCode: string, fallbackMessage: string): { code: string; message: string } {
-  if (!payload || typeof payload !== 'object') {
-    return { code: fallbackCode, message: fallbackMessage };
-  }
-  const obj = payload as Record<string, unknown>;
-  if (typeof obj.error === 'string' && obj.error.trim()) {
+function formatClassifiedError(
+  status: number,
+  code: string,
+  rawMessage: string,
+  requestId?: string,
+): { code: string; message: string; requestId?: string } {
+  const refSuffix = requestId ? ` (Ref: ${requestId})` : '';
+
+  if (status === 401 || code === 'UNAUTHORIZED') {
     return {
-      code: typeof obj.code === 'string' ? obj.code : fallbackCode,
-      message: obj.error.trim(),
+      code: 'UNAUTHORIZED',
+      message: 'Your session has expired. Please sign in again.',
+      requestId,
     };
   }
-  if (obj.error && typeof obj.error === 'object') {
-    const nested = obj.error as Record<string, unknown>;
+  if (
+    status === 413 ||
+    code === 'FILE_TOO_LARGE' ||
+    code === 'PAYLOAD_TOO_LARGE' ||
+    /FUNCTION_PAYLOAD_TOO_LARGE|Request Entity Too Large/i.test(rawMessage)
+  ) {
     return {
-      code: typeof nested.code === 'string' ? nested.code : fallbackCode,
-      message: typeof nested.message === 'string' && nested.message.trim() ? nested.message.trim() : fallbackMessage,
+      code: 'FILE_TOO_LARGE',
+      message:
+        'Your vehicle photograph is too large to upload (max 4 MB). Please retake or choose a smaller photo.',
+      requestId,
     };
   }
-  return { code: fallbackCode, message: fallbackMessage };
+  if (code === 'UNSUPPORTED_IMAGE_FORMAT' || code === 'MIME_MISMATCH' || code === 'UNSUPPORTED_UPLOAD_FORMAT') {
+    return {
+      code,
+      message: rawMessage || 'Unsupported image format. Please choose a JPEG, PNG, or WebP photograph.',
+      requestId,
+    };
+  }
+  if (status === 408 || code === 'REQUEST_TIMEOUT' || code === 'UPLOAD_TIMEOUT') {
+    return {
+      code,
+      message: 'The request timed out. Check your mobile data or Wi-Fi connection and try again.',
+      requestId,
+    };
+  }
+  if (status === 503 || code === 'SCHEMA_NOT_READY' || code === 'DATABASE_UNAVAILABLE') {
+    return {
+      code,
+      message: `Service is temporarily busy or updating. Please try again shortly.${refSuffix}`,
+      requestId,
+    };
+  }
+  if (status >= 500) {
+    const isGeneric =
+      !rawMessage ||
+      rawMessage === 'An unexpected error occurred while processing your request.' ||
+      /^Request failed with status \d+$/i.test(rawMessage) ||
+      rawMessage === 'Upload failed';
+    return {
+      code,
+      message: isGeneric
+        ? `We couldn't complete your submission right now. Please try again shortly.${refSuffix}`
+        : `${rawMessage}${refSuffix}`,
+      requestId,
+    };
+  }
+  return {
+    code,
+    message: rawMessage,
+    requestId,
+  };
+}
+
+function extractMobileApiError(
+  payload: unknown,
+  status: number,
+  fallbackCode: string,
+  fallbackMessage: string,
+  rawText?: string,
+): { code: string; message: string; requestId?: string } {
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      return formatClassifiedError(
+        status,
+        typeof obj.code === 'string' ? obj.code : fallbackCode,
+        obj.error.trim(),
+        typeof obj.requestId === 'string' ? obj.requestId : undefined,
+      );
+    }
+    if (obj.error && typeof obj.error === 'object') {
+      const nested = obj.error as Record<string, unknown>;
+      const code = typeof nested.code === 'string' ? nested.code : fallbackCode;
+      const msg =
+        typeof nested.message === 'string' && nested.message.trim()
+          ? nested.message.trim()
+          : fallbackMessage;
+      const requestId =
+        typeof nested.requestId === 'string' && nested.requestId.trim()
+          ? nested.requestId.trim()
+          : undefined;
+      return formatClassifiedError(status, code, msg, requestId);
+    }
+  }
+
+  const trimmedRaw = rawText?.trim() || '';
+  if (trimmedRaw && !trimmedRaw.startsWith('<')) {
+    return formatClassifiedError(status, fallbackCode, trimmedRaw.slice(0, 240));
+  }
+  return formatClassifiedError(status, fallbackCode, fallbackMessage);
 }
 
 interface QueuedAction {
@@ -63,6 +164,7 @@ export async function riderFetch<T>(
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const token = options.skipAuth ? null : await getStoredRiderToken();
       const headers = new Headers(options.headers || {});
@@ -74,31 +176,60 @@ export async function riderFetch<T>(
       }
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12_000);
+      timer = setTimeout(() => controller.abort(), 15_000);
       const res = await fetch(`${API_BASE_URL}${path}`, {
         ...options,
         headers,
         signal: controller.signal,
       });
       clearTimeout(timer);
+      timer = undefined;
 
-      const payload = await res.json().catch(() => ({}));
+      const rawText = await res.text().catch(() => '');
+      let payload: unknown = {};
+      if (rawText) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch {
+          payload = {};
+        }
+      }
+
       if (!res.ok) {
         if (res.status === 401) {
           await clearStoredRiderToken();
         }
         const parsedErr = extractMobileApiError(
           payload,
-          'REQUEST_FAILED',
+          res.status,
+          res.status === 413 ? 'PAYLOAD_TOO_LARGE' : 'REQUEST_FAILED',
           `Request failed with status ${res.status}`,
+          rawText,
         );
-        throw new ApiRequestError(res.status, parsedErr.code, parsedErr.message);
+        throw new ApiRequestError(res.status, parsedErr.code, parsedErr.message, parsedErr.requestId);
       }
       return payload as T;
     } catch (err) {
-      lastError = err;
-      if (err instanceof ApiRequestError && err.status < 500) {
-        throw err;
+      if (timer) clearTimeout(timer);
+      let normalized: unknown = err;
+      if (!(err instanceof ApiRequestError)) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          normalized = new ApiRequestError(
+            408,
+            'REQUEST_TIMEOUT',
+            'The request timed out. Check your internet connection and try again.',
+          );
+        } else {
+          normalized = new ApiRequestError(
+            0,
+            'NETWORK_ERROR',
+            'Network connection failed. Check your mobile data or Wi-Fi connection and try again.',
+          );
+        }
+      }
+      lastError = normalized;
+      if (normalized instanceof ApiRequestError && normalized.status >= 400 && normalized.status < 500 && normalized.status !== 408) {
+        throw normalized;
       }
       if (attempt < maxRetries) {
         await sleep(500 * Math.pow(2, attempt));
@@ -220,21 +351,204 @@ export const riderApi = {
 
   async uploadVehiclePhotoFromUri(
     uri: string,
+<<<<<<< HEAD
     mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
     filename: string,
     onProgress?: (fraction: number) => void,
   ) {
+=======
+    mimeType: UploadImageMimeType,
+    filename: string,
+    onProgress?: (fraction: number) => void,
+    idempotencyKey?: string,
+  ): Promise<{ document: RiderDocument; reapprovalTriggered: boolean }> {
+>>>>>>> 0940e18 (fix: rider submit application error)
     const token = await getStoredRiderToken();
-    const fileRes = await fetch(uri);
+    if (!token) {
+      throw new ApiRequestError(
+        401,
+        'UNAUTHORIZED',
+        'Your session has expired. Please sign in again.',
+      );
+    }
+
+    const endpoint = `${API_BASE_URL}/api/rider/verification/vehicle-photo`;
+    const baseHeaders: Record<string, string> = {
+      'Content-Type': mimeType || 'application/octet-stream',
+      'X-Filename': encodeURIComponent(filename || 'motorcycle-verification.jpg'),
+      Authorization: `Bearer ${token}`,
+      ...(idempotencyKey ? { 'X-Upload-Idempotency-Key': idempotencyKey } : {}),
+    };
+
+    if (Platform.OS !== 'web') {
+      const info = await FileSystem.getInfoAsync(uri).catch(() => null);
+      if (info && !info.exists) {
+        throw new ApiRequestError(
+          400,
+          'EMPTY_FILE',
+          'Could not read the selected photograph from your device. Please select or capture it again.',
+        );
+      }
+      const fileSize = info && info.exists && 'size' in info && typeof info.size === 'number' ? info.size : undefined;
+      if (fileSize === 0) {
+        throw new ApiRequestError(400, 'EMPTY_FILE', 'Selected image file is empty. Choose another photo.');
+      }
+      if (typeof fileSize === 'number' && fileSize > VERCEL_SAFE_UPLOAD_BYTES) {
+        throw new ApiRequestError(
+          413,
+          'FILE_TOO_LARGE',
+          'Your vehicle photograph is larger than 4 MB. Please choose a smaller image or retake it.',
+        );
+      }
+
+      onProgress?.(0.15);
+
+      const uploadTask = FileSystem.createUploadTask(
+        endpoint,
+        uri,
+        {
+          httpMethod: 'POST',
+          uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+          headers: baseHeaders,
+        },
+        (progress) => {
+          if (progress.totalBytesExpectedToSend > 0) {
+            onProgress?.(
+              Math.min(0.95, Math.max(0.2, progress.totalBytesSent / progress.totalBytesExpectedToSend)),
+            );
+          }
+        },
+      );
+
+      let timedOut = false;
+      const timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        uploadTask.cancelAsync().catch(() => {});
+      }, 35_000);
+
+      try {
+        const result = await uploadTask.uploadAsync();
+        clearTimeout(timeoutHandle);
+        onProgress?.(1);
+
+        if (!result) {
+          throw new ApiRequestError(
+            timedOut ? 408 : 0,
+            timedOut ? 'UPLOAD_TIMEOUT' : 'NETWORK_ERROR',
+            timedOut
+              ? 'Upload timed out. Check your internet connection and try again.'
+              : 'Network connection failed while uploading motorcycle photo. Check your connection and retry.',
+          );
+        }
+
+        let parsed: unknown = {};
+        if (result.body) {
+          try {
+            parsed = JSON.parse(result.body);
+          } catch {
+            parsed = {};
+          }
+        }
+
+        if (result.status >= 200 && result.status < 300) {
+          return parsed as { document: RiderDocument; reapprovalTriggered: boolean };
+        }
+
+        if (result.status === 401) {
+          await clearStoredRiderToken();
+        }
+        const parsedErr = extractMobileApiError(
+          parsed,
+          result.status || 500,
+          result.status === 413 ? 'FILE_TOO_LARGE' : 'UPLOAD_FAILED',
+          'Your vehicle photograph could not be uploaded. Please try again.',
+          result.body,
+        );
+        throw new ApiRequestError(
+          result.status || 500,
+          parsedErr.code,
+          parsedErr.message,
+          parsedErr.requestId,
+        );
+      } catch (err) {
+        clearTimeout(timeoutHandle);
+        if (err instanceof ApiRequestError) {
+          throw err;
+        }
+        if (timedOut) {
+          throw new ApiRequestError(
+            408,
+            'UPLOAD_TIMEOUT',
+            'Upload timed out. Check your connection and try again.',
+          );
+        }
+
+        // Safe fallback for exotic Android content:// URIs where OkHttp streaming isn't supported directly
+        if (typeof fileSize !== 'number' || fileSize <= 3_000_000) {
+          try {
+            const base64 = await FileSystem.readAsStringAsync(uri, {
+              encoding: FileSystem.EncodingType.Base64,
+            });
+            if (base64) {
+              onProgress?.(0.5);
+              const fallbackRes = await riderFetch<{
+                document: RiderDocument;
+                reapprovalTriggered: boolean;
+              }>('/api/rider/verification/vehicle-photo', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(idempotencyKey ? { 'X-Upload-Idempotency-Key': idempotencyKey } : {}),
+                },
+                body: JSON.stringify({
+                  imageBase64: base64,
+                  mimeType: mimeType === 'application/octet-stream' ? undefined : mimeType,
+                  filename,
+                }),
+              });
+              onProgress?.(1);
+              return fallbackRes;
+            }
+          } catch (fallbackErr) {
+            if (fallbackErr instanceof ApiRequestError) {
+              throw fallbackErr;
+            }
+          }
+        }
+
+        throw new ApiRequestError(
+          0,
+          'NETWORK_ERROR',
+          'Your vehicle photograph could not be uploaded due to a connection or file-access issue. Please retry.',
+        );
+      }
+    }
+
+    // Web browser binary upload path
+    const fileRes = await fetch(uri).catch(() => {
+      throw new ApiRequestError(
+        400,
+        'EMPTY_FILE',
+        'Could not read the selected image file. Please select another photo.',
+      );
+    });
     const blob = await fileRes.blob();
     if (!blob || blob.size === 0) {
       throw new ApiRequestError(400, 'EMPTY_FILE', 'Selected image file is empty. Choose another photo.');
     }
+<<<<<<< HEAD
     if (blob.size > 5 * 1024 * 1024) {
       throw new ApiRequestError(
         413,
         'FILE_TOO_LARGE',
         'Image exceeds the 5 MB limit. Choose a smaller photo or retake with standard resolution.',
+=======
+    if (blob.size > VERCEL_SAFE_UPLOAD_BYTES) {
+      throw new ApiRequestError(
+        413,
+        'FILE_TOO_LARGE',
+        'Image exceeds the 4 MB upload limit. Choose a smaller photo or retake with standard resolution.',
+>>>>>>> 0940e18 (fix: rider submit application error)
       );
     }
 
@@ -242,12 +556,19 @@ export const riderApi = {
 
     const payload = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
+<<<<<<< HEAD
       xhr.open('POST', `${API_BASE_URL}/api/rider/verification/vehicle-photo`);
       xhr.timeout = 25_000;
       xhr.setRequestHeader('Content-Type', mimeType);
       xhr.setRequestHeader('X-Filename', encodeURIComponent(filename));
       if (token) {
         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+=======
+      xhr.open('POST', endpoint);
+      xhr.timeout = 35_000;
+      for (const [k, v] of Object.entries(baseHeaders)) {
+        xhr.setRequestHeader(k, v);
+>>>>>>> 0940e18 (fix: rider submit application error)
       }
 
       xhr.upload.onprogress = (evt) => {
@@ -267,16 +588,52 @@ export const riderApi = {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(parsed);
         } else {
+<<<<<<< HEAD
           const parsedErr = extractMobileApiError(parsed, 'UPLOAD_FAILED', 'Upload failed');
           reject(new ApiRequestError(xhr.status || 500, parsedErr.code, parsedErr.message));
+=======
+          if (xhr.status === 401) {
+            clearStoredRiderToken().catch(() => {});
+          }
+          const parsedErr = extractMobileApiError(
+            parsed,
+            xhr.status || 500,
+            xhr.status === 413 ? 'FILE_TOO_LARGE' : 'UPLOAD_FAILED',
+            'Your vehicle photograph could not be uploaded. Please try again.',
+            xhr.responseText,
+          );
+          reject(
+            new ApiRequestError(
+              xhr.status || 500,
+              parsedErr.code,
+              parsedErr.message,
+              parsedErr.requestId,
+            ),
+          );
+>>>>>>> 0940e18 (fix: rider submit application error)
         }
       };
 
       xhr.onerror = () => {
+<<<<<<< HEAD
         reject(new ApiRequestError(0, 'NETWORK_ERROR', 'Network error while uploading motorcycle photo. Check your connection and retry.'));
       };
       xhr.ontimeout = () => {
         reject(new ApiRequestError(408, 'UPLOAD_TIMEOUT', 'Upload timed out. Check your connection and try again.'));
+=======
+        reject(
+          new ApiRequestError(
+            0,
+            'NETWORK_ERROR',
+            'Network error while uploading motorcycle photo. Check your connection and retry.',
+          ),
+        );
+      };
+      xhr.ontimeout = () => {
+        reject(
+          new ApiRequestError(408, 'UPLOAD_TIMEOUT', 'Upload timed out. Check your connection and try again.'),
+        );
+>>>>>>> 0940e18 (fix: rider submit application error)
       };
 
       xhr.send(blob);

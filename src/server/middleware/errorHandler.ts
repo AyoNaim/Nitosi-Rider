@@ -165,11 +165,207 @@ export function isDatabaseConnectivityError(err: unknown, depth = 0): boolean {
   );
 }
 
-export function logObservedError(context: string, err: unknown, requestId?: string): void {
+export interface PgErrorDetails {
+  code?: string;
+  constraint?: string;
+  table?: string;
+  column?: string;
+}
+
+export function extractPgErrorDetails(err: unknown, depth = 0): PgErrorDetails {
+  if (!err || typeof err !== 'object' || depth > 4) return {};
+  const e = err as {
+    code?: unknown;
+    constraint?: unknown;
+    table?: unknown;
+    column?: unknown;
+    cause?: unknown;
+    causeErr?: unknown;
+    errors?: unknown[];
+  };
+  if (typeof e.code === 'string' && e.code.trim()) {
+    return {
+      code: e.code.trim(),
+      constraint: typeof e.constraint === 'string' ? e.constraint : undefined,
+      table: typeof e.table === 'string' ? e.table : undefined,
+      column: typeof e.column === 'string' ? e.column : undefined,
+    };
+  }
+  if (Array.isArray(e.errors)) {
+    for (const inner of e.errors) {
+      const found = extractPgErrorDetails(inner, depth + 1);
+      if (found.code) return found;
+    }
+  }
+  if (e.cause) {
+    const found = extractPgErrorDetails(e.cause, depth + 1);
+    if (found.code) return found;
+  }
+  if (e.causeErr) {
+    const found = extractPgErrorDetails(e.causeErr, depth + 1);
+    if (found.code) return found;
+  }
+  return {};
+}
+
+interface ClassifiedBodyParserError {
+  statusCode: number;
+  code: string;
+  message: string;
+}
+
+function classifyBodyParserError(err: unknown, routePath: string): ClassifiedBodyParserError | null {
+  if (!err || typeof err !== 'object') return null;
+  const e = err as {
+    type?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    name?: unknown;
+  };
+  const type = typeof e.type === 'string' ? e.type : '';
+  const rawStatus =
+    typeof e.statusCode === 'number'
+      ? e.statusCode
+      : typeof e.status === 'number'
+        ? e.status
+        : undefined;
+  const isVerificationUpload =
+    routePath.includes('vehicle-photo') || routePath.includes('verification');
+
+  if (type === 'entity.too.large' || rawStatus === 413 || e.name === 'PayloadTooLargeError') {
+    return {
+      statusCode: 413,
+      code: isVerificationUpload ? 'FILE_TOO_LARGE' : 'PAYLOAD_TOO_LARGE',
+      message: isVerificationUpload
+        ? 'Photograph exceeds the maximum allowed upload limit. Please compress or choose a smaller image.'
+        : 'Request payload exceeds the maximum allowed size.',
+    };
+  }
+  if (type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in e)) {
+    return {
+      statusCode: 400,
+      code: 'INVALID_JSON',
+      message: 'Malformed JSON in request body.',
+    };
+  }
+  if (type === 'request.aborted') {
+    return {
+      statusCode: 400,
+      code: 'REQUEST_ABORTED',
+      message: 'The upload or request was interrupted before completion. Please try again.',
+    };
+  }
+  if (type === 'encoding.unsupported' || type === 'charset.unsupported' || rawStatus === 415) {
+    return {
+      statusCode: 415,
+      code: 'UNSUPPORTED_MEDIA_TYPE',
+      message: 'Unsupported request content encoding.',
+    };
+  }
+  if (typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus < 500) {
+    return {
+      statusCode: rawStatus,
+      code: 'BAD_REQUEST',
+      message: 'The request could not be processed. Check your input and try again.',
+    };
+  }
+  return null;
+}
+
+interface ClassifiedPgError {
+  statusCode: number;
+  code: string;
+  message: string;
+}
+
+function classifyPostgresError(pg: PgErrorDetails): ClassifiedPgError | null {
+  switch (pg.code) {
+    case '23505': {
+      const mentionsEmail = Boolean(pg.constraint && pg.constraint.toLowerCase().includes('email'));
+      return {
+        statusCode: 409,
+        code: 'CONFLICT',
+        message: mentionsEmail
+          ? 'An account with this email address already exists.'
+          : 'A record with this identifier or email already exists.',
+      };
+    }
+    case '23502':
+      return {
+        statusCode: 400,
+        code: 'DATABASE_CONSTRAINT_ERROR',
+        message: 'A required application field is missing. Check your details and try again.',
+      };
+    case '23503':
+      return {
+        statusCode: 409,
+        code: 'DATABASE_REFERENCE_ERROR',
+        message: 'Referenced account or verification record could not be linked.',
+      };
+    case '23514':
+    case '22P02':
+    case '22001':
+    case '22003':
+      return {
+        statusCode: 400,
+        code: 'DATABASE_CONSTRAINT_ERROR',
+        message: 'Submitted application details did not match accepted field formats or limits.',
+      };
+    case '42703':
+    case '42P01':
+    case '42883':
+      return {
+        statusCode: 503,
+        code: 'SCHEMA_NOT_READY',
+        message: 'Service database schema is updating. Please try again shortly.',
+      };
+    case '40001':
+    case '40P01':
+      return {
+        statusCode: 409,
+        code: 'CONCURRENT_MODIFICATION',
+        message: 'Another update occurred simultaneously. Please retry your submission.',
+      };
+    default:
+      return null;
+  }
+}
+
+export interface ObservedErrorMeta {
+  failureStage?: string;
+  userId?: string;
+  riderId?: string;
+  errorCategory?: string;
+  durationMs?: number;
+}
+
+export function logObservedError(
+  context: string,
+  err: unknown,
+  requestId?: string,
+  meta?: ObservedErrorMeta,
+): void {
+  const pg = extractPgErrorDetails(err);
+  const stage =
+    meta?.failureStage ??
+    (err && typeof err === 'object' && 'failureStage' in err && typeof (err as { failureStage?: unknown }).failureStage === 'string'
+      ? (err as { failureStage: string }).failureStage
+      : undefined);
+
   emitStructuredLog('error', 'observed_error', {
     requestId,
     context,
-    errorCategory: err instanceof AppError ? err.code : 'UNHANDLED_ERROR',
+    ...(stage ? { failureStage: stage } : {}),
+    ...(meta?.userId ? { userId: meta.userId } : {}),
+    ...(meta?.riderId ? { riderId: meta.riderId } : {}),
+    errorCategory:
+      meta?.errorCategory ??
+      (err instanceof AppError ? err.code : pg.code ? `PG_${pg.code}` : 'UNHANDLED_ERROR'),
+    ...(pg.code ? { dbCode: pg.code } : {}),
+    ...(pg.constraint ? { constraint: pg.constraint } : {}),
+    ...(pg.table ? { table: pg.table } : {}),
+    ...(pg.column ? { column: pg.column } : {}),
+    ...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
     message: err instanceof Error ? err.message : String(err),
     stack: process.env.NODE_ENV !== 'production' && err instanceof Error ? err.stack : undefined,
   });
@@ -177,6 +373,10 @@ export function logObservedError(context: string, err: unknown, requestId?: stri
 
 export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction): void {
   const requestId = getRequestId(req);
+  const routePath = `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl || '';
+  const failureStage =
+    typeof res.locals?.failureStage === 'string' ? res.locals.failureStage : undefined;
+  const userId = req.authUser?.id;
 
   if (err instanceof ZodError) {
     res.locals.errorCode = 'VALIDATION_ERROR';
@@ -193,8 +393,12 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
 
   if (err instanceof AppError) {
     res.locals.errorCode = err.code;
-    if (err.statusCode >= 500) {
-      logObservedError(`${req.method} ${req.path}`, err, requestId);
+    if (err.statusCode >= 500 || failureStage) {
+      logObservedError(`${req.method} ${routePath}`, err, requestId, {
+        failureStage,
+        userId,
+        errorCategory: err.code,
+      });
     }
     res.status(err.statusCode).json({
       error: {
@@ -206,9 +410,31 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     return;
   }
 
+  const bodyErr = classifyBodyParserError(err, routePath);
+  if (bodyErr) {
+    res.locals.errorCode = bodyErr.code;
+    logObservedError(`${req.method} ${routePath}`, err, requestId, {
+      failureStage: failureStage ?? 'request_body_parse',
+      userId,
+      errorCategory: bodyErr.code,
+    });
+    res.status(bodyErr.statusCode).json({
+      error: {
+        code: bodyErr.code,
+        message: bodyErr.message,
+        requestId,
+      },
+    });
+    return;
+  }
+
   if (isDatabaseConnectivityError(err)) {
     res.locals.errorCode = 'DATABASE_UNAVAILABLE';
-    logObservedError(`${req.method} ${req.path}`, err, requestId);
+    logObservedError(`${req.method} ${routePath}`, err, requestId, {
+      failureStage: failureStage ?? 'database_connection',
+      userId,
+      errorCategory: 'DATABASE_UNAVAILABLE',
+    });
     res.status(503).json({
       error: {
         code: 'DATABASE_UNAVAILABLE',
@@ -219,12 +445,19 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     return;
   }
 
-  if (err && typeof err === 'object' && (err as { code?: string }).code === '23505') {
-    res.locals.errorCode = 'CONFLICT';
-    res.status(409).json({
+  const pg = extractPgErrorDetails(err);
+  const classifiedPg = classifyPostgresError(pg);
+  if (classifiedPg) {
+    res.locals.errorCode = classifiedPg.code;
+    logObservedError(`${req.method} ${routePath}`, err, requestId, {
+      failureStage: failureStage ?? 'database_query',
+      userId,
+      errorCategory: classifiedPg.code,
+    });
+    res.status(classifiedPg.statusCode).json({
       error: {
-        code: 'CONFLICT',
-        message: 'A record with this identifier or email already exists.',
+        code: classifiedPg.code,
+        message: classifiedPg.message,
         requestId,
       },
     });
@@ -232,7 +465,11 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
   }
 
   res.locals.errorCode = 'INTERNAL_ERROR';
-  logObservedError(`${req.method} ${req.path}`, err, requestId);
+  logObservedError(`${req.method} ${routePath}`, err, requestId, {
+    failureStage,
+    userId,
+    errorCategory: 'INTERNAL_ERROR',
+  });
   res.status(500).json({
     error: {
       code: 'INTERNAL_ERROR',

@@ -8,14 +8,26 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+<<<<<<< HEAD
 import * as ImagePicker from 'expo-image-picker';
 import { Camera, CheckCircle2, Image as ImageIcon, RefreshCw, Trash2 } from 'lucide-react-native';
 import Svg, { Circle, Path, Rect } from 'react-native-svg';
+=======
+import * as FileSystem from 'expo-file-system';
+import * as ImagePicker from 'expo-image-picker';
+import { Camera, CheckCircle2, Image as ImageIcon, RefreshCw, Trash2 } from 'lucide-react-native';
+import Svg, { Circle, Path, Rect } from 'react-native-svg';
+import { VERCEL_SAFE_UPLOAD_BYTES, type UploadImageMimeType } from '../lib/api';
+>>>>>>> 0940e18 (fix: rider submit application error)
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
 
 export interface SelectedVehiclePhoto {
   uri: string;
+<<<<<<< HEAD
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+=======
+  mimeType: UploadImageMimeType;
+>>>>>>> 0940e18 (fix: rider submit application error)
   filename: string;
   sizeBytes?: number;
 }
@@ -34,13 +46,20 @@ interface VehiclePhotoUploaderProps {
   onValidationError: (message: string | null) => void;
 }
 
+<<<<<<< HEAD
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
 function normalizeMime(rawMime?: string | null, uri?: string): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+=======
+const MAX_FILE_BYTES = VERCEL_SAFE_UPLOAD_BYTES;
+
+function normalizeMime(rawMime?: string | null, uri?: string, fileName?: string | null): UploadImageMimeType | null {
+>>>>>>> 0940e18 (fix: rider submit application error)
   const normalized = rawMime?.toLowerCase().trim();
   if (normalized === 'image/jpeg' || normalized === 'image/jpg') return 'image/jpeg';
   if (normalized === 'image/png') return 'image/png';
   if (normalized === 'image/webp') return 'image/webp';
+<<<<<<< HEAD
   if (!normalized && uri) {
     const clean = uri.split('?')[0]?.toLowerCase() || '';
     if (clean.endsWith('.png')) return 'image/png';
@@ -58,6 +77,26 @@ function toSelectedPhoto(asset: ImagePicker.ImagePickerAsset): {
   validationError?: string;
 } {
   const mimeType = normalizeMime(asset.mimeType, asset.uri);
+=======
+  if (normalized?.startsWith('image/')) {
+    return null;
+  }
+
+  const candidate = (fileName || uri || '').split('?')[0]?.toLowerCase() || '';
+  if (candidate.endsWith('.png')) return 'image/png';
+  if (candidate.endsWith('.webp')) return 'image/webp';
+  if (candidate.endsWith('.jpg') || candidate.endsWith('.jpeg')) return 'image/jpeg';
+
+  // Let server magic-byte detection validate unknown/extensionless Android content:// gallery URIs
+  return 'application/octet-stream';
+}
+
+async function toSelectedPhoto(asset: ImagePicker.ImagePickerAsset): Promise<{
+  photo?: SelectedVehiclePhoto;
+  validationError?: string;
+}> {
+  const mimeType = normalizeMime(asset.mimeType, asset.uri, asset.fileName);
+>>>>>>> 0940e18 (fix: rider submit application error)
   if (!mimeType) {
     return {
       validationError:
@@ -65,10 +104,30 @@ function toSelectedPhoto(asset: ImagePicker.ImagePickerAsset): {
     };
   }
 
+<<<<<<< HEAD
   if (typeof asset.fileSize === 'number' && asset.fileSize > MAX_FILE_BYTES) {
     return {
       validationError:
         'This image exceeds 5 MB. Please choose a smaller photograph or retake using the camera.',
+=======
+  let sizeBytes = typeof asset.fileSize === 'number' ? asset.fileSize : undefined;
+  if (Platform.OS !== 'web' && sizeBytes === undefined) {
+    const info = await FileSystem.getInfoAsync(asset.uri).catch(() => null);
+    if (info && info.exists && 'size' in info && typeof info.size === 'number') {
+      sizeBytes = info.size;
+    }
+  }
+
+  if (sizeBytes === 0) {
+    return {
+      validationError: 'The selected image file appears empty. Please capture or choose another photograph.',
+    };
+  }
+  if (typeof sizeBytes === 'number' && sizeBytes > MAX_FILE_BYTES) {
+    return {
+      validationError:
+        'This image exceeds the 4 MB upload limit. Please choose a smaller photograph or retake using the camera.',
+>>>>>>> 0940e18 (fix: rider submit application error)
     };
   }
 
@@ -78,7 +137,11 @@ function toSelectedPhoto(asset: ImagePicker.ImagePickerAsset): {
       uri: asset.uri,
       mimeType,
       filename: asset.fileName || `motorcycle-verification.${ext}`,
+<<<<<<< HEAD
       sizeBytes: asset.fileSize ?? undefined,
+=======
+      sizeBytes,
+>>>>>>> 0940e18 (fix: rider submit application error)
     },
   };
 }
@@ -140,7 +203,11 @@ async function launchGalleryWithFallback(): Promise<ImagePicker.ImagePickerResul
     try {
       return await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
+<<<<<<< HEAD
         quality: 0.72,
+=======
+        quality: 0.65,
+>>>>>>> 0940e18 (fix: rider submit application error)
         exif: false,
         legacy: true,
       });
@@ -176,10 +243,18 @@ export function VehiclePhotoUploader({
     if (Platform.OS !== 'android') return;
     let active = true;
     ImagePicker.getPendingResultAsync()
+<<<<<<< HEAD
       .then((pending) => {
         if (!active || !pending) return;
         if ('assets' in pending && !pending.canceled && pending.assets?.[0]) {
           const parsed = toSelectedPhoto(pending.assets[0]);
+=======
+      .then(async (pending) => {
+        if (!active || !pending) return;
+        if ('assets' in pending && !pending.canceled && pending.assets?.[0]) {
+          const parsed = await toSelectedPhoto(pending.assets[0]);
+          if (!active) return;
+>>>>>>> 0940e18 (fix: rider submit application error)
           if (parsed.validationError) {
             onValidationError(parsed.validationError);
           } else if (parsed.photo) {
@@ -233,7 +308,11 @@ export function VehiclePhotoUploader({
         return;
       }
 
+<<<<<<< HEAD
       const parsed = toSelectedPhoto(result.assets[0]);
+=======
+      const parsed = await toSelectedPhoto(result.assets[0]);
+>>>>>>> 0940e18 (fix: rider submit application error)
       if (parsed.validationError) {
         onValidationError(parsed.validationError);
         return;
@@ -376,7 +455,11 @@ export function VehiclePhotoUploader({
             </TouchableOpacity>
           </View>
 
+<<<<<<< HEAD
           <Text style={styles.specNote}>JPEG, PNG or WebP · Max 5 MB · Private to Nítòsí Ops</Text>
+=======
+          <Text style={styles.specNote}>JPEG, PNG or WebP · Max 4 MB · Private to Nítòsí Ops</Text>
+>>>>>>> 0940e18 (fix: rider submit application error)
         </View>
       )}
 

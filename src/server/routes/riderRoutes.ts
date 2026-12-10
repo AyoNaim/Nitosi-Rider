@@ -68,6 +68,7 @@ riderRouter.post(
   '/register',
   riderAuthLimiter,
   asyncHandler(async (req, res) => {
+    res.locals.failureStage = 'rider_registration';
     rejectIfAuthenticated(req, 'register a new delivery rider account');
     const input = registerRiderSchema.parse(req.body);
     const result = await registerRiderAccount({
@@ -159,10 +160,22 @@ riderRouter.post(
 // ============================================================================
 
 const base64PhotoSchema = z.object({
-  imageBase64: z.string().min(16),
+  imageBase64: z.string().min(16, 'Uploaded photograph data is empty or incomplete.'),
   mimeType: z.string().optional(),
   filename: z.string().trim().max(120).optional(),
 });
+
+function safeDecodeFilenameHeader(rawHeader: unknown, fallback = 'motorcycle-ownership.jpg'): string {
+  if (typeof rawHeader !== 'string' || !rawHeader.trim()) {
+    return fallback;
+  }
+  const trimmed = rawHeader.trim();
+  try {
+    return decodeURIComponent(trimmed) || fallback;
+  } catch {
+    return trimmed.slice(0, 120) || fallback;
+  }
+}
 
 riderRouter.post(
   '/verification/vehicle-photo',
@@ -171,8 +184,23 @@ riderRouter.post(
     type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'],
     limit: MAX_VERIFICATION_IMAGE_BYTES + 1024,
   }),
+  express.json({
+    limit: '7mb',
+  }),
   asyncHandler(async (req, res) => {
+    res.locals.failureStage = 'vehicle_photo_upload';
     const ctx = await requireRiderIdentity(req);
+
+    const contentTypeHeader =
+      typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].toLowerCase() : '';
+
+    if (contentTypeHeader.includes('multipart/form-data')) {
+      throw new AppError(
+        400,
+        'UNSUPPORTED_UPLOAD_FORMAT',
+        'Upload your motorcycle photograph as a raw image binary or JSON base64 payload.',
+      );
+    }
 
     let buffer: Buffer;
     let declaredMimeType: string | undefined;
@@ -182,29 +210,38 @@ riderRouter.post(
       buffer = req.body;
       declaredMimeType =
         typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined;
-      const rawName = req.headers['x-filename'];
-      if (typeof rawName === 'string' && rawName.trim()) {
-        filename = decodeURIComponent(rawName.trim());
-      }
-    } else if (req.body && typeof req.body === 'object' && 'imageBase64' in req.body) {
+      filename = safeDecodeFilenameHeader(req.headers['x-filename'], filename);
+    } else if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) && 'imageBase64' in req.body) {
       const parsed = base64PhotoSchema.parse(req.body);
-      const cleaned = parsed.imageBase64.replace(/^data:[^;]+;base64,/, '');
+      const cleaned = parsed.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
       buffer = Buffer.from(cleaned, 'base64');
+      if (buffer.length === 0) {
+        throw new AppError(400, 'EMPTY_FILE', 'Uploaded photograph file is empty.');
+      }
       declaredMimeType = parsed.mimeType;
       if (parsed.filename) filename = parsed.filename;
+    } else if (Buffer.isBuffer(req.body) && req.body.length === 0) {
+      throw new AppError(400, 'EMPTY_FILE', 'Uploaded photograph file is empty.');
     } else {
       throw new AppError(
         400,
-        'INVALID_IMAGE_UPLOAD',
-        'Upload a valid JPEG, PNG, or WebP photograph of your motorcycle (max 5 MB).',
+        'MISSING_IMAGE_UPLOAD',
+        'Select or capture a valid JPEG, PNG, or WebP photograph of your motorcycle before uploading.',
       );
     }
+
+    const rawIdemKey = req.headers['x-upload-idempotency-key'];
+    const idempotencyKey =
+      typeof rawIdemKey === 'string' && /^[a-zA-Z0-9._:-]{8,128}$/.test(rawIdemKey.trim())
+        ? rawIdemKey.trim()
+        : undefined;
 
     const result = await uploadRiderVehiclePhoto({
       riderId: ctx.riderId,
       buffer,
       declaredMimeType,
       originalFilename: filename,
+      idempotencyKey,
     });
 
     res.status(201).json(result);
@@ -215,6 +252,7 @@ riderRouter.post(
   '/verification/submit',
   riderWriteLimiter,
   asyncHandler(async (req, res) => {
+    res.locals.failureStage = 'verification_submission';
     const ctx = await requireRiderIdentity(req);
     const rider = await submitRiderVerification(ctx.riderId, ctx.user.id);
     res.json({ rider });

@@ -117,6 +117,7 @@ export default function App() {
         await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
       }
     } catch (err) {
+<<<<<<< HEAD
       await clearStoredRiderToken();
       setRider(null);
       setDocuments([]);
@@ -128,6 +129,27 @@ export default function App() {
         );
       } else if (err instanceof ApiRequestError && err.status === 401 && hasBootedRef.current) {
         setAuthNotice('Your rider session expired. Please sign in again.');
+=======
+      if (err instanceof ApiRequestError && (err.status === 401 || err.status === 403)) {
+        await clearStoredRiderToken();
+        setRider(null);
+        setDocuments([]);
+        setActiveDelivery(null);
+        setPendingOffers([]);
+        if (err.status === 403) {
+          setAuthNotice(
+            'This account does not have a Nítòsí Rider profile. Apply as a rider below or sign in with your rider account.',
+          );
+        } else if (hasBootedRef.current) {
+          setAuthNotice('Your rider session expired. Please sign in again.');
+        }
+      } else {
+        setAuthNotice(
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach Nítòsí servers right now. Check your connection and try again.',
+        );
+>>>>>>> 0940e18 (fix: rider submit application error)
       }
     } finally {
       hasBootedRef.current = true;

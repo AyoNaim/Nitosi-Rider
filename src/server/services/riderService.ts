@@ -22,6 +22,28 @@ function sanitizeFilename(name: string): string {
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'motorcycle-photo.jpg';
 }
 
+interface CachedPhotoUploadEntry {
+  docId: string;
+  reapprovalTriggered: boolean;
+  expiresAtMs: number;
+}
+
+const PHOTO_UPLOAD_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const recentVehiclePhotoUploads = new Map<string, CachedPhotoUploadEntry>();
+
+function prunePhotoUploadCache(nowMs: number): void {
+  for (const [key, entry] of recentVehiclePhotoUploads.entries()) {
+    if (entry.expiresAtMs <= nowMs) {
+      recentVehiclePhotoUploads.delete(key);
+    }
+  }
+  while (recentVehiclePhotoUploads.size > 500) {
+    const oldest = recentVehiclePhotoUploads.keys().next().value;
+    if (!oldest) break;
+    recentVehiclePhotoUploads.delete(oldest);
+  }
+}
+
 export function mapRiderProfileRow(row: Record<string, unknown>, emailOverride?: string): RiderProfileRecord {
   return {
     id: String(row.id),
@@ -97,8 +119,12 @@ export async function registerRiderAccount(input: {
   const emergencyContactName = (input.emergencyContactName || '').trim();
   const emergencyContactPhone = (input.emergencyContactPhone || '').trim();
 
-  let bridgeResult: { user: AuthUser; token: string; linkedExisting: boolean };
+  const nowIso = new Date().toISOString();
+  const riderId = crypto.randomUUID();
+
+  let txResult: { user: AuthUser; token: string; riderRow: Record<string, unknown> };
   try {
+<<<<<<< HEAD
     bridgeResult = await resolveOrLinkUserForRiderRegistration({
       email: input.email,
       fullName: input.fullName,
@@ -106,14 +132,69 @@ export async function registerRiderAccount(input: {
       passwordHash,
       defaultArea: operatingArea,
       residentialAddress,
+=======
+    txResult = await withTransaction(async (tx) => {
+      let bridgeResult: { user: AuthUser; token: string; linkedExisting: boolean };
+      try {
+        bridgeResult = await resolveOrLinkUserForRiderRegistration({
+          email: input.email,
+          fullName: input.fullName,
+          phone: input.phone,
+          passwordHash,
+          defaultArea: operatingArea,
+          residentialAddress,
+          txExecutor: tx,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('CONFLICT:')) {
+          throw new ConflictError(err.message.slice('CONFLICT:'.length));
+        }
+        throw err;
+      }
+
+      await tx.execute(
+        `INSERT INTO rider_profiles (
+           id, user_id, full_name, phone, residential_address, operating_area,
+           vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
+           verification_status, availability_status, operational_state, location_permission_granted,
+           created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $11, $12)`,
+        [
+          riderId,
+          bridgeResult.user.id,
+          input.fullName,
+          input.phone,
+          residentialAddress,
+          operatingArea,
+          plateNumber,
+          vehicleModel,
+          emergencyContactName,
+          emergencyContactPhone,
+          nowIso,
+          nowIso,
+        ],
+      );
+
+      const riderRow = (await tx.queryOne(
+        `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+        [riderId],
+      ))!;
+
+      return {
+        user: bridgeResult.user,
+        token: bridgeResult.token,
+        riderRow,
+      };
+>>>>>>> 0940e18 (fix: rider submit application error)
     });
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('CONFLICT:')) {
-      throw new ConflictError(err.message.slice('CONFLICT:'.length));
+    if (err && typeof err === 'object') {
+      (err as { failureStage?: string }).failureStage = 'rider_registration';
     }
     throw err;
   }
 
+<<<<<<< HEAD
   const nowIso = new Date().toISOString();
   const riderId = crypto.randomUUID();
   const db = getDb();
@@ -141,22 +222,19 @@ export async function registerRiderAccount(input: {
     ],
   );
 
+=======
+>>>>>>> 0940e18 (fix: rider submit application error)
   await createNotificationSafe({
-    userId: bridgeResult.user.id,
+    userId: txResult.user.id,
     title: 'Rider Profile Created',
     message: 'Upload a clear photograph of your motorcycle to submit for Nítòsí verification.',
     category: 'SYSTEM',
   });
 
-  const riderRow = (await db.queryOne(
-    `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
-    [riderId],
-  ))!;
-
   return {
-    user: bridgeResult.user,
-    token: bridgeResult.token,
-    rider: mapRiderProfileRow(riderRow),
+    user: txResult.user,
+    token: txResult.token,
+    rider: mapRiderProfileRow(txResult.riderRow),
   };
 }
 
@@ -277,7 +355,29 @@ export async function uploadRiderVehiclePhoto(params: {
   buffer: Buffer;
   declaredMimeType?: string;
   originalFilename: string;
+  idempotencyKey?: string;
 }): Promise<{ document: RiderVerificationDocumentRecord; reapprovalTriggered: boolean }> {
+  const cleanIdempotencyKey = params.idempotencyKey?.trim();
+  const cacheKey = cleanIdempotencyKey ? `${params.riderId}:${cleanIdempotencyKey}` : null;
+  if (cacheKey) {
+    const nowMs = Date.now();
+    prunePhotoUploadCache(nowMs);
+    const cached = recentVehiclePhotoUploads.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      const existingDoc = await getDb().queryOne(
+        'SELECT * FROM rider_verification_documents WHERE id = $1 AND rider_id = $2 LIMIT 1',
+        [cached.docId, params.riderId],
+      );
+      if (existingDoc) {
+        return {
+          document: mapRiderDocRow(existingDoc),
+          reapprovalTriggered: cached.reapprovalTriggered,
+        };
+      }
+      recentVehiclePhotoUploads.delete(cacheKey);
+    }
+  }
+
   const validated = validateVerificationImageBuffer({
     buffer: params.buffer,
     declaredMimeType: params.declaredMimeType,
@@ -288,53 +388,68 @@ export async function uploadRiderVehiclePhoto(params: {
   const cleanName = sanitizeFilename(params.originalFilename);
   const nowIso = new Date().toISOString();
 
-  const reapprovalTriggered = await withTransaction(async (tx) => {
-    const rider = await tx.queryOne<{
-      id: string;
-      verification_status: RiderVerificationStatus;
-      availability_status: string;
-    }>('SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1', [
-      params.riderId,
-    ]);
-    if (!rider) throw new NotFoundError('Rider profile not found.');
-    if (rider.verification_status === 'SUSPENDED') {
-      throw new ForbiddenError('Suspended rider accounts cannot upload verification documents.');
-    }
-    if (rider.availability_status === 'ON_DELIVERY') {
-      throw new ConflictError('Cannot replace vehicle ownership photograph during an active delivery.');
-    }
+  let reapprovalTriggered: boolean;
+  try {
+    reapprovalTriggered = await withTransaction(async (tx) => {
+      const rider = await tx.queryOne<{
+        id: string;
+        verification_status: RiderVerificationStatus;
+        availability_status: string;
+      }>('SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1', [
+        params.riderId,
+      ]);
+      if (!rider) throw new NotFoundError('Rider profile not found.');
+      if (rider.verification_status === 'SUSPENDED') {
+        throw new ForbiddenError('Suspended rider accounts cannot upload verification documents.');
+      }
+      if (rider.availability_status === 'ON_DELIVERY') {
+        throw new ConflictError('Cannot replace vehicle ownership photograph during an active delivery.');
+      }
 
-    await tx.execute(
-      `INSERT INTO rider_verification_documents (
-         id, rider_id, document_type, original_filename, mime_type, size_bytes,
-         storage_path, verification_status, created_at
-       ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
-      [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso],
-    );
-
-    await tx.execute(
-      `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [storagePath, validated.mimeType, validated.sizeBytes, params.buffer, nowIso],
-    );
-
-    const wasApproved = rider.verification_status === 'APPROVED';
-    if (wasApproved) {
       await tx.execute(
-        `UPDATE rider_profiles
-         SET verification_status = 'PENDING_REVIEW',
-             availability_status = 'OFFLINE',
-             operational_state = 'OFFLINE',
-             updated_at = $1
-         WHERE id = $2`,
-        [nowIso, params.riderId],
+        `INSERT INTO rider_verification_documents (
+           id, rider_id, document_type, original_filename, mime_type, size_bytes,
+           storage_path, verification_status, created_at
+         ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
+        [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso],
       );
-    }
 
-    return wasApproved;
-  });
+      await tx.execute(
+        `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [storagePath, validated.mimeType, validated.sizeBytes, params.buffer, nowIso],
+      );
+
+      const wasApproved = rider.verification_status === 'APPROVED';
+      if (wasApproved) {
+        await tx.execute(
+          `UPDATE rider_profiles
+           SET verification_status = 'PENDING_REVIEW',
+               availability_status = 'OFFLINE',
+               operational_state = 'OFFLINE',
+               updated_at = $1
+           WHERE id = $2`,
+          [nowIso, params.riderId],
+        );
+      }
+
+      return wasApproved;
+    });
+  } catch (err) {
+    if (err && typeof err === 'object') {
+      (err as { failureStage?: string }).failureStage = 'vehicle_photo_upload';
+    }
+    throw err;
+  }
 
   const docRow = (await getDb().queryOne('SELECT * FROM rider_verification_documents WHERE id = $1', [docId]))!;
+  if (cacheKey) {
+    recentVehiclePhotoUploads.set(cacheKey, {
+      docId,
+      reapprovalTriggered,
+      expiresAtMs: Date.now() + PHOTO_UPLOAD_IDEMPOTENCY_TTL_MS,
+    });
+  }
   return {
     document: mapRiderDocRow(docRow),
     reapprovalTriggered,
@@ -343,51 +458,67 @@ export async function uploadRiderVehiclePhoto(params: {
 
 export async function submitRiderVerification(riderId: string, userId: string): Promise<RiderProfileRecord> {
   const nowIso = new Date().toISOString();
-  await withTransaction(async (tx) => {
-    const rider = await tx.queryOne<{
-      id: string;
-      verification_status: RiderVerificationStatus;
-    }>('SELECT id, verification_status FROM rider_profiles WHERE id = $1 LIMIT 1', [riderId]);
-    if (!rider) throw new NotFoundError('Rider profile not found.');
+  let wasAlreadyPending = false;
 
-    if (rider.verification_status === 'SUSPENDED') {
-      throw new ForbiddenError('Suspended rider accounts must contact operations.');
-    }
-    if (rider.verification_status === 'APPROVED') {
-      throw new ConflictError('Your rider profile is already approved.');
-    }
+  try {
+    await withTransaction(async (tx) => {
+      const rider = await tx.queryOne<{
+        id: string;
+        verification_status: RiderVerificationStatus;
+      }>('SELECT id, verification_status FROM rider_profiles WHERE id = $1 LIMIT 1', [riderId]);
+      if (!rider) throw new NotFoundError('Rider profile not found.');
 
-    const docsCount = await tx.queryOne<{ c: number | string }>(
-      `SELECT COUNT(*)::int AS c FROM rider_verification_documents
-       WHERE rider_id = $1 AND document_type = 'MOTORCYCLE_OWNERSHIP'`,
-      [riderId],
-    );
-    if (Number(docsCount?.c ?? 0) === 0) {
-      throw new AppError(
-        400,
-        'VEHICLE_PHOTO_REQUIRED',
-        'Upload photographic proof of motorcycle ownership before submitting for review.',
+      if (rider.verification_status === 'SUSPENDED') {
+        throw new ForbiddenError('Suspended rider accounts must contact operations.');
+      }
+      if (rider.verification_status === 'APPROVED') {
+        throw new ConflictError('Your rider profile is already approved.');
+      }
+
+      const docsCount = await tx.queryOne<{ c: number | string }>(
+        `SELECT COUNT(*)::int AS c FROM rider_verification_documents
+         WHERE rider_id = $1 AND document_type = 'MOTORCYCLE_OWNERSHIP'`,
+        [riderId],
       );
+      if (Number(docsCount?.c ?? 0) === 0) {
+        throw new AppError(
+          400,
+          'VEHICLE_PHOTO_REQUIRED',
+          'Upload photographic proof of motorcycle ownership before submitting for review.',
+        );
+      }
+
+      if (rider.verification_status === 'PENDING_REVIEW') {
+        wasAlreadyPending = true;
+        return;
+      }
+
+      await tx.execute(
+        `UPDATE rider_profiles
+         SET verification_status = 'PENDING_REVIEW',
+             rejection_reason = NULL,
+             updated_at = $1
+         WHERE id = $2`,
+        [nowIso, riderId],
+      );
+    });
+  } catch (err) {
+    if (err && typeof err === 'object') {
+      (err as { failureStage?: string }).failureStage = 'verification_submission';
     }
+    throw err;
+  }
 
-    await tx.execute(
-      `UPDATE rider_profiles
-       SET verification_status = 'PENDING_REVIEW',
-           rejection_reason = NULL,
-           updated_at = $1
-       WHERE id = $2`,
-      [nowIso, riderId],
-    );
-  });
+  if (!wasAlreadyPending) {
+    await createNotificationSafe({
+      userId,
+      title: 'Verification Submitted',
+      message: 'Your motorcycle ownership document is queued for Nítòsí operations review.',
+      category: 'SYSTEM',
+    });
 
-  await createNotificationSafe({
-    userId,
-    title: 'Verification Submitted',
-    message: 'Your motorcycle ownership document is queued for Nítòsí operations review.',
-    category: 'SYSTEM',
-  });
-
-  publishRealtimeEvent('ops:dispatch', 'rider:verification_submitted', { riderId });
+    publishRealtimeEvent('ops:dispatch', 'rider:verification_submitted', { riderId });
+  }
 
   const updated = (await getDb().queryOne(
     `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,

@@ -62,7 +62,7 @@ export function createApiApp() {
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-Requested-With, X-Request-Id, X-Correlation-Id, X-Admin-Passcode, X-Filename',
+          'Content-Type, Authorization, X-Requested-With, X-Request-Id, X-Correlation-Id, X-Admin-Passcode, X-Filename, X-Upload-Idempotency-Key',
         );
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
       } else if (req.method === 'OPTIONS') {
@@ -78,14 +78,20 @@ export function createApiApp() {
     next();
   });
 
-  app.use(
-    express.json({
-      limit: '1mb',
-      verify: (req, _res, buf) => {
-        (req as unknown as { rawBody?: string }).rawBody = buf.toString('utf8');
-      },
-    }),
-  );
+  const defaultJsonParser = express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => {
+      (req as unknown as { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  });
+
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && req.path === '/api/rider/verification/vehicle-photo') {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   // Basic security headers appropriate for iframe preview and production hosting
   app.use((_req, res, next) => {
