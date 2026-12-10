@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { validateServerEnv } from '../src/server/config/env';
+import { validatePostgresUrl } from '../src/server/config/env';
 import { closeDb, checkDatabaseHealth } from '../src/server/db/client';
 import {
   ensureOptionalPostGisSpatialIndex,
@@ -13,7 +13,27 @@ import { assertSeedAllowed } from '../src/server/config/demoConfig';
 import { seedInitialData } from '../src/server/db/seed';
 
 async function main() {
-  validateServerEnv({ requireDatabase: true });
+  const isReleaseMode = process.argv.includes('--release');
+
+  if (isReleaseMode) {
+    if (process.env.NITOSI_SKIP_BUILD_MIGRATE === 'true') {
+      console.log('[migrate-postgres] Release migration skipped (NITOSI_SKIP_BUILD_MIGRATE=true).');
+      return;
+    }
+    if (!process.env.DATABASE_URL?.trim()) {
+      console.log('[migrate-postgres] Release migration skipped (DATABASE_URL not set in build environment).');
+      return;
+    }
+  }
+
+  process.env.DATABASE_URL = validatePostgresUrl(process.env.DATABASE_URL, 'DATABASE_URL');
+  if (process.env.DIRECT_DATABASE_URL?.trim()) {
+    process.env.DIRECT_DATABASE_URL = validatePostgresUrl(
+      process.env.DIRECT_DATABASE_URL,
+      'DIRECT_DATABASE_URL',
+    );
+  }
+
   const health = await checkDatabaseHealth();
   console.log(`[migrate-postgres] Connected to PostgreSQL (${health.latencyMs}ms).`);
 
@@ -36,6 +56,17 @@ async function main() {
     );
     await closeDb();
     process.exit(readiness.ready ? 0 : 2);
+  }
+
+  if (isReleaseMode) {
+    const preReadiness = await verifyDatabaseSchemaReady().catch(() => null);
+    if (preReadiness?.ready) {
+      console.log(
+        `[migrate-postgres] Release schema already verified (${preReadiness.appliedMigrations.length} migrations applied); nothing to do.`,
+      );
+      await closeDb();
+      return;
+    }
   }
 
   console.log('[migrate-postgres] Running migrations...');
