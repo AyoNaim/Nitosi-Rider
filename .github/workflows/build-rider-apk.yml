@@ -36,14 +36,16 @@ jobs:
       - name: Install mobile dependencies
         run: npm ci --legacy-peer-deps --no-audit --no-fund
 
-      - name: Verify Expo SDK compatibility & autolinking (ExpoAsset)
+      - name: Verify Expo SDK compatibility & autolinking (Asset, FileSystem, ImagePicker, Updates)
         run: |
           npx expo install --check
           ./node_modules/.bin/expo-modules-autolinking search --platform android --json | node -e "
             const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-            if (!data['expo-asset']) {
-              console.error('Missing expo-asset in expo-modules-autolinking output!');
-              process.exit(1);
+            for (const pkg of ['expo-asset', 'expo-file-system', 'expo-image-picker', 'expo-image-loader', 'expo-updates']) {
+              if (!data[pkg]) {
+                console.error('Missing ' + pkg + ' in expo-modules-autolinking output!');
+                process.exit(1);
+              }
             }
             console.log('Verified autolinking modules:', Object.keys(data).join(', '));
           "
@@ -90,7 +92,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease -PNITOSI_SPLIT_ABIS=true -PNITOSI_UNIVERSAL_APK=true ${{ steps.signing.outputs.gradle_args }} --no-daemon
 
-      - name: Verify ExpoAssetPackage was compiled into ExpoModulesPackageList
+      - name: Verify required Expo modules were compiled into ExpoModulesPackageList
         run: |
           PKG_LIST=$(find android node_modules/expo/android -name "ExpoModulesPackageList.java" 2>/dev/null | head -n 1)
           if [ -z "$PKG_LIST" ]; then
@@ -99,7 +101,12 @@ jobs:
           fi
           echo "Found ExpoModulesPackageList at: $PKG_LIST"
           grep -qn "expo.modules.asset.AssetModule" "$PKG_LIST"
-          grep -n "AssetModule" "$PKG_LIST"
+          grep -qn "expo.modules.filesystem.FileSystemPackage" "$PKG_LIST"
+          grep -qn "expo.modules.filesystem.FileSystemModule" "$PKG_LIST"
+          grep -qn "expo.modules.imagepicker.ImagePickerModule" "$PKG_LIST"
+          grep -qn "expo.modules.imageloader.ImageLoaderPackage" "$PKG_LIST"
+          grep -qn "expo.modules.updates.UpdatesPackage" "$PKG_LIST"
+          grep -n "AssetModule\|FileSystem\|ImagePicker\|ImageLoader\|UpdatesPackage" "$PKG_LIST"
 
       - name: Report APK sizes
         run: |

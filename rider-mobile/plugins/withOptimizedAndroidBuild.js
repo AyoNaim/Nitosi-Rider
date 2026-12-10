@@ -20,6 +20,7 @@ ${PROGUARD_MARKER}
 -keep class expo.modules.** { *; }
 -keepclassmembers class * extends expo.modules.kotlin.modules.Module { *; }
 -keepclassmembers class * implements expo.modules.core.interfaces.InternalModule { *; }
+-keepclassmembers class * implements expo.modules.core.interfaces.Package { *; }
 -dontwarn expo.modules.**
 
 # Glide (expo-image-loader), Android Image Cropper, ExifInterface, FileProvider
