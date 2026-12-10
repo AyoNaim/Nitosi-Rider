@@ -1,3 +1,5 @@
+import type { DispatchEligibilitySummary, DispatchRuntimeConfigSummary } from '../shared/types';
+
 export interface OpsRiderLocation {
   riderId: string;
   latitude: number;
@@ -62,6 +64,7 @@ export interface OpsRider {
   latestLocation: OpsRiderLocation | null;
   documents: OpsRiderDoc[];
   activeDelivery: OpsActiveDeliverySummary | null;
+  dispatchEligibility?: DispatchEligibilitySummary;
 }
 
 export interface OpsCandidateSnapshot {
@@ -193,6 +196,7 @@ export interface OpsOrderRow {
 export interface OpsDispatchOverview {
   postGisEnabled: boolean;
   demoDataEnabled?: boolean;
+  dispatchConfig?: DispatchRuntimeConfigSummary;
   routingProvider: 'VALHALLA' | 'OSRM' | 'OSOGBO_FALLBACK';
   riders: OpsRider[];
   cycles: OpsDispatchCycle[];

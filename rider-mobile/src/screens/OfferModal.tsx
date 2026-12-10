@@ -15,12 +15,13 @@ import type { DeliveryOffer } from '../types';
 
 interface OfferModalProps {
   offer: DeliveryOffer | null;
+  clockOffsetMs?: number;
   onDismiss: () => void;
   onAccepted: () => Promise<void>;
   onDeclined: () => Promise<void>;
 }
 
-export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferModalProps) {
+export function OfferModal({ offer, clockOffsetMs = 0, onDismiss, onAccepted, onDeclined }: OfferModalProps) {
   const notify = useNotify();
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [submitting, setSubmitting] = useState<'accept' | 'decline' | null>(null);
@@ -29,13 +30,14 @@ export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferMo
     if (!offer) return;
     notify.dismissByKey('offer-outcome');
     const updateRemaining = () => {
-      const diffSec = Math.max(0, Math.ceil((Date.parse(offer.expiresAt) - Date.now()) / 1000));
+      const alignedNowMs = Date.now() + clockOffsetMs;
+      const diffSec = Math.max(0, Math.ceil((Date.parse(offer.expiresAt) - alignedNowMs) / 1000));
       setSecondsLeft(diffSec);
     };
     updateRemaining();
     const id = setInterval(updateRemaining, 500);
     return () => clearInterval(id);
-  }, [notify, offer?.id, offer?.expiresAt]);
+  }, [notify, offer?.id, offer?.expiresAt, clockOffsetMs]);
 
   if (!offer) return null;
 
@@ -56,6 +58,7 @@ export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferMo
         notify.warning('This delivery was already claimed or expired.', {
           dedupeKey: 'offer-outcome',
         });
+        await onDeclined().catch(() => {});
       } else {
         notify.error(err instanceof Error ? err.message : 'Unable to accept offer.', {
           dedupeKey: 'offer-outcome',

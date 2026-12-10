@@ -10,6 +10,7 @@ import {
   setSessionCookie,
 } from '../middleware/auth';
 import { AppError, asyncHandler, NotFoundError } from '../middleware/errorHandler';
+import { emitStructuredLog } from '../middleware/requestLogger';
 import { rateLimit } from '../middleware/rateLimit';
 import { getDb, toBool, toNum } from '../db/client';
 import {
@@ -114,7 +115,21 @@ riderRouter.get(
         ? await Promise.all([getRiderActiveDelivery(ctx.riderId), listRiderPendingOffers(ctx.riderId)])
         : [null, []];
 
+    const serverTime = new Date().toISOString();
+    if (pendingOffers.length > 0) {
+      emitStructuredLog('info', 'dispatch_rider_fetched_offers', {
+        tag: '[DISPATCH]',
+        message: `[DISPATCH] Rider acknowledged/fetched pending offers via /me`,
+        endpoint: '/api/rider/me',
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        pendingOfferCount: pendingOffers.length,
+        offerIds: pendingOffers.map((o) => o.id),
+      });
+    }
+
     res.json({
+      serverTime,
       user: ctx.user,
       rider: workspace.rider,
       documents: workspace.documents,
@@ -383,7 +398,21 @@ riderRouter.get(
       listRiderPendingOffers(ctx.riderId),
       getRiderActiveDelivery(ctx.riderId),
     ]);
+    const serverTime = new Date().toISOString();
+    if (offers.length > 0 || ctx.availabilityStatus === 'ONLINE') {
+      emitStructuredLog('info', 'dispatch_rider_fetched_jobs', {
+        tag: '[DISPATCH]',
+        message: `[DISPATCH] Rider queried /jobs`,
+        endpoint: '/api/rider/jobs',
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        pendingOfferCount: offers.length,
+        offerIds: offers.map((o) => o.id),
+        hasActiveDelivery: Boolean(activeDelivery),
+      });
+    }
     res.json({
+      serverTime,
       riderId: ctx.riderId,
       availabilityStatus: ctx.availabilityStatus,
       operationalState: ctx.operationalState,
@@ -401,7 +430,19 @@ riderRouter.get(
       await runPendingBackgroundJobsThrottled(4_000);
     }
     const offers = await listRiderPendingOffers(ctx.riderId);
-    res.json({ offers });
+    const serverTime = new Date().toISOString();
+    if (offers.length > 0 || ctx.availabilityStatus === 'ONLINE') {
+      emitStructuredLog('info', 'dispatch_rider_polled_offers', {
+        tag: '[DISPATCH]',
+        message: `[DISPATCH] Rider queried /offers`,
+        endpoint: '/api/rider/offers',
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        pendingOfferCount: offers.length,
+        offerIds: offers.map((o) => o.id),
+      });
+    }
+    res.json({ serverTime, offers });
   }),
 );
 

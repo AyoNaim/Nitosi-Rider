@@ -3917,6 +3917,14 @@ function registerSseClient(client) {
     sseClients.delete(client);
   };
 }
+async function flushRealtimeBroadcasts(timeoutMs = 2500) {
+  if (inFlightBroadcasts.size === 0) return;
+  const pending = Array.from(inFlightBroadcasts);
+  await Promise.race([
+    Promise.allSettled(pending),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs))
+  ]);
+}
 function publishRealtimeEvent(channel, event, data) {
   const payload = {
     channel,
@@ -3925,6 +3933,7 @@ function publishRealtimeEvent(channel, event, data) {
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
   };
   const serialized = JSON.stringify(payload);
+  let localSubscribersReached = 0;
   for (const client of sseClients) {
     if (client.channels.has(channel)) {
       try {
@@ -3932,6 +3941,7 @@ function publishRealtimeEvent(channel, event, data) {
 data: ${serialized}
 
 `);
+        localSubscribersReached += 1;
       } catch {
         sseClients.delete(client);
       }
@@ -3941,41 +3951,95 @@ data: ${serialized}
     if (client.channels.has(channel) && client.ws.readyState === WebSocket.OPEN) {
       try {
         client.ws.send(serialized);
+        localSubscribersReached += 1;
       } catch {
         wsClients.delete(client);
       }
     }
   }
+  const isDispatchEvent = event.startsWith("offer:") || event.startsWith("dispatch:") || event.startsWith("delivery:");
   const supabaseUrl = process.env.SUPABASE_URL?.trim();
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (supabaseUrl && serviceRoleKey) {
-    fetch(`${supabaseUrl.replace(/\/$/, "")}/realtime/v1/api/broadcast`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: serviceRoleKey,
-        Authorization: `Bearer ${serviceRoleKey}`
-      },
-      body: JSON.stringify({
-        messages: [
-          {
-            topic: channel,
+    const reqPromise = (async () => {
+      try {
+        const res = await fetch(`${supabaseUrl.replace(/\/$/, "")}/realtime/v1/api/broadcast`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`
+          },
+          body: JSON.stringify({
+            messages: [
+              {
+                topic: channel,
+                event,
+                payload,
+                private: true
+              }
+            ]
+          })
+        });
+        if (!res.ok) {
+          const responseSnippet = (await res.text().catch(() => "")).slice(0, 200);
+          emitStructuredLog("warn", "dispatch_realtime_broadcast_http_error", {
+            tag: "[DISPATCH]",
+            message: `[DISPATCH] Realtime event publish failed for ${channel} (${event})`,
+            channel,
             event,
-            payload,
-            private: true
-          }
-        ]
-      })
-    }).catch((err) => {
-      emitStructuredLog("warn", "supabase_realtime_broadcast_failed", {
-        channel,
-        event,
-        message: err instanceof Error ? err.message : String(err)
-      });
+            httpStatus: res.status,
+            responseSnippet,
+            localSubscribersReached
+          });
+          return localSubscribersReached > 0;
+        }
+        if (isDispatchEvent) {
+          emitStructuredLog("info", "dispatch_realtime_event_published", {
+            tag: "[DISPATCH]",
+            message: `[DISPATCH] Realtime event published to ${channel} (${event})`,
+            channel,
+            event,
+            transport: "supabase_broadcast",
+            localSubscribersReached,
+            orderId: typeof data.orderId === "string" ? data.orderId : data.offer?.orderId,
+            offerId: typeof data.offerId === "string" ? data.offerId : data.offer?.id
+          });
+        }
+        return true;
+      } catch (err) {
+        emitStructuredLog("warn", "supabase_realtime_broadcast_failed", {
+          tag: "[DISPATCH]",
+          message: `[DISPATCH] Realtime event publish error for ${channel} (${event})`,
+          channel,
+          event,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          localSubscribersReached
+        });
+        return localSubscribersReached > 0;
+      }
+    })();
+    inFlightBroadcasts.add(reqPromise);
+    reqPromise.finally(() => {
+      inFlightBroadcasts.delete(reqPromise);
+    });
+    return reqPromise;
+  }
+  if (isDispatchEvent) {
+    emitStructuredLog("info", "dispatch_realtime_event_published", {
+      tag: "[DISPATCH]",
+      message: `[DISPATCH] Realtime event published locally on ${channel} (${event})`,
+      channel,
+      event,
+      transport: localSubscribersReached > 0 ? "local_ws_sse" : "no_active_local_socket_api_poll_fallback",
+      localSubscribersReached,
+      orderId: typeof data.orderId === "string" ? data.orderId : data.offer?.orderId,
+      offerId: typeof data.offerId === "string" ? data.offerId : data.offer?.id
     });
   }
+  return Promise.resolve(true);
 }
-var sseClients, wsClients;
+var sseClients, wsClients, inFlightBroadcasts;
 var init_realtimeService = __esm({
   "src/server/services/realtimeService.ts"() {
     init_client();
@@ -3983,6 +4047,7 @@ var init_realtimeService = __esm({
     init_requestLogger();
     sseClients = /* @__PURE__ */ new Set();
     wsClients = /* @__PURE__ */ new Set();
+    inFlightBroadcasts = /* @__PURE__ */ new Set();
   }
 });
 
@@ -4599,17 +4664,209 @@ var init_locationService = __esm({
 var dispatchService_exports = {};
 __export(dispatchService_exports, {
   DEFAULT_DISPATCH_CONFIG: () => DEFAULT_DISPATCH_CONFIG,
+  DEFAULT_DISPATCH_MAX_RADIUS_KM: () => DEFAULT_DISPATCH_MAX_RADIUS_KM,
+  MAX_TESTING_RADIUS_KM: () => MAX_TESTING_RADIUS_KM,
+  OSOGBO_DISPATCH_CENTER: () => OSOGBO_DISPATCH_CENTER,
   acceptDeliveryOffer: () => acceptDeliveryOffer,
   declineDeliveryOffer: () => declineDeliveryOffer,
   dispatchOrderWave: () => dispatchOrderWave,
+  evaluateFleetDispatchEligibility: () => evaluateFleetDispatchEligibility,
+  evaluateRiderDispatchEligibility: () => evaluateRiderDispatchEligibility,
+  getConfiguredDispatchConfig: () => getConfiguredDispatchConfig,
   getDispatchCycleByOrderId: () => getDispatchCycleByOrderId,
+  getDispatchRuntimeConfig: () => getDispatchRuntimeConfig,
+  isOutOfTownTestingEnabled: () => isOutOfTownTestingEnabled,
   listRiderPendingOffers: () => listRiderPendingOffers,
   processExpiredDispatchOffers: () => processExpiredDispatchOffers
 });
 import crypto7 from "node:crypto";
+function isOutOfTownTestingEnabled() {
+  return process.env.DISPATCH_OUT_OF_TOWN_TESTING?.trim().toLowerCase() === "true";
+}
+function getDispatchRuntimeConfig() {
+  const outOfTownTestingEnabled = isOutOfTownTestingEnabled();
+  const rawKm = process.env.DISPATCH_MAX_RADIUS_KM?.trim();
+  const parsedKm = rawKm ? Number(rawKm) : NaN;
+  const configuredKm = Number.isFinite(parsedKm) && parsedKm > 0 ? Math.min(MAX_TESTING_RADIUS_KM, Math.max(1, parsedKm)) : DEFAULT_DISPATCH_MAX_RADIUS_KM;
+  const maxRadiusKm = outOfTownTestingEnabled ? Math.max(configuredKm, MAX_TESTING_RADIUS_KM) : configuredKm;
+  return {
+    defaultRadiusKm: DEFAULT_DISPATCH_MAX_RADIUS_KM,
+    maxRadiusKm,
+    outOfTownTestingEnabled,
+    testingModeActive: outOfTownTestingEnabled || maxRadiusKm > DEFAULT_DISPATCH_MAX_RADIUS_KM
+  };
+}
+function getConfiguredDispatchConfig(base = DEFAULT_DISPATCH_CONFIG) {
+  const runtime = getDispatchRuntimeConfig();
+  const maxMeters = Math.round(runtime.maxRadiusKm * 1e3);
+  if (maxMeters === 1e4) {
+    return base;
+  }
+  if (maxMeters <= base.waveRadiiMeters[3]) {
+    return {
+      ...base,
+      waveRadiiMeters: [
+        Math.min(base.waveRadiiMeters[0], maxMeters),
+        Math.min(base.waveRadiiMeters[1], maxMeters),
+        Math.min(base.waveRadiiMeters[2], maxMeters),
+        maxMeters
+      ]
+    };
+  }
+  const wave3Meters = Math.max(base.waveRadiiMeters[2], Math.round(maxMeters * 0.4));
+  return {
+    ...base,
+    waveRadiiMeters: [
+      base.waveRadiiMeters[0],
+      base.waveRadiiMeters[2],
+      Math.min(maxMeters, wave3Meters),
+      maxMeters
+    ]
+  };
+}
 function computeRiderEarningsKobo(deliveryFeeKobo, isEmergencyRescue) {
   const base = Math.max(5e4, Math.round((deliveryFeeKobo || 75e3) * 0.8));
   return isEmergencyRescue ? base + 25e3 : base;
+}
+function evaluateRiderDispatchEligibility(rider, context) {
+  const nowMs = context.nowMs ?? Date.now();
+  const appEnv = context.appEnvironment ?? getAppEnvironment();
+  const reasons = [];
+  if (rider.verificationStatus !== "APPROVED") {
+    reasons.push(`Not approved (${rider.verificationStatus})`);
+  }
+  if (rider.availabilityStatus !== "ONLINE") {
+    reasons.push(`Unavailable (${rider.availabilityStatus})`);
+  }
+  if (!rider.locationPermissionGranted) {
+    reasons.push("Location permission not granted");
+  }
+  if (rider.activeDeliveryCount > 0) {
+    reasons.push("Already on active delivery");
+  }
+  if (context.excludeRiderId && rider.riderId === context.excludeRiderId) {
+    reasons.push("Excluded SOS/incident rider");
+  }
+  if ((rider.priorPendingOrAcceptedCount ?? 0) > 0) {
+    reasons.push("Already has an active or accepted offer for this order");
+  }
+  if ((rider.priorDeclinedCount ?? 0) > 0) {
+    reasons.push("Cooldown: declined this order");
+  }
+  if (!context.demoDataEnabled && rider.isDemo) {
+    reasons.push("Demo rider excluded while ENABLE_DEMO_DATA=false");
+  } else if (context.orderIsDemo !== void 0) {
+    if (context.orderIsDemo && !rider.isDemo) {
+      reasons.push("Demo order restricted to demo riders (real rider excluded)");
+    } else if (!context.orderIsDemo && rider.isDemo && appEnv !== "test") {
+      reasons.push("Live customer order restricted to non-demo riders");
+    }
+  }
+  let straightLineMeters = 0;
+  let distanceFromOsogboMeters = null;
+  let gpsFreshnessSeconds = null;
+  let outsideDefaultOsogboRadius = false;
+  if (rider.latitude === null || rider.longitude === null || !rider.receivedAt) {
+    reasons.push("No GPS reading recorded");
+  } else {
+    const receivedMs = Date.parse(String(rider.receivedAt));
+    if (Number.isNaN(receivedMs)) {
+      reasons.push("Invalid GPS timestamp");
+    } else {
+      const ageMs = Math.max(0, nowMs - receivedMs);
+      gpsFreshnessSeconds = Math.round(ageMs / 1e3);
+      if (ageMs > RIDER_LOCATION_STALE_THRESHOLD_MS) {
+        reasons.push(`Stale GPS position (>5m old; ${Math.round(ageMs / 6e4)}m ago)`);
+      }
+    }
+    const acc = rider.accuracyMeters ?? 999;
+    if (acc > GPS_MAX_ACCURACY_METERS) {
+      reasons.push(`Insufficient GPS accuracy (\xB1${Math.round(acc)}m > ${GPS_MAX_ACCURACY_METERS}m)`);
+    }
+    straightLineMeters = Math.round(
+      haversineDistanceMeters(rider.latitude, rider.longitude, context.targetLat, context.targetLng)
+    );
+    distanceFromOsogboMeters = Math.round(
+      haversineDistanceMeters(
+        rider.latitude,
+        rider.longitude,
+        OSOGBO_DISPATCH_CENTER.lat,
+        OSOGBO_DISPATCH_CENTER.lng
+      )
+    );
+    outsideDefaultOsogboRadius = distanceFromOsogboMeters > DEFAULT_DISPATCH_MAX_RADIUS_KM * 1e3;
+    if (!context.outOfTownTestingEnabled && straightLineMeters > context.maxRadiusMeters) {
+      reasons.push(
+        `Outside ${Math.round(context.maxRadiusMeters / 1e3)}km dispatch radius (${(straightLineMeters / 1e3).toFixed(1)}km away)`
+      );
+    }
+  }
+  const eligible = reasons.length === 0;
+  const testingModeApplied = eligible && outsideDefaultOsogboRadius && (context.outOfTownTestingEnabled || context.maxRadiusMeters > DEFAULT_DISPATCH_MAX_RADIUS_KM * 1e3);
+  return {
+    eligible,
+    statusLabel: eligible ? testingModeApplied ? "ELIGIBLE (OUT-OF-TOWN TESTING)" : "ELIGIBLE FOR DISPATCH" : "NOT ELIGIBLE",
+    primaryReason: reasons[0] ?? null,
+    reasons,
+    distanceFromOsogboMeters,
+    outsideDefaultOsogboRadius,
+    gpsFreshnessSeconds,
+    testingModeApplied,
+    straightLineMeters
+  };
+}
+async function evaluateFleetDispatchEligibility() {
+  const db = getDb();
+  const runtimeConfig = getDispatchRuntimeConfig();
+  const demoEnabled = isDemoDataEnabled();
+  const maxRadiusMeters = Math.round(runtimeConfig.maxRadiusKm * 1e3);
+  const nowMs = Date.now();
+  const rowsRes = await db.query(
+    `SELECT rp.id AS rider_id, rp.full_name, rp.verification_status, rp.availability_status,
+            rp.location_permission_granted, rp.is_demo,
+            rll.latitude, rll.longitude, rll.accuracy_meters, rll.received_at,
+            (SELECT COUNT(*)::int FROM delivery_requests dr WHERE dr.rider_id = rp.id AND dr.status IN ('ASSIGNED','PICKED_UP','IN_TRANSIT')) AS active_delivery_count
+     FROM rider_profiles rp
+     LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
+     ${demoEnabled ? "" : "WHERE rp.is_demo = FALSE"}`
+  );
+  const eligibilityByRiderId = /* @__PURE__ */ new Map();
+  for (const r of rowsRes.rows) {
+    const res = evaluateRiderDispatchEligibility(
+      {
+        riderId: r.rider_id,
+        riderName: r.full_name,
+        verificationStatus: r.verification_status,
+        availabilityStatus: r.availability_status,
+        locationPermissionGranted: toBool(r.location_permission_granted),
+        isDemo: toBool(r.is_demo),
+        activeDeliveryCount: toInt(r.active_delivery_count),
+        latitude: r.latitude !== null ? toNum(r.latitude) : null,
+        longitude: r.longitude !== null ? toNum(r.longitude) : null,
+        accuracyMeters: r.accuracy_meters !== null ? toNum(r.accuracy_meters) : null,
+        receivedAt: r.received_at ? String(r.received_at) : null
+      },
+      {
+        targetLat: OSOGBO_DISPATCH_CENTER.lat,
+        targetLng: OSOGBO_DISPATCH_CENTER.lng,
+        maxRadiusMeters,
+        outOfTownTestingEnabled: runtimeConfig.outOfTownTestingEnabled,
+        demoDataEnabled: demoEnabled,
+        nowMs
+      }
+    );
+    eligibilityByRiderId.set(r.rider_id, {
+      eligible: res.eligible,
+      statusLabel: res.statusLabel,
+      primaryReason: res.primaryReason,
+      reasons: res.reasons,
+      distanceFromOsogboMeters: res.distanceFromOsogboMeters,
+      outsideDefaultOsogboRadius: res.outsideDefaultOsogboRadius,
+      gpsFreshnessSeconds: res.gpsFreshnessSeconds,
+      testingModeApplied: res.testingModeApplied
+    });
+  }
+  return { runtimeConfig, eligibilityByRiderId };
 }
 async function loadEligibleOrderForDispatch(db, orderId, options = {}) {
   const row = await db.queryOne(
@@ -4651,113 +4908,130 @@ async function loadEligibleOrderForDispatch(db, orderId, options = {}) {
       `Order status (${row.status}) must be READY or READY_FOR_DISPATCH before rider assignment.`
     );
   }
+  emitStructuredLog("info", "dispatch_order_eligible", {
+    tag: "[DISPATCH]",
+    message: `[DISPATCH] Order eligible for dispatch (${row.order_number})`,
+    orderId: row.id,
+    orderNumber: row.order_number,
+    orderCategory: row.order_category,
+    deliveryStatus: row.status,
+    isDemo: toBool(row.is_demo),
+    isEmergencyRescue: Boolean(options.isEmergencyRescue)
+  });
   return row;
 }
 async function discoverGeographicCandidates(params) {
   const db = getDb();
   const postGis = await isPostGisEnabled(db);
-  const staleCutoffIso = new Date(Date.now() - RIDER_LOCATION_STALE_THRESHOLD_MS).toISOString();
+  const runtimeConfig = getDispatchRuntimeConfig();
+  const demoEnabled = isDemoDataEnabled();
   const recentOfferCutoffIso = new Date(Date.now() - 30 * 60 * 1e3).toISOString();
-  const demoFilterClause = !isDemoDataEnabled() ? "AND rp.is_demo = FALSE" : params.orderIsDemo ? "AND rp.is_demo = TRUE" : getAppEnvironment() !== "test" ? "AND rp.is_demo = FALSE" : "";
+  const nowMs = Date.now();
+  const demoFilterClause = !demoEnabled ? "AND rp.is_demo = FALSE" : params.orderIsDemo ? "AND rp.is_demo = TRUE" : getAppEnvironment() !== "test" ? "AND rp.is_demo = FALSE" : "";
+  const skipSpatialBox = runtimeConfig.outOfTownTestingEnabled || params.radiusMeters >= 5e6;
   const latDelta = params.radiusMeters / 111e3;
   const lngDelta = params.radiusMeters / (111e3 * Math.max(0.2, Math.cos(params.pickupLat * Math.PI / 180)));
+  const selectColumns = `
+    rp.id AS rider_id, rp.user_id, rp.full_name, rp.verification_status, rp.availability_status,
+    rp.location_permission_granted, rp.is_demo, rp.idle_since_at, rp.declined_offers_count, rp.expired_offers_count,
+    rll.latitude, rll.longitude, rll.accuracy_meters, rll.received_at,
+    (SELECT COUNT(*)::int FROM delivery_offers do1 WHERE do1.order_id = $1 AND do1.rider_id = rp.id AND do1.status IN ('PENDING', 'ACCEPTED')) AS prior_pending_or_accepted_count,
+    (SELECT COUNT(*)::int FROM delivery_offers do_dec WHERE do_dec.order_id = $1 AND do_dec.rider_id = rp.id AND do_dec.status = 'DECLINED') AS prior_declined_count,
+    (SELECT COUNT(*)::int FROM delivery_offers do_exp WHERE do_exp.order_id = $1 AND do_exp.rider_id = rp.id AND do_exp.status = 'EXPIRED') AS prior_expired_count,
+    (SELECT COUNT(*)::int FROM delivery_offers do2 WHERE do2.rider_id = rp.id AND do2.created_at >= $2) AS recent_offer_count,
+    (SELECT COUNT(*)::int FROM delivery_requests dr WHERE dr.rider_id = rp.id AND dr.status IN ('ASSIGNED','PICKED_UP','IN_TRANSIT')) AS active_delivery_count
+  `;
+  const spatialWhere = skipSpatialBox ? "" : postGis ? `AND (rll.geo_point IS NULL OR ST_DWithin(rll.geo_point, ST_SetSRID(ST_MakePoint($3, $4), 4326)::geography, $5))` : `AND (rll.latitude IS NULL OR (rll.latitude BETWEEN $3 AND $4 AND rll.longitude BETWEEN $5 AND $6))`;
+  const queryParams = skipSpatialBox ? [params.orderId, recentOfferCutoffIso] : postGis ? [params.orderId, recentOfferCutoffIso, params.pickupLng, params.pickupLat, params.radiusMeters] : [
+    params.orderId,
+    recentOfferCutoffIso,
+    params.pickupLat - latDelta,
+    params.pickupLat + latDelta,
+    params.pickupLng - lngDelta,
+    params.pickupLng + lngDelta
+  ];
   const rowsRes = await db.query(
-    postGis ? `SELECT rp.id AS rider_id, rp.full_name, rp.verification_status, rp.availability_status,
-                rp.idle_since_at, rp.declined_offers_count, rp.expired_offers_count,
-                rll.latitude, rll.longitude, rll.accuracy_meters, rll.received_at,
-                (SELECT COUNT(*)::int FROM delivery_offers do1 WHERE do1.order_id = $1 AND do1.rider_id = rp.id) AS prior_order_offer_count,
-                (SELECT COUNT(*)::int FROM delivery_offers do2 WHERE do2.rider_id = rp.id AND do2.created_at >= $2) AS recent_offer_count,
-                (SELECT COUNT(*)::int FROM delivery_requests dr WHERE dr.rider_id = rp.id AND dr.status IN ('ASSIGNED','PICKED_UP','IN_TRANSIT')) AS active_delivery_count
-         FROM rider_profiles rp
-         LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
-         WHERE rp.verification_status = 'APPROVED'
-           ${demoFilterClause}
-           AND (rll.geo_point IS NULL OR ST_DWithin(rll.geo_point, ST_SetSRID(ST_MakePoint($3, $4), 4326)::geography, $5))` : `SELECT rp.id AS rider_id, rp.full_name, rp.verification_status, rp.availability_status,
-                rp.idle_since_at, rp.declined_offers_count, rp.expired_offers_count,
-                rll.latitude, rll.longitude, rll.accuracy_meters, rll.received_at,
-                (SELECT COUNT(*)::int FROM delivery_offers do1 WHERE do1.order_id = $1 AND do1.rider_id = rp.id) AS prior_order_offer_count,
-                (SELECT COUNT(*)::int FROM delivery_offers do2 WHERE do2.rider_id = rp.id AND do2.created_at >= $2) AS recent_offer_count,
-                (SELECT COUNT(*)::int FROM delivery_requests dr WHERE dr.rider_id = rp.id AND dr.status IN ('ASSIGNED','PICKED_UP','IN_TRANSIT')) AS active_delivery_count
-         FROM rider_profiles rp
-         LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
-         WHERE rp.verification_status = 'APPROVED'
-           ${demoFilterClause}
-           AND (rll.latitude IS NULL OR (rll.latitude BETWEEN $3 AND $4 AND rll.longitude BETWEEN $5 AND $6))`,
-    postGis ? [params.orderId, recentOfferCutoffIso, params.pickupLng, params.pickupLat, params.radiusMeters] : [
-      params.orderId,
-      recentOfferCutoffIso,
-      params.pickupLat - latDelta,
-      params.pickupLat + latDelta,
-      params.pickupLng - lngDelta,
-      params.pickupLng + lngDelta
-    ]
+    `SELECT ${selectColumns}
+     FROM rider_profiles rp
+     LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
+     WHERE rp.verification_status = 'APPROVED'
+       ${demoFilterClause}
+       ${spatialWhere}`,
+    queryParams
   );
-  const candidates = [];
+  const rawCandidates = [];
   const exclusions = [];
   for (const r of rowsRes.rows) {
-    if (params.excludeRiderId && r.rider_id === params.excludeRiderId) {
-      exclusions.push({ riderId: r.rider_id, riderName: r.full_name, reason: "Excluded SOS/incident rider" });
-      continue;
-    }
-    if (r.availability_status !== "ONLINE") {
-      exclusions.push({
+    const priorExpiredForOrderCount = toInt(r.prior_expired_count);
+    const evalRes = evaluateRiderDispatchEligibility(
+      {
         riderId: r.rider_id,
         riderName: r.full_name,
-        reason: `Unavailable (${r.availability_status})`
-      });
-      continue;
-    }
-    if (toInt(r.active_delivery_count) > 0) {
-      exclusions.push({ riderId: r.rider_id, riderName: r.full_name, reason: "Already on active delivery" });
-      continue;
-    }
-    if (toInt(r.prior_order_offer_count) > 0) {
-      exclusions.push({
-        riderId: r.rider_id,
-        riderName: r.full_name,
-        reason: "Cooldown: already offered this order"
-      });
-      continue;
-    }
-    if (r.latitude === null || r.longitude === null || !r.received_at) {
-      exclusions.push({ riderId: r.rider_id, riderName: r.full_name, reason: "No GPS reading recorded" });
-      continue;
-    }
-    if (r.received_at < staleCutoffIso) {
-      exclusions.push({ riderId: r.rider_id, riderName: r.full_name, reason: "Stale GPS position (>5m old)" });
-      continue;
-    }
-    if (toNum(r.accuracy_meters, 999) > GPS_MAX_ACCURACY_METERS) {
-      exclusions.push({ riderId: r.rider_id, riderName: r.full_name, reason: "Insufficient GPS accuracy" });
-      continue;
-    }
-    const straightLineMeters = Math.round(
-      haversineDistanceMeters(toNum(r.latitude), toNum(r.longitude), params.pickupLat, params.pickupLng)
+        verificationStatus: r.verification_status,
+        availabilityStatus: r.availability_status,
+        locationPermissionGranted: toBool(r.location_permission_granted),
+        isDemo: toBool(r.is_demo),
+        activeDeliveryCount: toInt(r.active_delivery_count),
+        latitude: r.latitude !== null ? toNum(r.latitude) : null,
+        longitude: r.longitude !== null ? toNum(r.longitude) : null,
+        accuracyMeters: r.accuracy_meters !== null ? toNum(r.accuracy_meters) : null,
+        receivedAt: r.received_at ? String(r.received_at) : null,
+        priorPendingOrAcceptedCount: toInt(r.prior_pending_or_accepted_count),
+        priorDeclinedCount: toInt(r.prior_declined_count),
+        priorExpiredCount: priorExpiredForOrderCount
+      },
+      {
+        targetLat: params.pickupLat,
+        targetLng: params.pickupLng,
+        maxRadiusMeters: params.radiusMeters,
+        outOfTownTestingEnabled: runtimeConfig.outOfTownTestingEnabled,
+        demoDataEnabled: demoEnabled,
+        orderIsDemo: params.orderIsDemo,
+        excludeRiderId: params.excludeRiderId,
+        nowMs
+      }
     );
-    if (straightLineMeters > params.radiusMeters) {
+    emitStructuredLog("info", "dispatch_rider_eligibility_evaluated", {
+      tag: "[DISPATCH]",
+      message: `[DISPATCH] Rider eligibility evaluated (${r.full_name}: ${evalRes.eligible ? "ELIGIBLE" : evalRes.primaryReason})`,
+      orderId: params.orderId,
+      riderId: r.rider_id,
+      userId: r.user_id,
+      eligibilityResult: evalRes.eligible ? "ELIGIBLE" : "EXCLUDED",
+      exclusionReason: evalRes.primaryReason,
+      distanceMeters: evalRes.straightLineMeters,
+      outsideDefaultOsogboRadius: evalRes.outsideDefaultOsogboRadius,
+      gpsFreshnessSeconds: evalRes.gpsFreshnessSeconds,
+      testingModeApplied: evalRes.testingModeApplied,
+      priorExpiredForOrderCount
+    });
+    if (!evalRes.eligible) {
       exclusions.push({
         riderId: r.rider_id,
         riderName: r.full_name,
-        reason: `Outside ${params.radiusMeters}m search ring (${straightLineMeters}m)`
+        reason: evalRes.primaryReason || "Ineligible for dispatch",
+        straightLineMeters: evalRes.straightLineMeters
       });
       continue;
     }
-    candidates.push({
+    rawCandidates.push({
       riderId: r.rider_id,
       riderName: r.full_name,
       latitude: toNum(r.latitude),
       longitude: toNum(r.longitude),
       accuracyMeters: toNum(r.accuracy_meters),
-      receivedAt: r.received_at,
+      receivedAt: String(r.received_at),
       availabilityStatus: r.availability_status,
       idleSinceAt: r.idle_since_at,
       declinedCount: toInt(r.declined_offers_count),
       expiredCount: toInt(r.expired_offers_count),
+      priorExpiredForOrderCount,
       recentOffersCount: toInt(r.recent_offer_count),
-      straightLineMeters
+      straightLineMeters: evalRes.straightLineMeters,
+      testingModeApplied: evalRes.testingModeApplied
     });
   }
-  return { candidates, exclusions };
+  return { candidates: rawCandidates, exclusions };
 }
 async function logDispatchAudit(db, params) {
   await db.execute(
@@ -4775,50 +5049,84 @@ async function logDispatchAudit(db, params) {
   );
 }
 async function dispatchOrderWave(orderId, options = {}) {
-  const cfg = options.config ?? DEFAULT_DISPATCH_CONFIG;
+  const cfg = options.config ?? getConfiguredDispatchConfig();
+  const runtimeConfig = getDispatchRuntimeConfig();
   const db = getDb();
   const order = await loadEligibleOrderForDispatch(db, orderId, {
     isEmergencyRescue: options.isEmergencyRescue
   });
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const existingDelivery = await db.queryOne(
-    "SELECT id, rider_id, status FROM delivery_requests WHERE order_id = $1 LIMIT 1",
-    [orderId]
-  );
-  if (existingDelivery && existingDelivery.rider_id && !options.isEmergencyRescue && existingDelivery.status !== "ISSUE_REPORTED") {
-    throw new ConflictError("Order already has an assigned rider.");
-  }
-  let cycle = await db.queryOne("SELECT * FROM dispatch_cycles WHERE order_id = $1 LIMIT 1", [orderId]);
-  const targetWave = options.forceWave ?? (cycle ? Math.min(4, toInt(cycle.current_wave) + 1) : 1);
-  const waveIdx = Math.max(0, Math.min(3, targetWave - 1));
-  const initialRadius = options.isEmergencyRescue ? cfg.waveRadiiMeters[Math.min(3, waveIdx + 1)] : cfg.waveRadiiMeters[waveIdx];
-  if (!cycle) {
-    const cycleId = crypto7.randomUUID();
-    await db.execute(
-      `INSERT INTO dispatch_cycles (
-         id, order_id, current_wave, current_radius_meters, status, is_emergency_rescue, is_demo, started_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)`,
-      [
-        cycleId,
-        orderId,
-        targetWave,
-        initialRadius,
-        options.isEmergencyRescue ? "EMERGENCY_RESCUE" : "SEARCHING",
-        Boolean(options.isEmergencyRescue),
-        toBool(order.is_demo),
-        nowIso
-      ]
+  const preCheck = await withTransaction(async (tx) => {
+    await tx.queryOne("SELECT id FROM orders WHERE id = $1 FOR UPDATE", [orderId]);
+    const existingDelivery = await tx.queryOne(
+      "SELECT id, rider_id, status FROM delivery_requests WHERE order_id = $1 FOR UPDATE",
+      [orderId]
     );
-    cycle = {
-      id: cycleId,
-      current_wave: targetWave,
-      status: options.isEmergencyRescue ? "EMERGENCY_RESCUE" : "SEARCHING",
-      is_emergency_rescue: Boolean(options.isEmergencyRescue),
-      started_at: nowIso
+    if (existingDelivery && existingDelivery.rider_id && !options.isEmergencyRescue && existingDelivery.status !== "ISSUE_REPORTED") {
+      throw new ConflictError("Order already has an assigned rider.");
+    }
+    const activePending = await tx.queryOne(
+      `SELECT COUNT(*)::int AS c FROM delivery_offers WHERE order_id = $1 AND status = 'PENDING' AND expires_at > NOW()`,
+      [orderId]
+    );
+    if (toInt(activePending?.c) > 0 && !options.forceWave && !options.isEmergencyRescue) {
+      return { skipDuplicate: true, cycle: null };
+    }
+    let cycle2 = await tx.queryOne("SELECT * FROM dispatch_cycles WHERE order_id = $1 FOR UPDATE", [orderId]);
+    const targetWave2 = options.forceWave ?? (cycle2 ? Math.min(4, toInt(cycle2.current_wave) + 1) : 1);
+    const waveIdx2 = Math.max(0, Math.min(3, targetWave2 - 1));
+    const initialRadius2 = options.isEmergencyRescue ? cfg.waveRadiiMeters[Math.min(3, waveIdx2 + 1)] : cfg.waveRadiiMeters[waveIdx2];
+    if (!cycle2) {
+      const cycleId = crypto7.randomUUID();
+      await tx.execute(
+        `INSERT INTO dispatch_cycles (
+           id, order_id, current_wave, current_radius_meters, status, is_emergency_rescue, is_demo, started_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+         ON CONFLICT (order_id) DO NOTHING`,
+        [
+          cycleId,
+          orderId,
+          targetWave2,
+          initialRadius2,
+          options.isEmergencyRescue ? "EMERGENCY_RESCUE" : "SEARCHING",
+          Boolean(options.isEmergencyRescue),
+          toBool(order.is_demo),
+          nowIso
+        ]
+      );
+      cycle2 = await tx.queryOne("SELECT * FROM dispatch_cycles WHERE order_id = $1 LIMIT 1", [orderId]);
+    }
+    return {
+      skipDuplicate: false,
+      cycle: cycle2,
+      targetWave: targetWave2,
+      waveIdx: waveIdx2,
+      initialRadius: initialRadius2
     };
+  });
+  if (preCheck.skipDuplicate) {
+    emitStructuredLog("info", "dispatch_duplicate_skipped", {
+      tag: "[DISPATCH]",
+      message: `[DISPATCH] Duplicate dispatch attempt skipped \u2014 active PENDING offer already exists`,
+      orderId,
+      orderNumber: order.order_number
+    });
+    return getDispatchCycleByOrderId(orderId);
   }
+  const { cycle, targetWave, waveIdx, initialRadius } = preCheck;
   const orderIsDemo = toBool(order.is_demo);
+  emitStructuredLog("info", "dispatch_process_started", {
+    tag: "[DISPATCH]",
+    message: `[DISPATCH] Dispatch process started (Wave ${targetWave})`,
+    orderId,
+    orderNumber: order.order_number,
+    dispatchCycleId: cycle.id,
+    dispatchWave: targetWave,
+    initialRadiusMeters: initialRadius,
+    testingModeActive: runtimeConfig.testingModeActive,
+    outOfTownTestingEnabled: runtimeConfig.outOfTownTestingEnabled
+  });
   let chosenRadius = initialRadius;
   let geoResult = await discoverGeographicCandidates({
     orderId,
@@ -4843,6 +5151,16 @@ async function dispatchOrderWave(orderId, options = {}) {
       if (geoResult.candidates.length > 0) break;
     }
   }
+  emitStructuredLog("info", "dispatch_candidates_identified", {
+    tag: "[DISPATCH]",
+    message: `[DISPATCH] Eligible rider candidates identified (${geoResult.candidates.length} eligible, ${geoResult.exclusions.length} excluded)`,
+    orderId,
+    dispatchCycleId: cycle.id,
+    dispatchWave: targetWave,
+    chosenRadiusMeters: chosenRadius,
+    eligibleCount: geoResult.candidates.length,
+    excludedCount: geoResult.exclusions.length
+  });
   const etaMatrix = await estimatePickupEtaMatrix(
     geoResult.candidates.map((c) => ({
       riderId: c.riderId,
@@ -4879,11 +5197,17 @@ async function dispatchOrderWave(orderId, options = {}) {
       eligible: true
     };
   });
-  scoredCandidates.sort((a, b) => a.candidateScore - b.candidateScore);
+  const priorExpiredMap = new Map(geoResult.candidates.map((c) => [c.riderId, c.priorExpiredForOrderCount]));
+  scoredCandidates.sort((a, b) => {
+    const aHasPriorExpired = (priorExpiredMap.get(a.riderId) ?? 0) > 0 ? 1 : 0;
+    const bHasPriorExpired = (priorExpiredMap.get(b.riderId) ?? 0) > 0 ? 1 : 0;
+    if (aHasPriorExpired !== bHasPriorExpired) return aHasPriorExpired - bHasPriorExpired;
+    return a.candidateScore - b.candidateScore;
+  });
   const excludedDebug = geoResult.exclusions.map((ex) => ({
     riderId: ex.riderId,
     riderName: ex.riderName,
-    straightLineMeters: 0,
+    straightLineMeters: ex.straightLineMeters,
     roadEtaSeconds: 0,
     roadDistanceMeters: 0,
     routingProvider: "OSOGBO_FALLBACK",
@@ -4919,7 +5243,7 @@ async function dispatchOrderWave(orderId, options = {}) {
         4,
         chosenRadius,
         new Date(nowMs + 3e4).toISOString(),
-        "No eligible approved online riders within search radius; escalated to Operations.",
+        runtimeConfig.testingModeActive ? "No eligible approved online riders with fresh GPS found." : "No eligible approved online riders within search radius; escalated to Operations.",
         JSON.stringify(fullSnapshot),
         nowIso,
         cycle.id
@@ -4932,11 +5256,20 @@ async function dispatchOrderWave(orderId, options = {}) {
       dispatchWave: targetWave,
       details: { chosenRadius, exclusionsCount: excludedDebug.length }
     });
-    publishRealtimeEvent("ops:dispatch", "dispatch:escalated", {
+    emitStructuredLog("warn", "dispatch_no_eligible_riders", {
+      tag: "[DISPATCH]",
+      message: `[DISPATCH] No eligible riders found \u2014 escalated to Ops`,
+      orderId,
+      dispatchCycleId: cycle.id,
+      dispatchWave: targetWave,
+      chosenRadiusMeters: chosenRadius,
+      excludedCount: excludedDebug.length
+    });
+    await publishRealtimeEvent("ops:dispatch", "dispatch:escalated", {
       orderId,
       orderNumber: order.order_number,
       businessName: order.business_name,
-      reason: "No eligible online riders within 10km; manual or retry dispatch needed."
+      reason: `No eligible online riders within ${Math.round(chosenRadius / 1e3)}km; manual or retry dispatch needed.`
     });
   } else {
     const nextStatus = options.isEmergencyRescue ? "EMERGENCY_RESCUE" : "SEARCHING";
@@ -4963,11 +5296,28 @@ async function dispatchOrderWave(orderId, options = {}) {
         cycle.id
       ]
     );
+    const publishPromises = [];
     for (const candidate of selected) {
+      emitStructuredLog("info", "dispatch_rider_selected", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Rider selected (${candidate.riderName})`,
+        orderId,
+        dispatchCycleId: cycle.id,
+        riderId: candidate.riderId,
+        dispatchWave: targetWave,
+        distanceMeters: candidate.straightLineMeters,
+        roadEtaSeconds: candidate.roadEtaSeconds,
+        score: candidate.candidateScore
+      });
+      const priorCountRow = await db.queryOne(
+        `SELECT COUNT(*)::int AS c FROM delivery_offers WHERE dispatch_cycle_id = $1 AND dispatch_wave = $2 AND rider_id = $3`,
+        [cycle.id, targetWave, candidate.riderId]
+      );
+      const attemptSeq = toInt(priorCountRow?.c) + 1;
       const offerId = crypto7.randomUUID();
-      const idempotencyKey = `offer:${cycle.id}:w${targetWave}:${candidate.riderId}`;
+      const idempotencyKey = `offer:${cycle.id}:w${targetWave}:a${attemptSeq}:${candidate.riderId}`;
       const rankingSummary = `Wave ${targetWave} \xB7 Road ETA ${Math.round(candidate.roadEtaSeconds / 60)}m (${candidate.routingProvider}) \xB7 Score ${candidate.candidateScore}`;
-      await db.execute(
+      const insertRes = await db.execute(
         `INSERT INTO delivery_offers (
            id, dispatch_cycle_id, order_id, rider_id, dispatch_wave, status,
            estimated_pickup_seconds, estimated_pickup_distance_meters, estimated_earnings_kobo,
@@ -4990,6 +5340,28 @@ async function dispatchOrderWave(orderId, options = {}) {
           expiresAtIso
         ]
       );
+      if (insertRes.rowCount === 0) {
+        emitStructuredLog("error", "dispatch_offer_persist_skipped", {
+          tag: "[DISPATCH]",
+          message: `[DISPATCH] Delivery offer database insert affected 0 rows (skipped broadcast)`,
+          orderId,
+          dispatchCycleId: cycle.id,
+          riderId: candidate.riderId,
+          offerId,
+          idempotencyKey
+        });
+        continue;
+      }
+      emitStructuredLog("info", "dispatch_offer_created", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Delivery offer created (${offerId})`,
+        orderId,
+        dispatchCycleId: cycle.id,
+        riderId: candidate.riderId,
+        offerId,
+        dispatchWave: targetWave,
+        expiresAt: expiresAtIso
+      });
       await db.execute(
         `UPDATE rider_profiles
          SET operational_state = CASE WHEN availability_status = 'ONLINE' THEN 'OFFER_RECEIVED' ELSE operational_state END,
@@ -5026,9 +5398,11 @@ async function dispatchOrderWave(orderId, options = {}) {
         acceptedAt: null,
         declinedAt: null
       };
-      publishRealtimeEvent(`rider:${candidate.riderId}`, "offer:received", {
-        offer: offerPayload
-      });
+      publishPromises.push(
+        publishRealtimeEvent(`rider:${candidate.riderId}`, "offer:received", {
+          offer: offerPayload
+        })
+      );
       const riderUser = await db.queryOne(
         "SELECT user_id FROM rider_profiles WHERE id = $1",
         [candidate.riderId]
@@ -5048,6 +5422,7 @@ async function dispatchOrderWave(orderId, options = {}) {
         dispatchWave: targetWave,
         riderId: candidate.riderId,
         details: {
+          offerId,
           roadEtaSeconds: candidate.roadEtaSeconds,
           straightLineMeters: candidate.straightLineMeters,
           score: candidate.candidateScore,
@@ -5055,14 +5430,18 @@ async function dispatchOrderWave(orderId, options = {}) {
         }
       });
     }
-    publishRealtimeEvent("ops:dispatch", "dispatch:wave_sent", {
-      orderId,
-      orderNumber: order.order_number,
-      wave: targetWave,
-      radiusMeters: chosenRadius,
-      offersSent: selected.length,
-      isEmergencyRescue: Boolean(options.isEmergencyRescue)
-    });
+    publishPromises.push(
+      publishRealtimeEvent("ops:dispatch", "dispatch:wave_sent", {
+        orderId,
+        orderNumber: order.order_number,
+        wave: targetWave,
+        radiusMeters: chosenRadius,
+        offersSent: selected.length,
+        isEmergencyRescue: Boolean(options.isEmergencyRescue)
+      })
+    );
+    await Promise.allSettled(publishPromises);
+    await flushRealtimeBroadcasts();
   }
   return getDispatchCycleByOrderId(orderId);
 }
@@ -5147,7 +5526,7 @@ async function acceptDeliveryOffer(riderId, offerId) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const txResult = await withTransaction(async (tx) => {
     const rider = await tx.queryOne(
-      "SELECT id, full_name, phone, verification_status, availability_status FROM rider_profiles WHERE id = $1 FOR UPDATE",
+      "SELECT id, user_id, full_name, phone, verification_status, availability_status FROM rider_profiles WHERE id = $1 FOR UPDATE",
       [riderId]
     );
     if (!rider) throw new NotFoundError("Rider profile not found.");
@@ -5175,10 +5554,21 @@ async function acceptDeliveryOffer(riderId, offerId) {
         alreadyAccepted: true,
         orderIsDemo: false,
         customerId: null,
-        cancelledRiderIds: []
+        cancelledRiderIds: [],
+        userId: rider.user_id,
+        dispatchCycleId: offer.dispatch_cycle_id
       };
     }
     if (offer.status !== "PENDING") {
+      emitStructuredLog("warn", "dispatch_accept_rejected_status", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Rider accept rejected \u2014 offer status is ${offer.status}`,
+        offerId,
+        orderId: offer.order_id,
+        riderId,
+        userId: rider.user_id,
+        offerStatus: offer.status
+      });
       throw new ConflictError(`This delivery is no longer available (offer status: ${offer.status}).`);
     }
     if (Date.parse(offer.expires_at) <= Date.now()) {
@@ -5186,6 +5576,14 @@ async function acceptDeliveryOffer(riderId, offerId) {
         `UPDATE delivery_offers SET status = 'EXPIRED', responded_at = $1 WHERE id = $2 AND status = 'PENDING'`,
         [nowIso, offerId]
       );
+      emitStructuredLog("warn", "dispatch_accept_rejected_expired", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Rider accept rejected \u2014 offer expired`,
+        offerId,
+        orderId: offer.order_id,
+        riderId,
+        userId: rider.user_id
+      });
       throw new ConflictError("This delivery offer has expired.");
     }
     if (rider.availability_status !== "ONLINE") {
@@ -5208,6 +5606,14 @@ async function acceptDeliveryOffer(riderId, offerId) {
           `UPDATE delivery_offers SET status = 'CANCELLED', responded_at = $1 WHERE id = $2 AND status = 'PENDING'`,
           [nowIso, offerId]
         );
+        emitStructuredLog("warn", "dispatch_accept_rejected_already_claimed", {
+          tag: "[DISPATCH]",
+          message: `[DISPATCH] Rider accept rejected \u2014 delivery already claimed by another rider`,
+          offerId,
+          orderId: offer.order_id,
+          riderId,
+          userId: rider.user_id
+        });
         throw new ConflictError("Another rider already claimed this delivery.");
       }
     }
@@ -5294,10 +5700,24 @@ async function acceptDeliveryOffer(riderId, offerId) {
       alreadyAccepted: false,
       orderIsDemo: toBool(order.is_demo),
       customerId: order.customer_id,
-      cancelledRiderIds: otherOffersRes.rows.map((r) => r.rider_id)
+      cancelledRiderIds: otherOffersRes.rows.map((r) => r.rider_id),
+      userId: rider.user_id,
+      dispatchCycleId: offer.dispatch_cycle_id
     };
   });
   if (!txResult.alreadyAccepted) {
+    emitStructuredLog("info", "dispatch_rider_accepted_delivery", {
+      tag: "[DISPATCH]",
+      message: `[DISPATCH] Rider accepted delivery & assignment persisted`,
+      orderId: txResult.orderId,
+      orderNumber: txResult.orderNumber,
+      deliveryId: txResult.deliveryId,
+      dispatchCycleId: txResult.dispatchCycleId,
+      offerId,
+      riderId,
+      userId: txResult.userId,
+      deliveryStatus: "ASSIGNED"
+    });
     if (txResult.customerId && !txResult.orderIsDemo) {
       await createNotificationSafe({
         userId: txResult.customerId,
@@ -5306,23 +5726,35 @@ async function acceptDeliveryOffer(riderId, offerId) {
         category: "ORDER"
       });
     }
+    const publishPromises = [];
     for (const cancelledRiderId of txResult.cancelledRiderIds) {
-      publishRealtimeEvent(`rider:${cancelledRiderId}`, "offer:cancelled", {
-        orderId: txResult.orderId,
-        reason: "Another rider accepted this delivery."
-      });
+      publishPromises.push(
+        publishRealtimeEvent(`rider:${cancelledRiderId}`, "offer:cancelled", {
+          orderId: txResult.orderId,
+          reason: "Another rider accepted this delivery."
+        })
+      );
     }
-    publishRealtimeEvent(`order:${txResult.orderId}`, "delivery:assigned", {
-      orderId: txResult.orderId,
-      deliveryId: txResult.deliveryId,
-      riderId
-    });
-    publishRealtimeEvent("ops:dispatch", "dispatch:assigned", {
-      orderId: txResult.orderId,
-      orderNumber: txResult.orderNumber,
-      riderId,
-      deliveryId: txResult.deliveryId
-    });
+    publishPromises.push(
+      publishRealtimeEvent(`rider:${riderId}`, "delivery:updated", {
+        orderId: txResult.orderId,
+        deliveryId: txResult.deliveryId,
+        status: "ASSIGNED"
+      }),
+      publishRealtimeEvent(`order:${txResult.orderId}`, "delivery:assigned", {
+        orderId: txResult.orderId,
+        deliveryId: txResult.deliveryId,
+        riderId
+      }),
+      publishRealtimeEvent("ops:dispatch", "dispatch:assigned", {
+        orderId: txResult.orderId,
+        orderNumber: txResult.orderNumber,
+        riderId,
+        deliveryId: txResult.deliveryId
+      })
+    );
+    await Promise.allSettled(publishPromises);
+    await flushRealtimeBroadcasts();
   }
   return {
     deliveryId: txResult.deliveryId,
@@ -5358,9 +5790,18 @@ async function declineDeliveryOffer(riderId, offerId, reason) {
       eventType: "OFFER_DECLINED",
       dispatchWave: offer.dispatch_wave,
       riderId,
-      details: { reason }
+      details: { reason, offerId }
     });
     return { orderId: offer.order_id, cycleId: offer.dispatch_cycle_id };
+  });
+  emitStructuredLog("info", "dispatch_rider_declined_offer", {
+    tag: "[DISPATCH]",
+    message: `[DISPATCH] Rider declined offer`,
+    orderId,
+    dispatchCycleId: cycleId,
+    offerId,
+    riderId,
+    reason
   });
   const remaining = await getDb().queryOne(
     `SELECT COUNT(*)::int AS c FROM delivery_offers WHERE dispatch_cycle_id = $1 AND status = 'PENDING'`,
@@ -5373,6 +5814,7 @@ async function declineDeliveryOffer(riderId, offerId, reason) {
       nextWaveTriggered = true;
     } catch (err) {
       emitStructuredLog("warn", "dispatch_wave_advance_after_decline_failed", {
+        tag: "[DISPATCH]",
         orderId,
         message: err instanceof Error ? err.message : String(err)
       });
@@ -5409,28 +5851,43 @@ async function processExpiredDispatchOffers() {
         eventType: "OFFER_EXPIRED",
         dispatchWave: r.dispatch_wave,
         riderId: r.rider_id,
-        details: {}
+        details: { offerId: r.id }
+      });
+      emitStructuredLog("info", "dispatch_offer_expired", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Offer expired`,
+        offerId: r.id,
+        orderId: r.order_id,
+        dispatchCycleId: r.dispatch_cycle_id,
+        riderId: r.rider_id,
+        dispatchWave: r.dispatch_wave
       });
     }
     return res.rows;
   });
-  for (const exp of expiredRows) {
-    publishRealtimeEvent(`rider:${exp.rider_id}`, "offer:expired", {
-      offerId: exp.id,
-      orderId: exp.order_id
-    });
-  }
+  await Promise.allSettled(
+    expiredRows.map(
+      (exp) => publishRealtimeEvent(`rider:${exp.rider_id}`, "offer:expired", {
+        offerId: exp.id,
+        orderId: exp.order_id
+      })
+    )
+  );
+  const expiredCycleIds = Array.from(new Set(expiredRows.map((exp) => exp.dispatch_cycle_id)));
   const dueCycles = await db.query(
     `SELECT dc.order_id, dc.is_emergency_rescue
      FROM dispatch_cycles dc
      WHERE dc.status IN ('SEARCHING', 'EMERGENCY_RESCUE', 'ESCALATED_TO_OPS')
-       AND dc.next_wave_at IS NOT NULL
-       AND dc.next_wave_at <= NOW()
+       AND (
+         (dc.next_wave_at IS NOT NULL AND dc.next_wave_at <= NOW())
+         OR (dc.id = ANY($1::text[]) AND dc.status IN ('SEARCHING', 'EMERGENCY_RESCUE'))
+       )
        AND NOT EXISTS (
          SELECT 1 FROM delivery_offers df
          WHERE df.dispatch_cycle_id = dc.id AND df.status = 'PENDING'
        )
-     LIMIT 20`
+     LIMIT 20`,
+    [expiredCycleIds]
   );
   let wavesAdvanced = 0;
   for (const c of dueCycles.rows) {
@@ -5441,14 +5898,16 @@ async function processExpiredDispatchOffers() {
       wavesAdvanced += 1;
     } catch (err) {
       emitStructuredLog("warn", "dispatch_cycle_wave_advance_skipped", {
+        tag: "[DISPATCH]",
         orderId: c.order_id,
         message: err instanceof Error ? err.message : String(err)
       });
     }
   }
+  await flushRealtimeBroadcasts();
   return { expiredOffers: expiredRows.length, wavesAdvanced };
 }
-var DEFAULT_DISPATCH_CONFIG;
+var OSOGBO_DISPATCH_CENTER, DEFAULT_DISPATCH_MAX_RADIUS_KM, MAX_TESTING_RADIUS_KM, DEFAULT_DISPATCH_CONFIG;
 var init_dispatchService = __esm({
   "src/server/services/dispatchService.ts"() {
     init_demoConfig();
@@ -5462,6 +5921,9 @@ var init_dispatchService = __esm({
     init_routingService();
     init_locationService();
     init_stateMachines();
+    OSOGBO_DISPATCH_CENTER = { lat: 7.7725, lng: 4.552 };
+    DEFAULT_DISPATCH_MAX_RADIUS_KM = 10;
+    MAX_TESTING_RADIUS_KM = 2e4;
     DEFAULT_DISPATCH_CONFIG = {
       waveRadiiMeters: [2e3, 4e3, 6e3, 1e4],
       waveResponseWindowSeconds: [45, 45, 60, 90],
@@ -7924,6 +8386,7 @@ async function getGatewayDiagnostics(options) {
 }
 
 // src/server/services/orderService.ts
+init_requestLogger();
 async function hydrateOrders(orderRows) {
   if (orderRows.length === 0) return [];
   const db = getDb();
@@ -7932,9 +8395,12 @@ async function hydrateOrders(orderRows) {
     db.query("SELECT * FROM order_items WHERE order_id = ANY($1::text[])", [orderIds]),
     db.query("SELECT * FROM order_status_history WHERE order_id = ANY($1::text[]) ORDER BY created_at ASC", [orderIds]),
     db.query(
-      `SELECT d.*, p.name AS partner_name, p.phone AS partner_phone
+      `SELECT d.*,
+              COALESCE(rp.full_name, p.name, 'N\xEDt\xF2s\xED Rider') AS partner_name,
+              COALESCE(rp.phone, p.phone, '') AS partner_phone
        FROM delivery_requests d
-       JOIN delivery_partners p ON p.id = d.partner_id
+       LEFT JOIN delivery_partners p ON p.id = d.partner_id
+       LEFT JOIN rider_profiles rp ON rp.id = d.rider_id
        WHERE d.order_id = ANY($1::text[])`,
       [orderIds]
     )
@@ -7971,6 +8437,7 @@ async function hydrateOrders(orderRows) {
   for (const dRow of deliveryRes.rows) {
     deliveryMap.set(String(dRow.order_id), {
       id: String(dRow.id),
+      riderId: dRow.rider_id ? String(dRow.rider_id) : null,
       partnerName: String(dRow.partner_name),
       partnerPhone: String(dRow.partner_phone),
       status: dRow.status,
@@ -8437,10 +8904,23 @@ async function transitionMerchantOrderStatus(merchantUser, organisationId, order
     };
   });
   if (fullRow && shouldDispatchRider) {
+    emitStructuredLog("info", "order_ready_trigger_dispatch", {
+      tag: "[DISPATCH]",
+      message: `[DISPATCH] Order transitioned to ${nextStatus} \u2014 starting dispatch`,
+      orderId,
+      orderNumber,
+      nextStatus
+    });
     try {
       await dispatchOrderWave(orderId);
     } catch (err) {
-      console.warn("[Dispatch] Automatic dispatch trigger deferred or skipped:", err instanceof Error ? err.message : err);
+      emitStructuredLog("warn", "order_ready_dispatch_deferred", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Automatic dispatch deferred or skipped`,
+        orderId,
+        orderNumber,
+        reason: err instanceof Error ? err.message : String(err)
+      });
     }
   }
   const friendlyMsg = nextStatus === "ACCEPTED" ? `Good news! ${businessName} accepted your order.` : nextStatus === "READY" || nextStatus === "READY_FOR_COLLECTION" || nextStatus === "READY_FOR_DISPATCH" ? `Almost there. Your order from ${businessName} is ready.` : nextStatus === "OUT_FOR_DELIVERY" ? `Your order from ${businessName} is on its way!` : nextStatus === "DELIVERED" ? `Delivered! Hope everything from ${businessName} helps you well.` : `${businessName} updated your order status to ${nextStatus.replace(/_/g, " ").toLowerCase()}.`;
@@ -11761,6 +12241,7 @@ async function resolveOrLinkUserForRiderRegistration(params) {
 // src/server/services/riderService.ts
 init_locationService();
 init_realtimeService();
+init_requestLogger();
 init_stateMachines();
 function sanitizeFilename2(name) {
   const base = path2.basename(name || "motorcycle-photo.jpg");
@@ -12329,7 +12810,9 @@ async function setRiderOnline(riderId, input) {
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const db = getDb();
-  const rider = await db.queryOne("SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1", [riderId]);
+  const rider = await db.queryOne("SELECT id, user_id, verification_status, availability_status, is_demo FROM rider_profiles WHERE id = $1 LIMIT 1", [
+    riderId
+  ]);
   if (!rider) throw new NotFoundError("Rider profile not found.");
   if (rider.verification_status !== "APPROVED") {
     throw new ForbiddenError("Only administratively approved riders can go online.");
@@ -12365,10 +12848,61 @@ async function setRiderOnline(riderId, input) {
      WHERE id = $3`,
     [nextAvailability, nowIso, riderId]
   );
-  publishRealtimeEvent("ops:dispatch", "rider:availability", {
+  emitStructuredLog("info", "rider_went_online", {
+    tag: "[DISPATCH]",
+    message: `[DISPATCH] Rider online`,
     riderId,
-    availabilityStatus: nextAvailability
+    userId: rider.user_id,
+    availabilityStatus: nextAvailability,
+    hasCoords: input.latitude !== void 0 && input.longitude !== void 0
   });
+  await Promise.allSettled([
+    publishRealtimeEvent("ops:dispatch", "rider:availability", {
+      riderId,
+      availabilityStatus: nextAvailability
+    }),
+    publishRealtimeEvent(`rider:${riderId}`, "rider:availability", {
+      riderId,
+      availabilityStatus: nextAvailability
+    })
+  ]);
+  await flushRealtimeBroadcasts();
+  if (nextAvailability === "ONLINE") {
+    const riderIsDemo = toBool(rider.is_demo);
+    const waitingOrders = await db.query(
+      `SELECT dc.order_id
+       FROM dispatch_cycles dc
+       JOIN orders o ON o.id = dc.order_id
+       LEFT JOIN delivery_requests dr ON dr.order_id = o.id
+       WHERE dc.status = 'ESCALATED_TO_OPS'
+         AND o.fulfilment_method = 'DELIVERY'
+         AND o.payment_status = 'PAID'
+         AND o.status IN ('READY', 'READY_FOR_DISPATCH')
+         AND o.is_demo = $1
+         AND dc.updated_at >= NOW() - INTERVAL '24 hours'
+         AND (dr.id IS NULL OR dr.rider_id IS NULL)
+         AND NOT EXISTS (
+           SELECT 1 FROM delivery_offers df
+           WHERE df.dispatch_cycle_id = dc.id AND df.status = 'PENDING'
+         )
+       ORDER BY dc.started_at ASC
+       LIMIT 3`,
+      [riderIsDemo]
+    );
+    if (waitingOrders.rows.length > 0) {
+      const { dispatchOrderWave: dispatchOrderWave2 } = await Promise.resolve().then(() => (init_dispatchService(), dispatchService_exports));
+      for (const row of waitingOrders.rows) {
+        await dispatchOrderWave2(row.order_id).catch((err) => {
+          emitStructuredLog("warn", "rider_online_waiting_order_dispatch_skipped", {
+            tag: "[DISPATCH]",
+            riderId,
+            orderId: row.order_id,
+            reason: err instanceof Error ? err.message : String(err)
+          });
+        });
+      }
+    }
+  }
   const updated = await db.queryOne(
     `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
     [riderId]
@@ -12404,10 +12938,17 @@ async function setRiderOffline(riderId) {
      WHERE rider_id = $2 AND status = 'PENDING'`,
     [nowIso, riderId]
   );
-  publishRealtimeEvent("ops:dispatch", "rider:availability", {
-    riderId,
-    availabilityStatus: "OFFLINE"
-  });
+  await Promise.allSettled([
+    publishRealtimeEvent("ops:dispatch", "rider:availability", {
+      riderId,
+      availabilityStatus: "OFFLINE"
+    }),
+    publishRealtimeEvent(`rider:${riderId}`, "rider:availability", {
+      riderId,
+      availabilityStatus: "OFFLINE"
+    })
+  ]);
+  await flushRealtimeBroadcasts();
   const updated = await db.queryOne(
     `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
     [riderId]
@@ -12467,7 +13008,10 @@ init_realtimeService();
 init_stateMachines();
 async function getAdminDispatchOverview() {
   const db = getDb();
-  const postGisEnabled2 = await isPostGisEnabled(db);
+  const [postGisEnabled2, fleetEligibility] = await Promise.all([
+    isPostGisEnabled(db),
+    evaluateFleetDispatchEligibility()
+  ]);
   const demoEnabled = isDemoDataEnabled();
   const nowMs = Date.now();
   const ridersRes = await db.query(
@@ -12557,7 +13101,8 @@ async function getAdminDispatchOverview() {
         isStale
       } : null,
       documents: docsByRider.get(profile.id) || [],
-      activeDelivery: activeDeliveryByRider.get(profile.id) || null
+      activeDelivery: activeDeliveryByRider.get(profile.id) || null,
+      dispatchEligibility: fleetEligibility.eligibilityByRiderId.get(profile.id)
     };
   });
   const cyclesRes = await db.query(
@@ -12661,6 +13206,7 @@ async function getAdminDispatchOverview() {
   return {
     demoDataEnabled: demoEnabled,
     postGisEnabled: postGisEnabled2,
+    dispatchConfig: fleetEligibility.runtimeConfig,
     routingProvider: process.env.VALHALLA_URL?.trim() ? "VALHALLA" : process.env.OSRM_URL?.trim() ? "OSRM" : "OSOGBO_FALLBACK",
     riders,
     cycles,
@@ -15644,6 +16190,7 @@ if (!isProductionLikeRuntime()) {
 // src/server/routes/riderRoutes.ts
 init_auth();
 init_errorHandler();
+init_requestLogger();
 import express3, { Router as Router11 } from "express";
 import { z as z6 } from "zod";
 init_client();
@@ -15655,6 +16202,7 @@ init_client();
 init_errorHandler();
 init_jobScheduler();
 init_realtimeService();
+init_requestLogger();
 init_routingService();
 init_stateMachines();
 import crypto26 from "node:crypto";
@@ -15981,16 +16529,33 @@ async function completeDelivery(riderId, deliveryId, proofNote) {
     message: "Your N\xEDt\xF2s\xED order has been delivered. Thank you for ordering locally in Osogbo.",
     category: "ORDER"
   });
-  publishRealtimeEvent(`order:${out.orderId}`, "delivery:completed", {
+  emitStructuredLog("info", "dispatch_delivery_completed", {
+    tag: "[DISPATCH]",
+    message: `[DISPATCH] Delivery completed \u2014 rider returned to ONLINE_AVAILABLE`,
     deliveryId,
     orderId: out.orderId,
-    status: "DELIVERED"
+    orderNumber: out.orderNumber,
+    riderId,
+    deliveryStatus: "DELIVERED"
   });
-  publishRealtimeEvent("ops:dispatch", "delivery:completed", {
-    deliveryId,
-    orderId: out.orderId,
-    riderId
-  });
+  await Promise.allSettled([
+    publishRealtimeEvent(`rider:${riderId}`, "delivery:updated", {
+      deliveryId,
+      orderId: out.orderId,
+      status: "DELIVERED"
+    }),
+    publishRealtimeEvent(`order:${out.orderId}`, "delivery:completed", {
+      deliveryId,
+      orderId: out.orderId,
+      status: "DELIVERED"
+    }),
+    publishRealtimeEvent("ops:dispatch", "delivery:completed", {
+      deliveryId,
+      orderId: out.orderId,
+      riderId
+    })
+  ]);
+  await flushRealtimeBroadcasts();
   return {
     orderId: out.orderId,
     orderNumber: out.orderNumber,
@@ -16088,7 +16653,20 @@ riderRouter.get(
     }
     const workspace = await getRiderWorkspaceByUserId(ctx.user.id);
     const [activeDelivery, pendingOffers] = ctx.verificationStatus === "APPROVED" ? await Promise.all([getRiderActiveDelivery(ctx.riderId), listRiderPendingOffers(ctx.riderId)]) : [null, []];
+    const serverTime = (/* @__PURE__ */ new Date()).toISOString();
+    if (pendingOffers.length > 0) {
+      emitStructuredLog("info", "dispatch_rider_fetched_offers", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Rider acknowledged/fetched pending offers via /me`,
+        endpoint: "/api/rider/me",
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        pendingOfferCount: pendingOffers.length,
+        offerIds: pendingOffers.map((o) => o.id)
+      });
+    }
     res.json({
+      serverTime,
       user: ctx.user,
       rider: workspace.rider,
       documents: workspace.documents,
@@ -16307,7 +16885,21 @@ riderRouter.get(
       listRiderPendingOffers(ctx.riderId),
       getRiderActiveDelivery(ctx.riderId)
     ]);
+    const serverTime = (/* @__PURE__ */ new Date()).toISOString();
+    if (offers.length > 0 || ctx.availabilityStatus === "ONLINE") {
+      emitStructuredLog("info", "dispatch_rider_fetched_jobs", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Rider queried /jobs`,
+        endpoint: "/api/rider/jobs",
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        pendingOfferCount: offers.length,
+        offerIds: offers.map((o) => o.id),
+        hasActiveDelivery: Boolean(activeDelivery)
+      });
+    }
     res.json({
+      serverTime,
       riderId: ctx.riderId,
       availabilityStatus: ctx.availabilityStatus,
       operationalState: ctx.operationalState,
@@ -16324,7 +16916,19 @@ riderRouter.get(
       await runPendingBackgroundJobsThrottled(4e3);
     }
     const offers = await listRiderPendingOffers(ctx.riderId);
-    res.json({ offers });
+    const serverTime = (/* @__PURE__ */ new Date()).toISOString();
+    if (offers.length > 0 || ctx.availabilityStatus === "ONLINE") {
+      emitStructuredLog("info", "dispatch_rider_polled_offers", {
+        tag: "[DISPATCH]",
+        message: `[DISPATCH] Rider queried /offers`,
+        endpoint: "/api/rider/offers",
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        pendingOfferCount: offers.length,
+        offerIds: offers.map((o) => o.id)
+      });
+    }
+    res.json({ serverTime, offers });
   })
 );
 riderRouter.get(

@@ -45,6 +45,11 @@ export function HomeMapScreen({
 }: HomeMapScreenProps) {
   const notify = useNotify();
   const [coords, setCoords] = useState<[number, number]>(OSOGBO_DEFAULT_CENTER);
+  const [realGpsFix, setRealGpsFix] = useState<{
+    latitude: number;
+    longitude: number;
+    accuracy: number;
+  } | null>(null);
   const [toggling, setToggling] = useState(false);
 
   const isOnline = rider.availabilityStatus === 'ONLINE';
@@ -56,12 +61,58 @@ export function HomeMapScreen({
       .then((pos) => {
         if (!active) return;
         setCoords([pos.coords.longitude, pos.coords.latitude]);
+        setRealGpsFix({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: pos.coords.accuracy ?? 18,
+        });
       })
       .catch(() => {});
     return () => {
       active = false;
     };
   }, []);
+
+  // Foreground stationary GPS heartbeat: prevents >5m staleness while rider is online and stationary
+  useEffect(() => {
+    if (!isOnline) return;
+    let active = true;
+    const pushFreshGps = async () => {
+      try {
+        const fg = await Location.getForegroundPermissionsAsync();
+        if (fg.status !== 'granted' || !active) return;
+        const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }).catch(
+          () => null,
+        );
+        if (!pos || !active) return;
+        setCoords([pos.coords.longitude, pos.coords.latitude]);
+        setRealGpsFix({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: pos.coords.accuracy ?? 18,
+        });
+        await riderApi.sendLocation({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracyMeters: pos.coords.accuracy ?? 18,
+          headingDegrees: pos.coords.heading ?? null,
+          speedMps: pos.coords.speed ?? null,
+          recordedAt: new Date(pos.timestamp || Date.now()).toISOString(),
+          activeDeliveryId: null,
+        });
+      } catch {
+        // Best-effort heartbeat; next interval or background task will retry
+      }
+    };
+
+    const timer = setInterval(() => {
+      pushFreshGps().catch(() => {});
+    }, 90_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [isOnline]);
 
   const handleToggleAvailability = async () => {
     notify.dismissByKey('availability-error');
@@ -87,22 +138,37 @@ export function HomeMapScreen({
           });
           return;
         }
-        const current = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        }).catch(() => null);
+        const current =
+          (await Location.getCurrentPositionAsync({
+            accuracy: Location.Accuracy.Balanced,
+          }).catch(() => null)) ||
+          (await Location.getLastKnownPositionAsync().catch(() => null));
 
-        const lat = current?.coords.latitude ?? coords[1];
-        const lng = current?.coords.longitude ?? coords[0];
-        if (current) {
+        let lat = current?.coords.latitude;
+        let lng = current?.coords.longitude;
+        let acc = current?.coords.accuracy ?? 18;
+        if (lat !== undefined && lng !== undefined) {
           setCoords([lng, lat]);
+          setRealGpsFix({ latitude: lat, longitude: lng, accuracy: acc });
+        } else if (realGpsFix) {
+          lat = realGpsFix.latitude;
+          lng = realGpsFix.longitude;
+          acc = realGpsFix.accuracy;
         }
 
-        await riderApi.goOnline({
-          locationPermissionGranted: true,
-          latitude: lat,
-          longitude: lng,
-          accuracyMeters: current?.coords.accuracy ?? 18,
-        });
+        // Never fall back to hardcoded OSOGBO_DEFAULT_CENTER coordinates when genuine GPS is absent
+        await riderApi.goOnline(
+          lat !== undefined && lng !== undefined
+            ? {
+                locationPermissionGranted: true,
+                latitude: lat,
+                longitude: lng,
+                accuracyMeters: acc,
+              }
+            : {
+                locationPermissionGranted: true,
+              },
+        );
         await onRefresh();
         notify.success('You are now online.', { dedupeKey: 'availability', haptic: true });
       }

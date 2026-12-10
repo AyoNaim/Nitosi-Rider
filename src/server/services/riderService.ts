@@ -19,7 +19,8 @@ import { createNotificationSafe } from './jobScheduler';
 import { recordAuditLogSafe } from './adminService';
 import { resolveOrLinkUserForRiderRegistration } from './betterAuthBridge';
 import { validateIncomingGpsPoint } from './locationService';
-import { publishRealtimeEvent } from './realtimeService';
+import { flushRealtimeBroadcasts, publishRealtimeEvent } from './realtimeService';
+import { emitStructuredLog } from '../middleware/requestLogger';
 import type {
   AuthUser,
   RiderProfileRecord,
@@ -760,9 +761,13 @@ export async function setRiderOnline(
   const db = getDb();
   const rider = await db.queryOne<{
     id: string;
+    user_id: string;
     verification_status: RiderVerificationStatus;
     availability_status: string;
-  }>('SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1', [riderId]);
+    is_demo: boolean | number;
+  }>('SELECT id, user_id, verification_status, availability_status, is_demo FROM rider_profiles WHERE id = $1 LIMIT 1', [
+    riderId,
+  ]);
 
   if (!rider) throw new NotFoundError('Rider profile not found.');
   if (rider.verification_status !== 'APPROVED') {
@@ -802,10 +807,65 @@ export async function setRiderOnline(
     [nextAvailability, nowIso, riderId],
   );
 
-  publishRealtimeEvent('ops:dispatch', 'rider:availability', {
+  emitStructuredLog('info', 'rider_went_online', {
+    tag: '[DISPATCH]',
+    message: `[DISPATCH] Rider online`,
     riderId,
+    userId: rider.user_id,
     availabilityStatus: nextAvailability,
+    hasCoords: input.latitude !== undefined && input.longitude !== undefined,
   });
+
+  await Promise.allSettled([
+    publishRealtimeEvent('ops:dispatch', 'rider:availability', {
+      riderId,
+      availabilityStatus: nextAvailability,
+    }),
+    publishRealtimeEvent(`rider:${riderId}`, 'rider:availability', {
+      riderId,
+      availabilityStatus: nextAvailability,
+    }),
+  ]);
+  await flushRealtimeBroadcasts();
+
+  // If approved rider just came online available, check for waiting ESCALATED_TO_OPS orders
+  if (nextAvailability === 'ONLINE') {
+    const riderIsDemo = toBool(rider.is_demo);
+    const waitingOrders = await db.query<{ order_id: string }>(
+      `SELECT dc.order_id
+       FROM dispatch_cycles dc
+       JOIN orders o ON o.id = dc.order_id
+       LEFT JOIN delivery_requests dr ON dr.order_id = o.id
+       WHERE dc.status = 'ESCALATED_TO_OPS'
+         AND o.fulfilment_method = 'DELIVERY'
+         AND o.payment_status = 'PAID'
+         AND o.status IN ('READY', 'READY_FOR_DISPATCH')
+         AND o.is_demo = $1
+         AND dc.updated_at >= NOW() - INTERVAL '24 hours'
+         AND (dr.id IS NULL OR dr.rider_id IS NULL)
+         AND NOT EXISTS (
+           SELECT 1 FROM delivery_offers df
+           WHERE df.dispatch_cycle_id = dc.id AND df.status = 'PENDING'
+         )
+       ORDER BY dc.started_at ASC
+       LIMIT 3`,
+      [riderIsDemo],
+    );
+
+    if (waitingOrders.rows.length > 0) {
+      const { dispatchOrderWave } = await import('./dispatchService');
+      for (const row of waitingOrders.rows) {
+        await dispatchOrderWave(row.order_id).catch((err) => {
+          emitStructuredLog('warn', 'rider_online_waiting_order_dispatch_skipped', {
+            tag: '[DISPATCH]',
+            riderId,
+            orderId: row.order_id,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    }
+  }
 
   const updated = (await db.queryOne(
     `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
@@ -848,10 +908,17 @@ export async function setRiderOffline(riderId: string): Promise<RiderProfileReco
     [nowIso, riderId],
   );
 
-  publishRealtimeEvent('ops:dispatch', 'rider:availability', {
-    riderId,
-    availabilityStatus: 'OFFLINE',
-  });
+  await Promise.allSettled([
+    publishRealtimeEvent('ops:dispatch', 'rider:availability', {
+      riderId,
+      availabilityStatus: 'OFFLINE',
+    }),
+    publishRealtimeEvent(`rider:${riderId}`, 'rider:availability', {
+      riderId,
+      availabilityStatus: 'OFFLINE',
+    }),
+  ]);
+  await flushRealtimeBroadcasts();
 
   const updated = (await db.queryOne(
     `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,

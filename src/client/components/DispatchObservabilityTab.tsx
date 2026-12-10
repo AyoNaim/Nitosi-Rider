@@ -115,7 +115,12 @@ export function DispatchObservabilityTab({
                             {excludedText ? '—' : cand.candidateScore.toFixed(1)}
                           </td>
                           <td className="py-2.5 px-3 font-sans text-[#45443F]">
-                            {excludedText || (cand.usedFallback ? 'Road corridor est.' : `Router (${cand.routingProvider})`)}
+                            {excludedText ||
+                              (cand.straightLineMeters > 10_000
+                                ? `Out-of-town eligible (${cand.usedFallback ? 'Road corridor est.' : cand.routingProvider})`
+                                : cand.usedFallback
+                                  ? 'Road corridor est.'
+                                  : `Router (${cand.routingProvider})`)}
                           </td>
                         </tr>
                       );

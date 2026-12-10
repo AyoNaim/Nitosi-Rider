@@ -44,6 +44,7 @@ export default function App() {
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [gpsAvailable, setGpsAvailable] = useState(true);
   const [queuedActionCount, setQueuedActionCount] = useState(0);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
   const realtimeRef = useRef<RiderRealtimeClient | null>(null);
   const hasBootedRef = useRef(false);
   const networkInitializedRef = useRef(false);
@@ -95,6 +96,12 @@ export default function App() {
 
     try {
       const me = await riderApi.getMe();
+      if (me.serverTime) {
+        const parsedServerMs = Date.parse(me.serverTime);
+        if (!Number.isNaN(parsedServerMs)) {
+          setServerClockOffsetMs(parsedServerMs - Date.now());
+        }
+      }
       notify.dismissByKey('auth-session-notice');
       notify.dismissByKey('workspace-network-error');
       setRider(me.rider);
@@ -206,6 +213,7 @@ export default function App() {
       }
 
       if (online) {
+        realtimeRef.current?.reconnectIfNeeded();
         flushOfflineDeliveryActions()
           .then(async (flushed) => {
             setQueuedActionCount(await getOfflineQueueCount());
@@ -214,10 +222,13 @@ export default function App() {
                 `Synced ${flushed} queued delivery update${flushed > 1 ? 's' : ''}.`,
                 { dedupeKey: 'network-sync' },
               );
-              await refreshWorkspace();
             }
+            // Always reconcile with server after connectivity recovery even when 0 actions were queued
+            await refreshWorkspace();
           })
-          .catch(() => {});
+          .catch(() => {
+            refreshWorkspace().catch(() => {});
+          });
       }
     });
     return () => unsub();
@@ -228,6 +239,7 @@ export default function App() {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         checkLocationPermissions().catch(() => {});
+        realtimeRef.current?.reconnectIfNeeded();
         refreshWorkspace().catch(() => {});
         checkForOtaUpdate(false).catch(() => {});
       }
@@ -272,25 +284,38 @@ export default function App() {
             duration: 3200,
           });
           refreshWorkspace().catch(() => {});
-        } else if (msg.event === 'delivery:updated' || msg.event === 'emergency:sos') {
+        } else if (
+          msg.event === 'delivery:updated' ||
+          msg.event === 'emergency:sos' ||
+          msg.event === 'rider:availability' ||
+          msg.event === 'rider:verification_updated'
+        ) {
           refreshWorkspace().catch(() => {});
         }
       },
       setRealtimeConnected,
+      () => {
+        refreshWorkspace().catch(() => {});
+      },
     );
 
     realtimeRef.current = client;
     client.connect().catch(() => {});
 
-    const fallbackPoll = setInterval(() => {
-      refreshWorkspace().catch(() => {});
-    }, 15_000);
-
     return () => {
-      clearInterval(fallbackPoll);
       client.disconnect();
     };
   }, [rider?.id, rider?.verificationStatus, refreshWorkspace]);
+
+  // Adaptive polling backup: 15s when live WebSocket is active, 6s when in polling mode
+  useEffect(() => {
+    if (!rider || rider.verificationStatus !== 'APPROVED') return;
+    const intervalMs = realtimeConnected ? 15_000 : 6_000;
+    const fallbackPoll = setInterval(() => {
+      refreshWorkspace().catch(() => {});
+    }, intervalMs);
+    return () => clearInterval(fallbackPoll);
+  }, [rider?.id, rider?.verificationStatus, realtimeConnected, refreshWorkspace]);
 
   const handleLogout = async () => {
     await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
@@ -398,6 +423,7 @@ export default function App() {
 
               <OfferModal
                 offer={activeOfferModal}
+                clockOffsetMs={serverClockOffsetMs}
                 onDismiss={() => setActiveOfferModal(null)}
                 onAccepted={async () => {
                   setActiveOfferModal(null);

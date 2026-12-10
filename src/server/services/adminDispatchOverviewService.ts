@@ -4,7 +4,7 @@ import { getDb, toBool, toInt, toNum } from '../db/client';
 import { isPostGisEnabled } from '../db/migrations';
 import { ForbiddenError, NotFoundError, ConflictError } from '../middleware/errorHandler';
 import { listEmergencyIncidents, reportRiderEmergency } from './emergencyService';
-import { acceptDeliveryOffer, dispatchOrderWave } from './dispatchService';
+import { acceptDeliveryOffer, dispatchOrderWave, evaluateFleetDispatchEligibility } from './dispatchService';
 import { mapRiderProfileRow } from './riderService';
 import { RIDER_LOCATION_STALE_THRESHOLD_MS } from './locationService';
 import { estimateMotorcycleRoute } from './routingService';
@@ -14,7 +14,10 @@ import type { AuthUser, DispatchCandidateDebug } from '../../shared/types';
 
 export async function getAdminDispatchOverview() {
   const db = getDb();
-  const postGisEnabled = await isPostGisEnabled(db);
+  const [postGisEnabled, fleetEligibility] = await Promise.all([
+    isPostGisEnabled(db),
+    evaluateFleetDispatchEligibility(),
+  ]);
   const demoEnabled = isDemoDataEnabled();
   const nowMs = Date.now();
 
@@ -114,6 +117,7 @@ export async function getAdminDispatchOverview() {
         : null,
       documents: docsByRider.get(profile.id) || [],
       activeDelivery: activeDeliveryByRider.get(profile.id) || null,
+      dispatchEligibility: fleetEligibility.eligibilityByRiderId.get(profile.id),
     };
   });
 
@@ -229,6 +233,7 @@ export async function getAdminDispatchOverview() {
   return {
     demoDataEnabled: demoEnabled,
     postGisEnabled,
+    dispatchConfig: fleetEligibility.runtimeConfig,
     routingProvider: process.env.VALHALLA_URL?.trim()
       ? 'VALHALLA'
       : process.env.OSRM_URL?.trim()

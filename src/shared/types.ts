@@ -246,6 +246,24 @@ export interface DispatchCandidateDebug {
   exclusionReason?: string;
 }
 
+export interface DispatchEligibilitySummary {
+  eligible: boolean;
+  statusLabel: string;
+  primaryReason: string | null;
+  reasons: string[];
+  distanceFromOsogboMeters: number | null;
+  outsideDefaultOsogboRadius: boolean;
+  gpsFreshnessSeconds: number | null;
+  testingModeApplied: boolean;
+}
+
+export interface DispatchRuntimeConfigSummary {
+  defaultRadiusKm: number;
+  maxRadiusKm: number;
+  outOfTownTestingEnabled: boolean;
+  testingModeActive: boolean;
+}
+
 export interface DispatchCycleRecord {
   id: string;
   orderId: string;

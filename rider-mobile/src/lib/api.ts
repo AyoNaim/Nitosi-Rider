@@ -9,6 +9,7 @@ import type {
   RiderDeliveryHistoryItem,
   RiderDocument,
   RiderProfile,
+  RiderRealtimeTokenResponse,
   RouteEstimate,
 } from '../types';
 
@@ -358,12 +359,20 @@ export const riderApi = {
 
   getMe() {
     return riderFetch<{
+      serverTime?: string;
       user: { id: string; email: string; fullName: string; role: string };
       rider: RiderProfile;
       documents: RiderDocument[];
       activeDelivery: ActiveDelivery | null;
       pendingOffers: DeliveryOffer[];
     }>('/api/rider/me');
+  },
+
+  getRealtimeToken() {
+    return riderFetch<RiderRealtimeTokenResponse>('/api/rider/realtime/token', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   },
 
   updateProfile(patch: Partial<RiderProfile>) {
@@ -686,8 +695,19 @@ export const riderApi = {
     });
   },
 
+  getJobs() {
+    return riderFetch<{
+      serverTime?: string;
+      riderId: string;
+      availabilityStatus: string;
+      operationalState: string;
+      offers: DeliveryOffer[];
+      activeDelivery: ActiveDelivery | null;
+    }>('/api/rider/jobs');
+  },
+
   getOffers() {
-    return riderFetch<{ offers: DeliveryOffer[] }>('/api/rider/offers');
+    return riderFetch<{ serverTime?: string; offers: DeliveryOffer[] }>('/api/rider/offers');
   },
 
   acceptOffer(offerId: string) {

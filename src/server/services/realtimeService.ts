@@ -155,15 +155,31 @@ export function registerSseClient(client: SseClient): () => void {
   };
 }
 
+const inFlightBroadcasts = new Set<Promise<boolean>>();
+
 /**
- * Publishes an authorized event to private WebSocket/SSE subscribers and optionally
- * forwards to Supabase Realtime Broadcast when SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY are configured.
+ * Waits for any pending Supabase Realtime Broadcast HTTP dispatches to complete before
+ * serverless functions freeze or exit.
+ */
+export async function flushRealtimeBroadcasts(timeoutMs = 2_500): Promise<void> {
+  if (inFlightBroadcasts.size === 0) return;
+  const pending = Array.from(inFlightBroadcasts);
+  await Promise.race([
+    Promise.allSettled(pending),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+/**
+ * Publishes an authorized event to private WebSocket/SSE subscribers and forwards
+ * to Supabase Realtime Broadcast when SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY are configured.
+ * Returns true if local or remote realtime delivery succeeded without transport error.
  */
 export function publishRealtimeEvent(
   channel: RealtimeChannel,
   event: string,
   data: Record<string, unknown>,
-): void {
+): Promise<boolean> {
   const payload: RealtimeEventPayload = {
     channel,
     event,
@@ -171,11 +187,13 @@ export function publishRealtimeEvent(
     timestamp: new Date().toISOString(),
   };
   const serialized = JSON.stringify(payload);
+  let localSubscribersReached = 0;
 
   for (const client of sseClients) {
     if (client.channels.has(channel)) {
       try {
         client.res.write(`event: ${event}\ndata: ${serialized}\n\n`);
+        localSubscribersReached += 1;
       } catch {
         sseClients.delete(client);
       }
@@ -186,41 +204,102 @@ export function publishRealtimeEvent(
     if (client.channels.has(channel) && client.ws.readyState === WebSocket.OPEN) {
       try {
         client.ws.send(serialized);
+        localSubscribersReached += 1;
       } catch {
         wsClients.delete(client);
       }
     }
   }
 
+  const isDispatchEvent =
+    event.startsWith('offer:') || event.startsWith('dispatch:') || event.startsWith('delivery:');
+
   // Forward to Supabase Realtime Broadcast REST API when configured in production
   const supabaseUrl = process.env.SUPABASE_URL?.trim();
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (supabaseUrl && serviceRoleKey) {
-    fetch(`${supabaseUrl.replace(/\/$/, '')}/realtime/v1/api/broadcast`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: serviceRoleKey,
-        Authorization: `Bearer ${serviceRoleKey}`,
-      },
-      body: JSON.stringify({
-        messages: [
-          {
-            topic: channel,
-            event,
-            payload,
-            private: true,
+    const reqPromise = (async (): Promise<boolean> => {
+      try {
+        const res = await fetch(`${supabaseUrl.replace(/\/$/, '')}/realtime/v1/api/broadcast`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
           },
-        ],
-      }),
-    }).catch((err) => {
-      emitStructuredLog('warn', 'supabase_realtime_broadcast_failed', {
-        channel,
-        event,
-        message: err instanceof Error ? err.message : String(err),
-      });
+          body: JSON.stringify({
+            messages: [
+              {
+                topic: channel,
+                event,
+                payload,
+                private: true,
+              },
+            ],
+          }),
+        });
+
+        if (!res.ok) {
+          const responseSnippet = (await res.text().catch(() => '')).slice(0, 200);
+          emitStructuredLog('warn', 'dispatch_realtime_broadcast_http_error', {
+            tag: '[DISPATCH]',
+            message: `[DISPATCH] Realtime event publish failed for ${channel} (${event})`,
+            channel,
+            event,
+            httpStatus: res.status,
+            responseSnippet,
+            localSubscribersReached,
+          });
+          return localSubscribersReached > 0;
+        }
+
+        if (isDispatchEvent) {
+          emitStructuredLog('info', 'dispatch_realtime_event_published', {
+            tag: '[DISPATCH]',
+            message: `[DISPATCH] Realtime event published to ${channel} (${event})`,
+            channel,
+            event,
+            transport: 'supabase_broadcast',
+            localSubscribersReached,
+            orderId: typeof data.orderId === 'string' ? data.orderId : (data.offer as { orderId?: string } | undefined)?.orderId,
+            offerId: typeof data.offerId === 'string' ? data.offerId : (data.offer as { id?: string } | undefined)?.id,
+          });
+        }
+        return true;
+      } catch (err) {
+        emitStructuredLog('warn', 'supabase_realtime_broadcast_failed', {
+          tag: '[DISPATCH]',
+          message: `[DISPATCH] Realtime event publish error for ${channel} (${event})`,
+          channel,
+          event,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          localSubscribersReached,
+        });
+        return localSubscribersReached > 0;
+      }
+    })();
+
+    inFlightBroadcasts.add(reqPromise);
+    reqPromise.finally(() => {
+      inFlightBroadcasts.delete(reqPromise);
+    });
+    return reqPromise;
+  }
+
+  if (isDispatchEvent) {
+    emitStructuredLog('info', 'dispatch_realtime_event_published', {
+      tag: '[DISPATCH]',
+      message: `[DISPATCH] Realtime event published locally on ${channel} (${event})`,
+      channel,
+      event,
+      transport: localSubscribersReached > 0 ? 'local_ws_sse' : 'no_active_local_socket_api_poll_fallback',
+      localSubscribersReached,
+      orderId: typeof data.orderId === 'string' ? data.orderId : (data.offer as { orderId?: string } | undefined)?.orderId,
+      offerId: typeof data.offerId === 'string' ? data.offerId : (data.offer as { id?: string } | undefined)?.id,
     });
   }
+
+  return Promise.resolve(true);
 }
 
 export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocketServer {

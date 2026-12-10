@@ -21,6 +21,7 @@ import { isPharmacyCheckoutEnabled } from './searchService';
 import { inspectGatewayCredential } from '../config/env';
 import { canUseSandboxPaymentFallback, generatePaymentReference } from './paymentService';
 import { recordAuditLogSafe } from './adminService';
+import { emitStructuredLog } from '../middleware/requestLogger';
 
 export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promise<OrderRecord[]> {
   if (orderRows.length === 0) return [];
@@ -31,9 +32,12 @@ export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promi
     db.query('SELECT * FROM order_items WHERE order_id = ANY($1::text[])', [orderIds]),
     db.query('SELECT * FROM order_status_history WHERE order_id = ANY($1::text[]) ORDER BY created_at ASC', [orderIds]),
     db.query(
-      `SELECT d.*, p.name AS partner_name, p.phone AS partner_phone
+      `SELECT d.*,
+              COALESCE(rp.full_name, p.name, 'Nítòsí Rider') AS partner_name,
+              COALESCE(rp.phone, p.phone, '') AS partner_phone
        FROM delivery_requests d
-       JOIN delivery_partners p ON p.id = d.partner_id
+       LEFT JOIN delivery_partners p ON p.id = d.partner_id
+       LEFT JOIN rider_profiles rp ON rp.id = d.rider_id
        WHERE d.order_id = ANY($1::text[])`,
       [orderIds],
     ),
@@ -73,6 +77,7 @@ export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promi
   for (const dRow of deliveryRes.rows) {
     deliveryMap.set(String(dRow.order_id), {
       id: String(dRow.id),
+      riderId: dRow.rider_id ? String(dRow.rider_id) : null,
       partnerName: String(dRow.partner_name),
       partnerPhone: String(dRow.partner_phone),
       status: dRow.status as DeliveryStatus,
@@ -674,10 +679,23 @@ export async function transitionMerchantOrderStatus(
   });
 
   if (fullRow && shouldDispatchRider) {
+    emitStructuredLog('info', 'order_ready_trigger_dispatch', {
+      tag: '[DISPATCH]',
+      message: `[DISPATCH] Order transitioned to ${nextStatus} — starting dispatch`,
+      orderId,
+      orderNumber,
+      nextStatus,
+    });
     try {
       await dispatchOrderWave(orderId);
     } catch (err) {
-      console.warn('[Dispatch] Automatic dispatch trigger deferred or skipped:', err instanceof Error ? err.message : err);
+      emitStructuredLog('warn', 'order_ready_dispatch_deferred', {
+        tag: '[DISPATCH]',
+        message: `[DISPATCH] Automatic dispatch deferred or skipped`,
+        orderId,
+        orderNumber,
+        reason: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

@@ -1,7 +1,6 @@
-import { getStoredRiderToken } from '../lib/authClient';
-
-const WS_BASE_URL =
-  process.env.EXPO_PUBLIC_WS_URL?.replace(/\/$/, '') || 'ws://10.0.2.2:3000/ws/realtime';
+import { riderApi } from '../lib/api';
+import { API_BASE_URL, getStoredRiderToken } from '../lib/authClient';
+import type { RiderRealtimeTokenResponse } from '../types';
 
 export interface RealtimeMessage {
   channel: string;
@@ -10,31 +9,277 @@ export interface RealtimeMessage {
   timestamp: string;
 }
 
+const EXPLICIT_WS_URL = process.env.EXPO_PUBLIC_WS_URL?.replace(/\/$/, '') || '';
+
+function deriveLocalWsUrl(): string | null {
+  if (EXPLICIT_WS_URL) return EXPLICIT_WS_URL;
+  // Only attempt raw /ws/realtime against non-serverless local/LAN HTTP servers
+  if (/^http:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|10\.)/i.test(API_BASE_URL)) {
+    return `${API_BASE_URL.replace(/^http:/i, 'ws:')}/ws/realtime`;
+  }
+  return null;
+}
+
 export class RiderRealtimeClient {
   private ws: WebSocket | null = null;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private tokenRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private phxRefCounter = 0;
   private stopped = false;
+  private connected = false;
+  private connecting = false;
+  private activeSupabaseTopic: string | null = null;
 
   constructor(
     private readonly onEvent: (msg: RealtimeMessage) => void,
     private readonly onConnectionChange: (connected: boolean) => void,
+    private readonly onSubscribedOrReconnected?: () => void,
   ) {}
 
-  async connect(): Promise<void> {
-    this.stopped = false;
-    const token = await getStoredRiderToken();
-    if (!token) {
-      this.onConnectionChange(false);
-      return;
-    }
+  private nextRef(): string {
+    this.phxRefCounter += 1;
+    return String(this.phxRefCounter);
+  }
 
-    const socket = new WebSocket(`${WS_BASE_URL}?token=${encodeURIComponent(token)}`);
+  private clearSocketTimers(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.tokenRefreshTimer) {
+      clearTimeout(this.tokenRefreshTimer);
+      this.tokenRefreshTimer = null;
+    }
+  }
+
+  private setConnected(value: boolean): void {
+    if (this.connected !== value) {
+      this.connected = value;
+    }
+    this.onConnectionChange(value);
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const delay = Math.min(20_000, 1_500 * Math.pow(2, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect().catch(() => {});
+    }, delay);
+  }
+
+  reconnectIfNeeded(): void {
+    if (this.stopped || this.connected || this.connecting) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempt = 0;
+    this.connect().catch(() => {});
+  }
+
+  async connect(): Promise<void> {
+    if (this.stopped || this.connecting) return;
+    this.connecting = true;
+
+    try {
+      const authToken = await getStoredRiderToken();
+      if (!authToken) {
+        this.setConnected(false);
+        return;
+      }
+
+      if (this.ws) {
+        try {
+          this.ws.close();
+        } catch {
+          // ignore
+        }
+        this.ws = null;
+      }
+      this.clearSocketTimers();
+      this.activeSupabaseTopic = null;
+
+      let tokenInfo: RiderRealtimeTokenResponse;
+      try {
+        tokenInfo = await riderApi.getRealtimeToken();
+      } catch {
+        this.setConnected(false);
+        this.scheduleReconnect();
+        return;
+      }
+
+      if (this.stopped) return;
+
+      if (
+        tokenInfo.mode === 'supabase' &&
+        tokenInfo.supabaseUrl &&
+        tokenInfo.supabaseAnonKey &&
+        tokenInfo.accessToken
+      ) {
+        this.connectSupabasePhoenix(tokenInfo);
+        return;
+      }
+
+      // Development / self-hosted Node WebSocket fallback
+      const localWsUrl = deriveLocalWsUrl();
+      if (!localWsUrl) {
+        // Serverless deployment without Supabase Realtime credentials -> fast polling handles updates cleanly
+        this.setConnected(false);
+        return;
+      }
+      this.connectLocalWebSocket(localWsUrl, authToken);
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  private connectSupabasePhoenix(tokenInfo: RiderRealtimeTokenResponse): void {
+    const wsBase = tokenInfo.supabaseUrl!.replace(/^http/i, 'ws').replace(/\/+$/, '');
+    const wsUrl = `${wsBase}/realtime/v1/websocket?apikey=${encodeURIComponent(
+      tokenInfo.supabaseAnonKey!,
+    )}&vsn=1.0.0`;
+    const phoenixTopic = tokenInfo.channel.startsWith('realtime:')
+      ? tokenInfo.channel
+      : `realtime:${tokenInfo.channel}`;
+    const joinRef = this.nextRef();
+
+    const socket = new WebSocket(wsUrl);
+    this.ws = socket;
+    this.activeSupabaseTopic = phoenixTopic;
+
+    socket.onopen = () => {
+      if (this.stopped || this.ws !== socket) return;
+      // Join the rider's private RLS-protected channel using the minted rider_id JWT
+      socket.send(
+        JSON.stringify({
+          topic: phoenixTopic,
+          event: 'phx_join',
+          payload: {
+            config: {
+              broadcast: { ack: false, self: false },
+              presence: { key: '' },
+              private: true,
+            },
+            access_token: tokenInfo.accessToken,
+          },
+          ref: joinRef,
+        }),
+      );
+
+      // Phoenix requires a periodic heartbeat every ~25s to keep the socket open
+      this.heartbeatTimer = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(
+            JSON.stringify({
+              topic: 'phoenix',
+              event: 'heartbeat',
+              payload: {},
+              ref: this.nextRef(),
+            }),
+          );
+        }
+      }, 25_000);
+
+      // Refresh JWT before expiry
+      const refreshAfterMs = Math.max(300, (tokenInfo.expiresInSeconds || 3600) - 300) * 1000;
+      this.tokenRefreshTimer = setTimeout(async () => {
+        if (this.stopped || this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        try {
+          const fresh = await riderApi.getRealtimeToken();
+          if (fresh.accessToken && socket.readyState === WebSocket.OPEN && this.activeSupabaseTopic) {
+            socket.send(
+              JSON.stringify({
+                topic: this.activeSupabaseTopic,
+                event: 'access_token',
+                payload: { access_token: fresh.accessToken },
+                ref: this.nextRef(),
+              }),
+            );
+          }
+        } catch {
+          // Socket close/reconnect will recover cleanly
+        }
+      }, refreshAfterMs);
+    };
+
+    socket.onmessage = (event) => {
+      try {
+        const frame = JSON.parse(String(event.data)) as {
+          topic?: string;
+          event?: string;
+          ref?: string;
+          payload?: Record<string, unknown>;
+        };
+
+        if (frame.event === 'phx_reply' && frame.ref === joinRef) {
+          const status = frame.payload?.status;
+          if (status === 'ok') {
+            this.reconnectAttempt = 0;
+            this.setConnected(true);
+            // Mandatory reconciliation fetch on subscribe / reconnect so missed offers are never lost
+            this.onSubscribedOrReconnected?.();
+          } else {
+            this.setConnected(false);
+            socket.close();
+          }
+          return;
+        }
+
+        if (frame.event === 'broadcast' && frame.payload) {
+          const outerPayload = frame.payload;
+          const nestedPayload = outerPayload.payload;
+          if (
+            nestedPayload &&
+            typeof nestedPayload === 'object' &&
+            'event' in nestedPayload &&
+            'data' in nestedPayload
+          ) {
+            this.onEvent(nestedPayload as RealtimeMessage);
+          } else if (typeof outerPayload.event === 'string') {
+            this.onEvent({
+              channel: tokenInfo.channel,
+              event: outerPayload.event,
+              data: (nestedPayload && typeof nestedPayload === 'object' ? nestedPayload : {}) as Record<
+                string,
+                unknown
+              >,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        }
+      } catch {
+        // Ignore malformed frames
+      }
+    };
+
+    socket.onclose = () => {
+      this.clearSocketTimers();
+      this.setConnected(false);
+      this.scheduleReconnect();
+    };
+
+    socket.onerror = () => {
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+    };
+  }
+
+  private connectLocalWebSocket(wsBaseUrl: string, token: string): void {
+    const socket = new WebSocket(`${wsBaseUrl}?token=${encodeURIComponent(token)}`);
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.stopped || this.ws !== socket) return;
       this.reconnectAttempt = 0;
-      this.onConnectionChange(true);
+      this.setConnected(true);
+      this.onSubscribedOrReconnected?.();
     };
 
     socket.onmessage = (event) => {
@@ -47,31 +292,34 @@ export class RiderRealtimeClient {
     };
 
     socket.onclose = () => {
-      this.onConnectionChange(false);
-      if (!this.stopped) {
-        const delay = Math.min(20_000, 1500 * Math.pow(2, this.reconnectAttempt));
-        this.reconnectAttempt += 1;
-        this.reconnectTimer = setTimeout(() => {
-          this.connect().catch(() => {});
-        }, delay);
-      }
+      this.setConnected(false);
+      this.scheduleReconnect();
     };
 
     socket.onerror = () => {
-      socket.close();
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
     };
   }
 
   disconnect(): void {
     this.stopped = true;
+    this.clearSocketTimers();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
       this.ws = null;
     }
-    this.onConnectionChange(false);
+    this.setConnected(false);
   }
 }

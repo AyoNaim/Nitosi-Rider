@@ -146,3 +146,13 @@ export interface RiderDeliveryHistoryItem {
   earningsKobo: number;
   completedAt: string | null;
 }
+
+export interface RiderRealtimeTokenResponse {
+  mode: 'supabase' | 'ws';
+  channel: string;
+  expiresInSeconds: number;
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  accessToken?: string;
+}
+

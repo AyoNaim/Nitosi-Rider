@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { getDb, toBool, toInt, toNum, withTransaction } from '../db/client';
 import { ConflictError, ForbiddenError, NotFoundError } from '../middleware/errorHandler';
 import { createNotificationSafe } from './jobScheduler';
-import { publishRealtimeEvent } from './realtimeService';
+import { flushRealtimeBroadcasts, publishRealtimeEvent } from './realtimeService';
+import { emitStructuredLog } from '../middleware/requestLogger';
 import { estimateMotorcycleRoute, haversineDistanceMeters } from './routingService';
 import { resolveOsogboAreaCoordinates } from '../../shared/stateMachines';
 import type { OrderCategory, OrderStatus, DeliveryStatus, RiderActiveDeliveryView } from '../../shared/types';
@@ -456,16 +457,34 @@ export async function completeDelivery(
     category: 'ORDER',
   });
 
-  publishRealtimeEvent(`order:${out.orderId}`, 'delivery:completed', {
+  emitStructuredLog('info', 'dispatch_delivery_completed', {
+    tag: '[DISPATCH]',
+    message: `[DISPATCH] Delivery completed — rider returned to ONLINE_AVAILABLE`,
     deliveryId,
     orderId: out.orderId,
-    status: 'DELIVERED',
-  });
-  publishRealtimeEvent('ops:dispatch', 'delivery:completed', {
-    deliveryId,
-    orderId: out.orderId,
+    orderNumber: out.orderNumber,
     riderId,
+    deliveryStatus: 'DELIVERED',
   });
+
+  await Promise.allSettled([
+    publishRealtimeEvent(`rider:${riderId}`, 'delivery:updated', {
+      deliveryId,
+      orderId: out.orderId,
+      status: 'DELIVERED',
+    }),
+    publishRealtimeEvent(`order:${out.orderId}`, 'delivery:completed', {
+      deliveryId,
+      orderId: out.orderId,
+      status: 'DELIVERED',
+    }),
+    publishRealtimeEvent('ops:dispatch', 'delivery:completed', {
+      deliveryId,
+      orderId: out.orderId,
+      riderId,
+    }),
+  ]);
+  await flushRealtimeBroadcasts();
 
   return {
     orderId: out.orderId,

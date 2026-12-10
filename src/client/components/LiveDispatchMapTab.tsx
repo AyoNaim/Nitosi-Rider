@@ -184,6 +184,15 @@ export function LiveDispatchMapTab({
   const onlineRiders = overview.riders.filter(
     (r) => r.verificationStatus === 'APPROVED' && r.availabilityStatus !== 'OFFLINE',
   );
+  const eligibleRiders = overview.riders.filter((r) =>
+    r.dispatchEligibility
+      ? r.dispatchEligibility.eligible
+      : r.verificationStatus === 'APPROVED' &&
+        r.availabilityStatus === 'ONLINE' &&
+        r.locationPermissionGranted &&
+        Boolean(r.latestLocation) &&
+        !r.latestLocation?.isStale,
+  );
   const activeCycles = overview.cycles.filter((c) =>
     ['SEARCHING', 'ESCALATED_TO_OPS', 'EMERGENCY_RESCUE'].includes(c.status),
   );
@@ -246,6 +255,20 @@ export function LiveDispatchMapTab({
             <strong className="text-[#22221F]">Live Production Mode</strong> · Showing database-backed riders, orders, and incidents only.
           </span>
           <span className="font-mono text-[#3F6232] font-semibold">ENABLE_DEMO_DATA=false</span>
+        </div>
+      )}
+
+      {overview.dispatchConfig?.testingModeActive && (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-[#FBF3E2] border border-[#B86B49]/40 rounded-lg px-4 py-2.5 text-xs text-[#6B3B24]">
+          <span>
+            <strong className="text-[#22221F]">Out-of-Town Dispatch Testing Mode Active</strong> · Riders outside the default{' '}
+            {overview.dispatchConfig.defaultRadiusKm} km Osogbo geofence are eligible up to{' '}
+            {overview.dispatchConfig.maxRadiusKm.toLocaleString()} km
+            {overview.dispatchConfig.outOfTownTestingEnabled ? ' (testing bypass enabled).' : '.'}
+          </span>
+          <span className="font-mono font-semibold">
+            MAX RADIUS {overview.dispatchConfig.maxRadiusKm.toLocaleString()} KM
+          </span>
         </div>
       )}
 
@@ -329,9 +352,12 @@ export function LiveDispatchMapTab({
       {/* Primary KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-4">
-          <p className="text-xs text-[#45443F]">Online Riders in Osogbo</p>
+          <p className="text-xs text-[#45443F]">Dispatch-Eligible Riders</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-[#22221F] mt-1">
-            {onlineRiders.length}
+            {eligibleRiders.length}
+          </p>
+          <p className="text-[11px] font-mono text-[#6E6C65] mt-0.5">
+            {onlineRiders.length} online · {overview.dispatchConfig?.maxRadiusKm ?? 10} km radius
           </p>
         </div>
         <div className="bg-[#F5F2EA] border border-[#22221F]/12 rounded-lg p-4">
@@ -452,48 +478,71 @@ export function LiveDispatchMapTab({
             </div>
           ) : (
             <div className="divide-y divide-[#22221F]/10 overflow-y-auto max-h-[440px]">
-              {overview.riders.map((rider) => (
-                <div key={rider.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-[#22221F]">
-                      {rider.fullName}
-                      {rider.isDemo && (
-                        <span className="ml-2 px-1.5 py-0.5 text-[10px] font-mono bg-[#B86B49]/20 text-[#8F4C30] rounded">
-                          DEMO
-                        </span>
-                      )}
-                    </span>
-                    <span className="text-xs font-mono font-semibold text-[#45443F]">
-                      {rider.availabilityStatus} · {rider.verificationStatus}
-                    </span>
+              {overview.riders.map((rider) => {
+                const eligibility = rider.dispatchEligibility;
+                return (
+                  <div key={rider.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-[#22221F]">
+                        {rider.fullName}
+                        {rider.isDemo && (
+                          <span className="ml-2 px-1.5 py-0.5 text-[10px] font-mono bg-[#B86B49]/20 text-[#8F4C30] rounded">
+                            DEMO
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        className={`text-xs font-mono font-semibold ${
+                          eligibility
+                            ? eligibility.eligible
+                              ? 'text-[#3F6232]'
+                              : 'text-[#8F4C30]'
+                            : 'text-[#45443F]'
+                        }`}
+                      >
+                        {eligibility ? eligibility.statusLabel : `${rider.availabilityStatus} · ${rider.verificationStatus}`}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#45443F]">
+                      <span>{rider.operatingArea}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">{rider.plateNumber}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {rider.completedDeliveriesCount} trips
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">
+                        {rider.availabilityStatus}/{rider.verificationStatus}
+                      </span>
+                    </div>
+                    {eligibility && !eligibility.eligible && eligibility.primaryReason && (
+                      <p className="text-xs text-[#8F4C30] font-medium">
+                        Ineligible: {eligibility.primaryReason}
+                      </p>
+                    )}
+                    {rider.latestLocation ? (
+                      <p className="text-xs font-mono tabular-nums text-[#6E6C65]">
+                        {rider.latestLocation.latitude.toFixed(4)}, {rider.latestLocation.longitude.toFixed(4)}
+                        {' · '}±{Math.round(rider.latestLocation.accuracyMeters)}m
+                        {rider.latestLocation.isStale ? ' · STALE' : ' · LIVE'}
+                        {eligibility?.outsideDefaultOsogboRadius && eligibility.distanceFromOsogboMeters !== null
+                          ? ` · ${(eligibility.distanceFromOsogboMeters / 1000).toFixed(1)} km from Osogbo`
+                          : ''}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[#6E6C65]">No GPS ping yet</p>
+                    )}
+                    {rider.activeDelivery && (
+                      <p className="text-xs text-[#B86B49] font-medium flex items-center gap-1.5">
+                        <Navigation className="w-3 h-3" />
+                        {rider.activeDelivery.orderNumber} → {rider.activeDelivery.deliveryArea} (
+                        {rider.activeDelivery.deliveryStatus})
+                      </p>
+                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#45443F]">
-                    <span>{rider.operatingArea}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono">{rider.plateNumber}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
-                      {rider.completedDeliveriesCount} trips
-                    </span>
-                  </div>
-                  {rider.latestLocation ? (
-                    <p className="text-xs font-mono tabular-nums text-[#6E6C65]">
-                      {rider.latestLocation.latitude.toFixed(4)}, {rider.latestLocation.longitude.toFixed(4)}
-                      {' · '}±{Math.round(rider.latestLocation.accuracyMeters)}m
-                      {rider.latestLocation.isStale ? ' · STALE' : ' · LIVE'}
-                    </p>
-                  ) : (
-                    <p className="text-xs text-[#6E6C65]">No GPS ping yet</p>
-                  )}
-                  {rider.activeDelivery && (
-                    <p className="text-xs text-[#B86B49] font-medium flex items-center gap-1.5">
-                      <Navigation className="w-3 h-3" />
-                      {rider.activeDelivery.orderNumber} → {rider.activeDelivery.deliveryArea} (
-                      {rider.activeDelivery.deliveryStatus})
-                    </p>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
