@@ -25,6 +25,9 @@ jobs:
         working-directory: rider-mobile
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Check EXPO_TOKEN configuration
         id: token_check
         env:
@@ -36,10 +39,6 @@ jobs:
           else
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Checkout repository
-        if: steps.token_check.outputs.enabled == 'true'
-        uses: actions/checkout@v4
 
       - name: Setup Node.js 20
         if: steps.token_check.outputs.enabled == 'true'
