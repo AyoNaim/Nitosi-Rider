@@ -22,6 +22,7 @@ import {
 } from 'lucide-react-native';
 import { MAPLIBRE_STYLE_URL, NITOSI_COLORS } from '../theme/tokens';
 import { enqueueOfflineDeliveryAction, riderApi } from '../lib/api';
+import { NotificationViewport, useNotify } from '../notifications';
 import { routeToGeoJsonLine, shouldRecalculateRoute } from '../services/navigationEngine';
 import type { ActiveDelivery, RouteEstimate } from '../types';
 
@@ -44,10 +45,10 @@ export function ActiveDeliveryScreen({
   const targetLat = isDropoffStage ? delivery.dropoffLat : delivery.pickupLat;
   const targetLng = isDropoffStage ? delivery.dropoffLng : delivery.pickupLng;
 
+  const notify = useNotify();
   const [riderCoords, setRiderCoords] = useState<[number, number]>([targetLng, targetLat]);
   const [route, setRoute] = useState<RouteEstimate | null>(delivery.routeToActiveTarget);
   const [busyAction, setBusyAction] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [issueOpen, setIssueOpen] = useState(false);
   const [issueType, setIssueType] = useState<'MERCHANT_DELAYED' | 'CUSTOMER_UNAVAILABLE' | 'WRONG_ADDRESS' | 'ORDER_MISMATCH'>('MERCHANT_DELAYED');
   const [issueDetails, setIssueDetails] = useState('');
@@ -88,18 +89,30 @@ export function ActiveDeliveryScreen({
   const executeLifecycleAction = async (
     apiCall: () => Promise<unknown>,
     offlineFallback: { path: string; body: Record<string, unknown> },
+    successMessage: string,
+    hapticSuccess = false,
   ) => {
-    setActionError(null);
+    notify.dismissByKey('delivery-action-error');
     setBusyAction(true);
     try {
       await apiCall();
       await onRefresh();
+      notify.success(successMessage, {
+        dedupeKey: 'delivery-stage',
+        haptic: hapticSuccess,
+      });
     } catch (err) {
       if (!networkConnected) {
         await enqueueOfflineDeliveryAction(offlineFallback.path, 'POST', offlineFallback.body);
-        setActionError('Offline — action saved locally and will sync cleanly as soon as network returns.');
+        notify.warning('Saved offline. Will sync automatically when connected.', {
+          title: 'Queued offline',
+          dedupeKey: 'delivery-offline-queue',
+        });
       } else {
-        setActionError(err instanceof Error ? err.message : 'Unable to update delivery stage.');
+        notify.error(err instanceof Error ? err.message : 'Unable to update delivery stage.', {
+          dedupeKey: 'delivery-action-error',
+          haptic: true,
+        });
       }
     } finally {
       setBusyAction(false);
@@ -108,18 +121,24 @@ export function ActiveDeliveryScreen({
 
   const handleSubmitIssue = async () => {
     if (issueDetails.trim().length < 5) {
-      setActionError('Describe the issue briefly before notifying Nítòsí operations.');
+      notify.warning('Describe the issue briefly before notifying operations.', {
+        dedupeKey: 'issue-validation',
+      });
       return;
     }
     setBusyAction(true);
-    setActionError(null);
+    notify.dismissByKey('issue-error');
     try {
       await riderApi.reportIssue(delivery.deliveryId, issueType, issueDetails.trim());
       setIssueOpen(false);
       setIssueDetails('');
       await onRefresh();
+      notify.success('Issue report sent to Nítòsí operations.', { dedupeKey: 'issue-sent' });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Could not report delivery issue.');
+      notify.error(err instanceof Error ? err.message : 'Could not report delivery issue.', {
+        dedupeKey: 'issue-error',
+        haptic: true,
+      });
     } finally {
       setBusyAction(false);
     }
@@ -250,12 +269,6 @@ export function ActiveDeliveryScreen({
           </ScrollView>
         ) : null}
 
-        {actionError ? (
-          <View style={styles.errorBox}>
-            <Text style={styles.errorText}>{actionError}</Text>
-          </View>
-        ) : null}
-
         {/* Explicit Rider Lifecycle Action Buttons */}
         {delivery.stage === 'TO_PICKUP' ? (
           <TouchableOpacity
@@ -267,6 +280,7 @@ export function ActiveDeliveryScreen({
                   path: `/api/rider/delivery/${delivery.deliveryId}/arrived-pickup`,
                   body: { latitude: riderCoords[1], longitude: riderCoords[0] },
                 },
+                'Arrival at pickup confirmed.',
               )
             }
             disabled={busyAction}
@@ -289,6 +303,7 @@ export function ActiveDeliveryScreen({
                   path: `/api/rider/delivery/${delivery.deliveryId}/picked-up`,
                   body: { proofNote: 'Collected sealed order from counter' },
                 },
+                'Order picked up. Follow route to customer.',
               )
             }
             disabled={busyAction}
@@ -310,6 +325,7 @@ export function ActiveDeliveryScreen({
                   executeLifecycleAction(
                     () => riderApi.arrivedDropoff(delivery.deliveryId),
                     { path: `/api/rider/delivery/${delivery.deliveryId}/arrived-dropoff`, body: {} },
+                    'Arrival at customer confirmed.',
                   )
                 }
                 disabled={busyAction}
@@ -327,6 +343,8 @@ export function ActiveDeliveryScreen({
                     path: `/api/rider/delivery/${delivery.deliveryId}/complete`,
                     body: { proofNote: 'Handed directly to recipient' },
                   },
+                  'Delivery completed!',
+                  true,
                 )
               }
               disabled={busyAction}
@@ -349,8 +367,9 @@ export function ActiveDeliveryScreen({
         </TouchableOpacity>
       </View>
 
-      <Modal visible={issueOpen} transparent animationType="fade">
+      <Modal visible={issueOpen} transparent animationType="fade" statusBarTranslucent>
         <View style={styles.issueBackdrop}>
+          <NotificationViewport modalId="delivery-issue-modal" active={issueOpen} />
           <View style={styles.issueCard}>
             <Text style={styles.issueTitle}>Report Delivery Issue</Text>
             <View style={styles.issueTypeRow}>
@@ -468,8 +487,6 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   itemChipText: { fontSize: 12, fontWeight: '600', color: NITOSI_COLORS.obsidian },
-  errorBox: { backgroundColor: NITOSI_COLORS.redBg, borderRadius: 6, padding: 8 },
-  errorText: { color: NITOSI_COLORS.red, fontSize: 12, fontWeight: '600' },
   dropoffActionRow: { flexDirection: 'row', gap: 10 },
   primaryBtn: { borderRadius: 8, paddingVertical: 15, alignItems: 'center', justifyContent: 'center' },
   primaryBtnText: { color: NITOSI_COLORS.white, fontWeight: '700', fontSize: 14 },

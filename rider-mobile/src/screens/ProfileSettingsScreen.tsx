@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { NITOSI_COLORS, OSOGBO_AREAS } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { useNotify } from '../notifications';
 import type { RiderProfile } from '../types';
 
 interface ProfileSettingsScreenProps {
@@ -27,20 +28,25 @@ export function ProfileSettingsScreen({
   onUpdatePhoto,
   onLogout,
 }: ProfileSettingsScreenProps) {
+  const notify = useNotify();
   const [phone, setPhone] = useState(rider.phone);
   const [operatingArea, setOperatingArea] = useState(rider.operatingArea);
   const [plateNumber, setPlateNumber] = useState(rider.plateNumber);
   const [vehicleModel, setVehicleModel] = useState(rider.vehicleModel);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   const vehicleChanged =
     plateNumber.trim() !== rider.plateNumber || vehicleModel.trim() !== rider.vehicleModel;
 
   const handleSave = async () => {
-    setError(null);
-    setMessage(null);
+    notify.dismissByKey('profile-save-error');
+    if (phone.trim().length < 7) {
+      notify.warning('Enter a valid phone number before saving.', {
+        dedupeKey: 'profile-validation',
+      });
+      return;
+    }
+
     setSaving(true);
     try {
       await riderApi.updateProfile({
@@ -50,13 +56,28 @@ export function ProfileSettingsScreen({
         vehicleModel: vehicleModel.trim(),
       });
       await onUpdated();
-      setMessage(
+      notify.success(
         vehicleChanged
-          ? 'Vehicle details updated. Administrative reapproval has been triggered for safety compliance.'
-          : 'Rider profile saved.',
+          ? 'Vehicle details updated — reapproval requested.'
+          : 'Profile updated successfully.',
+        {
+          dedupeKey: 'profile-save',
+          haptic: true,
+        },
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save rider profile.');
+      const msg = err instanceof Error ? err.message : 'Unable to save rider profile.';
+      notify.error(msg, {
+        title: 'Unable to update profile',
+        dedupeKey: 'profile-save-error',
+        haptic: true,
+        action: {
+          label: 'Retry',
+          onPress: () => {
+            handleSave().catch(() => {});
+          },
+        },
+      });
     } finally {
       setSaving(false);
     }
@@ -108,9 +129,6 @@ export function ProfileSettingsScreen({
             </Text>
           </View>
         ) : null}
-
-        {error ? <Text style={styles.errorText}>{error}</Text> : null}
-        {message ? <Text style={styles.successText}>{message}</Text> : null}
 
         <TouchableOpacity style={styles.primaryBtn} onPress={handleSave} disabled={saving}>
           {saving ? (
@@ -174,8 +192,6 @@ const styles = StyleSheet.create({
     padding: 10,
   },
   warnText: { fontSize: 12, color: NITOSI_COLORS.obsidian, fontWeight: '600' },
-  errorText: { color: NITOSI_COLORS.red, fontSize: 13, fontWeight: '600', marginTop: 10 },
-  successText: { color: NITOSI_COLORS.sageDark, fontSize: 13, fontWeight: '700', marginTop: 10 },
   primaryBtn: {
     marginTop: 16,
     backgroundColor: NITOSI_COLORS.obsidian,

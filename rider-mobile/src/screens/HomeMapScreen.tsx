@@ -11,6 +11,7 @@ import * as Location from 'expo-location';
 import { AlertTriangle, WifiOff, Navigation2, Clock, User } from 'lucide-react-native';
 import { MAPLIBRE_STYLE_URL, NITOSI_COLORS, OSOGBO_DEFAULT_CENTER } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { useNotify } from '../notifications';
 import type { DeliveryOffer, RiderProfile } from '../types';
 
 MapLibreGL.setAccessToken(null);
@@ -42,9 +43,9 @@ export function HomeMapScreen({
   onOpenHistory,
   onOpenProfile,
 }: HomeMapScreenProps) {
+  const notify = useNotify();
   const [coords, setCoords] = useState<[number, number]>(OSOGBO_DEFAULT_CENTER);
   const [toggling, setToggling] = useState(false);
-  const [statusError, setStatusError] = useState<string | null>(null);
 
   const isOnline = rider.availabilityStatus === 'ONLINE';
   const hasActiveDelivery = rider.availabilityStatus === 'ON_DELIVERY';
@@ -63,9 +64,11 @@ export function HomeMapScreen({
   }, []);
 
   const handleToggleAvailability = async () => {
-    setStatusError(null);
+    notify.dismissByKey('availability-error');
     if (hasActiveDelivery) {
-      setStatusError('You cannot switch offline while assigned to an active delivery.');
+      notify.warning('Complete your active delivery before going offline.', {
+        dedupeKey: 'availability-error',
+      });
       return;
     }
 
@@ -73,11 +76,15 @@ export function HomeMapScreen({
     try {
       if (isOnline) {
         await riderApi.goOffline();
+        await onRefresh();
+        notify.info('You are now offline.', { dedupeKey: 'availability' });
       } else {
         const fg = await Location.getForegroundPermissionsAsync();
         const bg = await Location.getBackgroundPermissionsAsync();
         if (fg.status !== 'granted' || bg.status !== 'granted') {
-          setStatusError('Foreground and background location permissions are required before going online.');
+          notify.warning('Foreground and background location permissions are required to go online.', {
+            dedupeKey: 'availability-error',
+          });
           return;
         }
         const current = await Location.getCurrentPositionAsync({
@@ -96,10 +103,22 @@ export function HomeMapScreen({
           longitude: lng,
           accuracyMeters: current?.coords.accuracy ?? 18,
         });
+        await onRefresh();
+        notify.success('You are now online.', { dedupeKey: 'availability', haptic: true });
       }
-      await onRefresh();
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : 'Unable to change availability status.');
+      const msg = err instanceof Error ? err.message : 'Unable to change availability status.';
+      notify.error(msg, {
+        title: 'Availability update failed',
+        dedupeKey: 'availability-error',
+        haptic: true,
+        action: {
+          label: 'Retry',
+          onPress: () => {
+            handleToggleAvailability().catch(() => {});
+          },
+        },
+      });
     } finally {
       setToggling(false);
     }
@@ -157,12 +176,6 @@ export function HomeMapScreen({
               </Text>
             </View>
           )}
-
-          {statusError ? (
-            <View style={styles.errorBox}>
-              <Text style={styles.errorText}>{statusError}</Text>
-            </View>
-          ) : null}
         </View>
       </View>
 
@@ -281,13 +294,6 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   alertStripText: { flex: 1, fontSize: 12, color: NITOSI_COLORS.red, fontWeight: '600' },
-  errorBox: {
-    marginTop: 10,
-    backgroundColor: NITOSI_COLORS.redBg,
-    borderRadius: 6,
-    padding: 8,
-  },
-  errorText: { fontSize: 12, color: NITOSI_COLORS.red, fontWeight: '600' },
   bottomSheet: {
     backgroundColor: NITOSI_COLORS.boneElevated,
     borderTopWidth: 1,

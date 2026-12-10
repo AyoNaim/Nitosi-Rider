@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, StyleSheet } from 'react-native';
+import { ActivityIndicator, AppState, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import NetInfo from '@react-native-community/netinfo';
@@ -11,6 +11,7 @@ import { ApiRequestError, flushOfflineDeliveryActions, getOfflineQueueCount, rid
 import { setupAndroidNotificationChannels, triggerLocalOfferNotification } from './src/services/notifications';
 import { syncBackgroundLocationTracking } from './src/services/locationTask';
 import { RiderRealtimeClient } from './src/services/realtimeClient';
+import { NotificationProvider, NotificationViewport, notify } from './src/notifications';
 import { NitosiRiderLogo } from './src/components/NitosiRiderLogo';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { RegistrationScreen } from './src/screens/RegistrationScreen';
@@ -30,7 +31,6 @@ type SubScreen = 'MAIN' | 'HISTORY' | 'PROFILE' | 'UPDATE_PHOTO';
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [authMode, setAuthMode] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [rider, setRider] = useState<RiderProfile | null>(null);
   const [documents, setDocuments] = useState<RiderDocument[]>([]);
   const [activeDelivery, setActiveDelivery] = useState<ActiveDelivery | null>(null);
@@ -46,6 +46,8 @@ export default function App() {
   const [queuedActionCount, setQueuedActionCount] = useState(0);
   const realtimeRef = useRef<RiderRealtimeClient | null>(null);
   const hasBootedRef = useRef(false);
+  const networkInitializedRef = useRef(false);
+  const wasConnectedRef = useRef(true);
   const lastOtaCheckRef = useRef(0);
   const activeDeliveryRef = useRef<ActiveDelivery | null>(null);
   activeDeliveryRef.current = activeDelivery;
@@ -93,7 +95,8 @@ export default function App() {
 
     try {
       const me = await riderApi.getMe();
-      setAuthNotice(null);
+      notify.dismissByKey('auth-session-notice');
+      notify.dismissByKey('workspace-network-error');
       setRider(me.rider);
       setDocuments(me.documents);
       setActiveDelivery(me.activeDelivery);
@@ -124,18 +127,39 @@ export default function App() {
         setActiveDelivery(null);
         setPendingOffers([]);
         if (err.status === 403) {
-          setAuthNotice(
+          notify.warning(
             err.message ||
               'This account does not have a Nítòsí Rider profile. Apply as a rider below or sign in with your rider account.',
+            {
+              title: 'Rider profile required',
+              dedupeKey: 'auth-session-notice',
+              duration: 6000,
+              haptic: true,
+            },
           );
         } else if (hasBootedRef.current) {
-          setAuthNotice('Your rider session expired. Please sign in again.');
+          notify.warning('Your session has expired. Please sign in again.', {
+            title: 'Session expired',
+            dedupeKey: 'auth-session-notice',
+            duration: 5500,
+            haptic: true,
+          });
         }
       } else {
-        setAuthNotice(
+        notify.error(
           err instanceof Error
             ? err.message
             : 'Unable to reach Nítòsí servers right now. Check your connection and try again.',
+          {
+            title: 'Connection issue',
+            dedupeKey: 'workspace-network-error',
+            action: {
+              label: 'Retry',
+              onPress: () => {
+                refreshWorkspace().catch(() => {});
+              },
+            },
+          },
         );
       }
     } finally {
@@ -156,11 +180,42 @@ export default function App() {
     const unsub = NetInfo.addEventListener((state) => {
       const online = Boolean(state.isConnected && state.isInternetReachable !== false);
       setNetworkConnected(online);
+
+      if (!networkInitializedRef.current) {
+        networkInitializedRef.current = true;
+        wasConnectedRef.current = online;
+        if (!online) {
+          notify.warning('Your internet connection is offline. Changes will sync when reconnected.', {
+            dedupeKey: 'network-status',
+            duration: 4800,
+          });
+        }
+      } else if (wasConnectedRef.current !== online) {
+        wasConnectedRef.current = online;
+        if (!online) {
+          notify.warning('Your internet connection is offline. Changes will sync when reconnected.', {
+            dedupeKey: 'network-status',
+            duration: 4800,
+          });
+        } else {
+          notify.info('Back online.', {
+            dedupeKey: 'network-status',
+            duration: 2400,
+          });
+        }
+      }
+
       if (online) {
         flushOfflineDeliveryActions()
           .then(async (flushed) => {
             setQueuedActionCount(await getOfflineQueueCount());
-            if (flushed > 0) await refreshWorkspace();
+            if (flushed > 0) {
+              notify.success(
+                `Synced ${flushed} queued delivery update${flushed > 1 ? 's' : ''}.`,
+                { dedupeKey: 'network-sync' },
+              );
+              await refreshWorkspace();
+            }
           })
           .catch(() => {});
       }
@@ -194,6 +249,16 @@ export default function App() {
           const offer = msg.data.offer as DeliveryOffer;
           setPendingOffers((prev) => [offer, ...prev.filter((o) => o.id !== offer.id)]);
           setActiveOfferModal(offer);
+          notify.info(`${offer.pickupBusinessName} → ${offer.dropoffArea}`, {
+            title: offer.isEmergencyRescue ? 'Urgent rescue offer' : 'New delivery offer',
+            dedupeKey: `offer-${offer.id}`,
+            duration: 4200,
+            haptic: true,
+            action: {
+              label: 'View',
+              onPress: () => setActiveOfferModal(offer),
+            },
+          });
           triggerLocalOfferNotification({
             offerId: offer.id,
             orderNumber: offer.orderNumber,
@@ -201,12 +266,13 @@ export default function App() {
             pickupMinutes: Math.max(1, Math.round(offer.estimatedPickupSeconds / 60)),
             isEmergencyRescue: offer.isEmergencyRescue,
           }).catch(() => {});
-        } else if (
-          msg.event === 'offer:cancelled' ||
-          msg.event === 'offer:expired' ||
-          msg.event === 'delivery:updated' ||
-          msg.event === 'emergency:sos'
-        ) {
+        } else if (msg.event === 'offer:cancelled' || msg.event === 'offer:expired') {
+          notify.info('A delivery offer is no longer available.', {
+            dedupeKey: 'offer-unavailable',
+            duration: 3200,
+          });
+          refreshWorkspace().catch(() => {});
+        } else if (msg.event === 'delivery:updated' || msg.event === 'emergency:sos') {
           refreshWorkspace().catch(() => {});
         }
       },
@@ -230,136 +296,136 @@ export default function App() {
     await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
     realtimeRef.current?.disconnect();
     await riderApi.logout();
-    setAuthNotice(null);
     setRider(null);
     setDocuments([]);
     setActiveDelivery(null);
     setPendingOffers([]);
     setSubScreen('MAIN');
     setAuthMode('LOGIN');
+    notify.info('You have been signed out.', { dedupeKey: 'auth-logout' });
   };
-
-  if (booting) {
-    return (
-      <SafeAreaProvider>
-        <SafeAreaView style={styles.center}>
-          <StatusBar style="dark" backgroundColor={NITOSI_COLORS.bone} />
-          <NitosiRiderLogo size="lg" />
-          <ActivityIndicator size="small" color={NITOSI_COLORS.terracottaDark} style={{ marginTop: 18 }} />
-        </SafeAreaView>
-      </SafeAreaProvider>
-    );
-  }
 
   return (
     <SafeAreaProvider>
-      <SafeAreaView style={styles.safeRoot}>
-        <StatusBar style="dark" backgroundColor={NITOSI_COLORS.bone} />
-        {!rider ? (
-          authMode === 'LOGIN' ? (
-            <AuthScreen
-              externalNotice={authNotice}
-              onClearExternalNotice={() => setAuthNotice(null)}
-              onSignedIn={refreshWorkspace}
-              onNavigateRegister={() => {
-                setAuthNotice(null);
-                setSubScreen('MAIN');
-                setAuthMode('REGISTER');
-              }}
-            />
+      <NotificationProvider>
+        <View style={styles.appRoot}>
+          {booting ? (
+            <SafeAreaView style={styles.center}>
+              <StatusBar style="dark" backgroundColor={NITOSI_COLORS.bone} />
+              <NitosiRiderLogo size="lg" />
+              <ActivityIndicator size="small" color={NITOSI_COLORS.terracottaDark} style={{ marginTop: 18 }} />
+            </SafeAreaView>
           ) : (
-            <RegistrationScreen
-              onRegistered={refreshWorkspace}
-              onBackToLogin={() => {
-                setSubScreen('MAIN');
-                setAuthMode('LOGIN');
-              }}
-            />
-          )
-        ) : rider.verificationStatus === 'NOT_SUBMITTED' || subScreen === 'UPDATE_PHOTO' ? (
-          <VehicleVerificationScreen
-            rider={rider}
-            documents={documents}
-            onRefresh={async () => {
-              await refreshWorkspace();
-              setSubScreen('MAIN');
-            }}
-            onBack={subScreen === 'UPDATE_PHOTO' ? () => setSubScreen('MAIN') : undefined}
-            onLogout={handleLogout}
-          />
-        ) : rider.verificationStatus !== 'APPROVED' ? (
-          <VerificationStateScreen
-            rider={rider}
-            documents={documents}
-            onRefresh={refreshWorkspace}
-            onResubmit={() => setSubScreen('UPDATE_PHOTO')}
-            onLogout={handleLogout}
-          />
-        ) : !permissionsReady ? (
-          <PermissionOnboardingScreen
-            onPermissionsReady={() => {
-              setPermissionsReady(true);
-              refreshWorkspace().catch(() => {});
-            }}
-          />
-        ) : subScreen === 'HISTORY' ? (
-          <HistoryEarningsScreen onBack={() => setSubScreen('MAIN')} />
-        ) : subScreen === 'PROFILE' ? (
-          <ProfileSettingsScreen
-            rider={rider}
-            onBack={() => setSubScreen('MAIN')}
-            onUpdated={refreshWorkspace}
-            onUpdatePhoto={() => setSubScreen('UPDATE_PHOTO')}
-            onLogout={handleLogout}
-          />
-        ) : activeDelivery ? (
-          <ActiveDeliveryScreen
-            delivery={activeDelivery}
-            networkConnected={networkConnected}
-            onRefresh={refreshWorkspace}
-            onOpenSos={() => setSosOpen(true)}
-          />
-        ) : (
-          <HomeMapScreen
-            rider={rider}
-            pendingOffers={pendingOffers}
-            networkConnected={networkConnected}
-            realtimeConnected={realtimeConnected}
-            queuedActionCount={queuedActionCount}
-            gpsAvailable={gpsAvailable}
-            onRefresh={refreshWorkspace}
-            onOpenOffer={(offer) => setActiveOfferModal(offer)}
-            onOpenSos={() => setSosOpen(true)}
-            onOpenHistory={() => setSubScreen('HISTORY')}
-            onOpenProfile={() => setSubScreen('PROFILE')}
-          />
-        )}
+            <SafeAreaView style={styles.safeRoot}>
+              <StatusBar style="dark" backgroundColor={NITOSI_COLORS.bone} />
+              {!rider ? (
+                authMode === 'LOGIN' ? (
+                  <AuthScreen
+                    onSignedIn={refreshWorkspace}
+                    onNavigateRegister={() => {
+                      notify.dismissByKey('auth-session-notice');
+                      setSubScreen('MAIN');
+                      setAuthMode('REGISTER');
+                    }}
+                  />
+                ) : (
+                  <RegistrationScreen
+                    onRegistered={refreshWorkspace}
+                    onBackToLogin={() => {
+                      setSubScreen('MAIN');
+                      setAuthMode('LOGIN');
+                    }}
+                  />
+                )
+              ) : rider.verificationStatus === 'NOT_SUBMITTED' || subScreen === 'UPDATE_PHOTO' ? (
+                <VehicleVerificationScreen
+                  rider={rider}
+                  documents={documents}
+                  onRefresh={async () => {
+                    await refreshWorkspace();
+                    setSubScreen('MAIN');
+                  }}
+                  onBack={subScreen === 'UPDATE_PHOTO' ? () => setSubScreen('MAIN') : undefined}
+                  onLogout={handleLogout}
+                />
+              ) : rider.verificationStatus !== 'APPROVED' ? (
+                <VerificationStateScreen
+                  rider={rider}
+                  documents={documents}
+                  onRefresh={refreshWorkspace}
+                  onResubmit={() => setSubScreen('UPDATE_PHOTO')}
+                  onLogout={handleLogout}
+                />
+              ) : !permissionsReady ? (
+                <PermissionOnboardingScreen
+                  onPermissionsReady={() => {
+                    setPermissionsReady(true);
+                    refreshWorkspace().catch(() => {});
+                  }}
+                />
+              ) : subScreen === 'HISTORY' ? (
+                <HistoryEarningsScreen onBack={() => setSubScreen('MAIN')} />
+              ) : subScreen === 'PROFILE' ? (
+                <ProfileSettingsScreen
+                  rider={rider}
+                  onBack={() => setSubScreen('MAIN')}
+                  onUpdated={refreshWorkspace}
+                  onUpdatePhoto={() => setSubScreen('UPDATE_PHOTO')}
+                  onLogout={handleLogout}
+                />
+              ) : activeDelivery ? (
+                <ActiveDeliveryScreen
+                  delivery={activeDelivery}
+                  networkConnected={networkConnected}
+                  onRefresh={refreshWorkspace}
+                  onOpenSos={() => setSosOpen(true)}
+                />
+              ) : (
+                <HomeMapScreen
+                  rider={rider}
+                  pendingOffers={pendingOffers}
+                  networkConnected={networkConnected}
+                  realtimeConnected={realtimeConnected}
+                  queuedActionCount={queuedActionCount}
+                  gpsAvailable={gpsAvailable}
+                  onRefresh={refreshWorkspace}
+                  onOpenOffer={(offer) => setActiveOfferModal(offer)}
+                  onOpenSos={() => setSosOpen(true)}
+                  onOpenHistory={() => setSubScreen('HISTORY')}
+                  onOpenProfile={() => setSubScreen('PROFILE')}
+                />
+              )}
 
-        <OfferModal
-          offer={activeOfferModal}
-          onDismiss={() => setActiveOfferModal(null)}
-          onAccepted={async () => {
-            setActiveOfferModal(null);
-            await refreshWorkspace();
-          }}
-          onDeclined={async () => {
-            setActiveOfferModal(null);
-            await refreshWorkspace();
-          }}
-        />
+              <OfferModal
+                offer={activeOfferModal}
+                onDismiss={() => setActiveOfferModal(null)}
+                onAccepted={async () => {
+                  setActiveOfferModal(null);
+                  await refreshWorkspace();
+                }}
+                onDeclined={async () => {
+                  setActiveOfferModal(null);
+                  await refreshWorkspace();
+                }}
+              />
 
-        <EmergencySosModal
-          visible={sosOpen}
-          deliveryId={activeDelivery?.deliveryId ?? null}
-          onClose={() => setSosOpen(false)}
-          onTriggered={refreshWorkspace}
-        />
-      </SafeAreaView>
+              <EmergencySosModal
+                visible={sosOpen}
+                deliveryId={activeDelivery?.deliveryId ?? null}
+                onClose={() => setSosOpen(false)}
+                onTriggered={refreshWorkspace}
+              />
+            </SafeAreaView>
+          )}
+          <NotificationViewport />
+        </View>
+      </NotificationProvider>
     </SafeAreaProvider>
   );
 }
 
 const styles = StyleSheet.create({
+  appRoot: { flex: 1, backgroundColor: NITOSI_COLORS.bone },
   safeRoot: { flex: 1, backgroundColor: NITOSI_COLORS.bone },
   center: {
     flex: 1,

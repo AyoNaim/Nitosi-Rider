@@ -12,6 +12,7 @@ import * as Location from 'expo-location';
 import { AlertTriangle, ShieldAlert } from 'lucide-react-native';
 import { NITOSI_COLORS, OSOGBO_DEFAULT_CENTER } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { NotificationViewport, useNotify } from '../notifications';
 import type { EmergencyIncidentType } from '../types';
 
 interface EmergencySosModalProps {
@@ -35,18 +36,18 @@ export function EmergencySosModal({
   onClose,
   onTriggered,
 }: EmergencySosModalProps) {
+  const notify = useNotify();
   const [incidentType, setIncidentType] = useState<EmergencyIncidentType>('VEHICLE_BREAKDOWN');
   const [description, setDescription] = useState('');
   const [holding, setHolding] = useState(false);
   const [sending, setSending] = useState(false);
   const [confirmation, setConfirmation] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const sendSosNow = async () => {
     setHolding(false);
     setSending(true);
-    setError(null);
+    notify.dismissByKey('sos-error');
     try {
       const current = await Location.getCurrentPositionAsync({
         accuracy: Location.Accuracy.Balanced,
@@ -71,9 +72,25 @@ export function EmergencySosModal({
           ? 'SOS alert delivered to Nítòsí Operations. Your account is safely offline and nearby backup riders are being notified to rescue the delivery.'
           : 'SOS alert delivered to Nítòsí Operations. Your shift is paused safely offline and ops personnel have been alerted.',
       );
+      notify.warning('SOS alert delivered to Nítòsí Operations.', {
+        dedupeKey: 'sos-sent',
+        haptic: true,
+      });
       await onTriggered();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send SOS alert. Retry or call Operations.');
+      const msg =
+        err instanceof Error ? err.message : 'Unable to send SOS alert. Retry or call Operations.';
+      notify.error(msg, {
+        title: 'SOS alert failed',
+        dedupeKey: 'sos-error',
+        haptic: true,
+        action: {
+          label: 'Retry',
+          onPress: () => {
+            sendSosNow().catch(() => {});
+          },
+        },
+      });
     } finally {
       setSending(false);
     }
@@ -96,8 +113,9 @@ export function EmergencySosModal({
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent>
+    <Modal visible={visible} animationType="slide" transparent statusBarTranslucent>
       <View style={styles.backdrop}>
+        <NotificationViewport modalId="emergency-sos-modal" active={visible} />
         <View style={styles.card}>
           <View style={styles.header}>
             <ShieldAlert size={22} color={NITOSI_COLORS.red} />
@@ -148,8 +166,6 @@ export function EmergencySosModal({
                 value={description}
                 onChangeText={setDescription}
               />
-
-              {error ? <Text style={styles.errorText}>{error}</Text> : null}
 
               <TouchableOpacity
                 style={[styles.holdSosBtn, holding && styles.holdSosBtnActive]}
@@ -216,7 +232,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textAlignVertical: 'top',
   },
-  errorText: { color: NITOSI_COLORS.red, fontSize: 12, fontWeight: '700', marginTop: 8 },
   holdSosBtn: {
     marginTop: 16,
     backgroundColor: NITOSI_COLORS.red,

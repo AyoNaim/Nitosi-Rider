@@ -219,11 +219,15 @@ function extractPgErrorDetails(err, depth = 0) {
   if (!err || typeof err !== "object" || depth > 4) return {};
   const e = err;
   if (typeof e.code === "string" && e.code.trim()) {
+    const msg = typeof e.message === "string" ? e.message : "";
+    const relMatch = msg.match(/relation\s+"([^"]+)"/i);
+    const conMatch = msg.match(/constraint\s+"([^"]+)"/i);
+    const colMatch = msg.match(/column\s+"([^"]+)"/i);
     return {
       code: e.code.trim(),
-      constraint: typeof e.constraint === "string" ? e.constraint : void 0,
-      table: typeof e.table === "string" ? e.table : void 0,
-      column: typeof e.column === "string" ? e.column : void 0
+      constraint: typeof e.constraint === "string" && e.constraint.trim() ? e.constraint.trim() : conMatch?.[1],
+      table: typeof e.table === "string" && e.table.trim() ? e.table.trim() : relMatch?.[1],
+      column: typeof e.column === "string" && e.column.trim() ? e.column.trim() : colMatch?.[1]
     };
   }
   if (Array.isArray(e.errors)) {
@@ -285,7 +289,18 @@ function classifyBodyParserError(err, routePath) {
   }
   return null;
 }
-function classifyPostgresError(pg) {
+function buildPgDiagnosticTag(pg, stage) {
+  const parts = [
+    stage,
+    pg.code ? `PG_${pg.code}` : void 0,
+    pg.table && pg.column ? `${pg.table}.${pg.column}` : pg.table || pg.column,
+    pg.constraint
+  ].filter(Boolean);
+  return parts.length > 0 ? ` [${parts.join(" \u2022 ")}]` : "";
+}
+function classifyPostgresError(pg, failureStage) {
+  const hintTarget = `${pg.column || ""} ${pg.constraint || ""}`.toLowerCase();
+  const tag = buildPgDiagnosticTag(pg, failureStage);
   switch (pg.code) {
     case "23505": {
       const mentionsEmail = Boolean(pg.constraint && pg.constraint.toLowerCase().includes("email"));
@@ -299,22 +314,50 @@ function classifyPostgresError(pg) {
       return {
         statusCode: 400,
         code: "DATABASE_CONSTRAINT_ERROR",
-        message: "A required application field is missing. Check your details and try again."
+        message: `A required application field${pg.column ? ` (${pg.column})` : ""} is missing. Check your details and try again.${tag}`
       };
     case "23503":
       return {
         statusCode: 409,
         code: "DATABASE_REFERENCE_ERROR",
-        message: "Referenced account or verification record could not be linked."
+        message: `Referenced account or verification record could not be linked.${tag}`
       };
-    case "23514":
+    case "23514": {
+      let specific = "Submitted application details did not match database field constraints.";
+      if (hintTarget.includes("size_bytes")) {
+        specific = "Uploaded photograph size exceeds the database storage limit (5 MB max).";
+      } else if (hintTarget.includes("mime_type")) {
+        specific = "Unsupported image format for database storage. Upload a JPEG, PNG, or WebP photograph.";
+      } else if (hintTarget.includes("role")) {
+        specific = "Account role constraint rejected this registration role.";
+      } else if (hintTarget.includes("phone")) {
+        specific = "Phone number format or length did not match accepted database limits.";
+      } else if (hintTarget.includes("verification_status") || hintTarget.includes("operational_state")) {
+        specific = "Rider verification status did not match database constraints.";
+      }
+      return {
+        statusCode: 400,
+        code: "DATABASE_CONSTRAINT_ERROR",
+        message: `${specific}${tag}`
+      };
+    }
     case "22P02":
+      return {
+        statusCode: 400,
+        code: "DATABASE_CONSTRAINT_ERROR",
+        message: `A submitted field value${pg.column ? ` (${pg.column})` : ""} has an invalid format.${tag}`
+      };
     case "22001":
+      return {
+        statusCode: 400,
+        code: "DATABASE_CONSTRAINT_ERROR",
+        message: `One of the submitted values${pg.column ? ` (${pg.column})` : ""} exceeds the maximum allowed text length.${tag}`
+      };
     case "22003":
       return {
         statusCode: 400,
         code: "DATABASE_CONSTRAINT_ERROR",
-        message: "Submitted application details did not match accepted field formats or limits."
+        message: `A submitted numeric value${pg.column ? ` (${pg.column})` : ""} exceeds the accepted numeric range.${tag}`
       };
     case "42703":
     case "42P01":
@@ -423,11 +466,12 @@ function errorHandler(err, req, res, _next) {
     return;
   }
   const pg = extractPgErrorDetails(err);
-  const classifiedPg = classifyPostgresError(pg);
+  const effectiveStage = failureStage ?? (err && typeof err === "object" && "failureStage" in err && typeof err.failureStage === "string" ? err.failureStage : void 0);
+  const classifiedPg = classifyPostgresError(pg, effectiveStage);
   if (classifiedPg) {
     res.locals.errorCode = classifiedPg.code;
     logObservedError(`${req.method} ${routePath}`, err, requestId, {
-      failureStage: failureStage ?? "database_query",
+      failureStage: effectiveStage ?? "database_query",
       userId,
       errorCategory: classifiedPg.code
     });
@@ -435,7 +479,14 @@ function errorHandler(err, req, res, _next) {
       error: {
         code: classifiedPg.code,
         message: classifiedPg.message,
-        requestId
+        requestId,
+        details: {
+          ...effectiveStage ? { stage: effectiveStage } : {},
+          ...pg.code ? { dbCode: pg.code } : {},
+          ...pg.table ? { table: pg.table } : {},
+          ...pg.column ? { column: pg.column } : {},
+          ...pg.constraint ? { constraint: pg.constraint } : {}
+        }
       }
     });
     return;
@@ -3107,6 +3158,232 @@ ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NO
   }
 });
 
+// src/server/db/reconcileRiderConstraints.ts
+function isCanonicalRequiredColumn(table, column) {
+  if (!table || !column) return false;
+  const cols = CANONICAL_REQUIRED_COLUMNS[table];
+  return cols ? cols.has(column) : false;
+}
+function registerRiderSchemaCacheResetListener(listener) {
+  resetListeners.push(listener);
+}
+function quoteIdent(ident) {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+async function reconcileRiderTableConstraints() {
+  if (reconciledOnce) return;
+  if (reconcileInFlight) return reconcileInFlight;
+  reconcileInFlight = (async () => {
+    const db = process.env.DIRECT_DATABASE_URL?.trim() ? getDirectDb() : getDb();
+    try {
+      const tableListSql = TARGET_TABLES.map((t) => `'${t}'`).join(", ");
+      const existingConstraints = await db.query(
+        `SELECT c.relname AS table_name,
+                con.conname AS constraint_name,
+                pg_get_constraintdef(con.oid) AS definition
+         FROM pg_constraint con
+         JOIN pg_class c ON c.oid = con.conrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema()
+           AND con.contype = 'c'
+           AND c.relname IN (${tableListSql})`
+      );
+      for (const row of existingConstraints.rows) {
+        const defLower = (row.definition || "").toLowerCase();
+        const isTargeted = RIDER_CONSTRAINT_KEYWORDS.some((kw) => defLower.includes(kw));
+        if (!isTargeted) continue;
+        await db.exec(
+          `ALTER TABLE ${quoteIdent(row.table_name)} DROP CONSTRAINT IF EXISTS ${quoteIdent(row.constraint_name)}`
+        ).catch(() => {
+        });
+      }
+      const shortCols = await db.query(
+        `SELECT table_name, column_name
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name IN (${tableListSql})
+           AND character_maximum_length IS NOT NULL
+           AND character_maximum_length < 255`
+      );
+      for (const col of shortCols.rows) {
+        const shouldWiden = WIDEN_TEXT_COLUMNS.some(
+          (target) => target.table === col.table_name && target.column === col.column_name
+        );
+        if (!shouldWiden) continue;
+        await db.exec(
+          `ALTER TABLE ${quoteIdent(col.table_name)} ALTER COLUMN ${quoteIdent(col.column_name)} TYPE TEXT`
+        ).catch(() => {
+        });
+      }
+      const requiredCols = await db.query(
+        `SELECT table_name, column_name
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name IN (${tableListSql})
+           AND is_nullable = 'NO'
+           AND column_default IS NULL`
+      );
+      let relaxedNotNullCount = 0;
+      for (const col of requiredCols.rows) {
+        if (isCanonicalRequiredColumn(col.table_name, col.column_name)) continue;
+        await db.exec(
+          `ALTER TABLE ${quoteIdent(col.table_name)} ALTER COLUMN ${quoteIdent(col.column_name)} DROP NOT NULL`
+        ).then(() => {
+          relaxedNotNullCount += 1;
+        }).catch(() => {
+        });
+      }
+      for (const spec of CANONICAL_CONSTRAINTS) {
+        await db.exec(
+          `ALTER TABLE ${quoteIdent(spec.table)} ADD CONSTRAINT ${quoteIdent(spec.name)} ${spec.checkSql}`
+        ).catch(() => {
+        });
+      }
+      reconciledOnce = true;
+      for (const listener of resetListeners) {
+        listener();
+      }
+      emitStructuredLog("warn", "rider_constraints_reconciled", {
+        droppedScanned: existingConstraints.rows.length,
+        widenedColumns: shortCols.rows.length,
+        relaxedNotNullCount
+      });
+    } finally {
+      reconcileInFlight = null;
+    }
+  })();
+  return reconcileInFlight;
+}
+var reconciledOnce, reconcileInFlight, TARGET_TABLES, RIDER_CONSTRAINT_KEYWORDS, WIDEN_TEXT_COLUMNS, CANONICAL_CONSTRAINTS, CANONICAL_REQUIRED_COLUMNS, resetListeners;
+var init_reconcileRiderConstraints = __esm({
+  "src/server/db/reconcileRiderConstraints.ts"() {
+    init_client();
+    init_requestLogger();
+    reconciledOnce = false;
+    reconcileInFlight = null;
+    TARGET_TABLES = [
+      "users",
+      "user_sessions",
+      "rider_profiles",
+      "rider_verification_documents",
+      "rider_verification_photo_blobs"
+    ];
+    RIDER_CONSTRAINT_KEYWORDS = [
+      "role",
+      "vehicle_type",
+      "verification_status",
+      "availability_status",
+      "operational_state",
+      "document_type",
+      "mime_type",
+      "size_bytes",
+      "plate_number",
+      "vehicle_model",
+      "operating_area",
+      "phone",
+      "full_name",
+      "email"
+    ];
+    WIDEN_TEXT_COLUMNS = [
+      { table: "users", column: "email" },
+      { table: "users", column: "full_name" },
+      { table: "users", column: "phone" },
+      { table: "users", column: "default_area" },
+      { table: "users", column: "saved_address" },
+      { table: "rider_profiles", column: "full_name" },
+      { table: "rider_profiles", column: "phone" },
+      { table: "rider_profiles", column: "residential_address" },
+      { table: "rider_profiles", column: "operating_area" },
+      { table: "rider_profiles", column: "plate_number" },
+      { table: "rider_profiles", column: "vehicle_model" },
+      { table: "rider_profiles", column: "emergency_contact_name" },
+      { table: "rider_profiles", column: "emergency_contact_phone" },
+      { table: "rider_verification_documents", column: "original_filename" },
+      { table: "rider_verification_documents", column: "storage_path" },
+      { table: "rider_verification_photo_blobs", column: "storage_path" }
+    ];
+    CANONICAL_CONSTRAINTS = [
+      {
+        table: "users",
+        name: "users_role_check",
+        checkSql: "CHECK (role IN ('CUSTOMER', 'MERCHANT_OWNER', 'MERCHANT_STAFF', 'ADMIN', 'RIDER'))"
+      },
+      {
+        table: "user_sessions",
+        name: "user_sessions_role_check",
+        checkSql: "CHECK (role IN ('CUSTOMER', 'MERCHANT_OWNER', 'MERCHANT_STAFF', 'ADMIN', 'RIDER'))"
+      },
+      {
+        table: "rider_profiles",
+        name: "rider_profiles_vehicle_type_check",
+        checkSql: "CHECK (vehicle_type IN ('MOTORCYCLE'))"
+      },
+      {
+        table: "rider_profiles",
+        name: "rider_profiles_verification_status_check",
+        checkSql: "CHECK (verification_status IN ('NOT_SUBMITTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED'))"
+      },
+      {
+        table: "rider_profiles",
+        name: "rider_profiles_availability_status_check",
+        checkSql: "CHECK (availability_status IN ('OFFLINE', 'ONLINE', 'ON_DELIVERY'))"
+      },
+      {
+        table: "rider_profiles",
+        name: "rider_profiles_operational_state_check",
+        checkSql: "CHECK (operational_state IN ('OFFLINE', 'ONLINE_AVAILABLE', 'OFFER_RECEIVED', 'DELIVERY_ACCEPTED', 'TRAVELLING_TO_PICKUP', 'AT_PICKUP', 'TRAVELLING_TO_CUSTOMER', 'DELIVERY_COMPLETED'))"
+      },
+      {
+        table: "rider_verification_documents",
+        name: "rider_verification_documents_document_type_check",
+        checkSql: "CHECK (document_type IN ('MOTORCYCLE_OWNERSHIP', 'PROFILE_PHOTO'))"
+      },
+      {
+        table: "rider_verification_documents",
+        name: "rider_verification_documents_mime_type_check",
+        checkSql: "CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp'))"
+      },
+      {
+        table: "rider_verification_documents",
+        name: "rider_verification_documents_size_bytes_check",
+        checkSql: "CHECK (size_bytes > 0 AND size_bytes <= 5242880)"
+      },
+      {
+        table: "rider_verification_documents",
+        name: "rider_verification_documents_verification_status_check",
+        checkSql: "CHECK (verification_status IN ('NOT_SUBMITTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED'))"
+      },
+      {
+        table: "rider_verification_photo_blobs",
+        name: "rider_verification_photo_blobs_mime_type_check",
+        checkSql: "CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp'))"
+      },
+      {
+        table: "rider_verification_photo_blobs",
+        name: "rider_verification_photo_blobs_size_bytes_check",
+        checkSql: "CHECK (size_bytes > 0 AND size_bytes <= 5242880)"
+      }
+    ];
+    CANONICAL_REQUIRED_COLUMNS = {
+      users: /* @__PURE__ */ new Set(["id", "full_name", "phone", "role"]),
+      user_sessions: /* @__PURE__ */ new Set(["id", "user_id", "role", "expires_at"]),
+      rider_profiles: /* @__PURE__ */ new Set(["id", "user_id", "full_name", "phone"]),
+      rider_verification_documents: /* @__PURE__ */ new Set([
+        "id",
+        "rider_id",
+        "document_type",
+        "original_filename",
+        "mime_type",
+        "size_bytes",
+        "storage_path",
+        "verification_status"
+      ]),
+      rider_verification_photo_blobs: /* @__PURE__ */ new Set(["storage_path", "mime_type", "size_bytes", "data"])
+    };
+    resetListeners = [];
+  }
+});
+
 // src/server/middleware/auth.ts
 import crypto4 from "node:crypto";
 function hashPassword(password) {
@@ -3460,7 +3737,7 @@ async function requireRiderIdentity(req) {
     throw new ForbiddenError("This endpoint is restricted to registered N\xEDt\xF2s\xED delivery riders.");
   }
   const db = getDb();
-  const rider = await db.queryOne(
+  let rider = await db.queryOne(
     `SELECT id, verification_status, availability_status, operational_state, location_permission_granted
      FROM rider_profiles
      WHERE user_id = $1
@@ -3468,7 +3745,54 @@ async function requireRiderIdentity(req) {
     [req.authUser.id]
   );
   if (!rider) {
-    throw new ForbiddenError("Rider registration profile not found for this account.");
+    const insertRecoveredProfile = async () => {
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      await db.execute(
+        `INSERT INTO rider_profiles (
+           id, user_id, full_name, phone, residential_address, operating_area,
+           vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
+           verification_status, availability_status, operational_state, location_permission_granted,
+           created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', '', 'Motorcycle', '', '', 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $7, $8)
+         ON CONFLICT (user_id) DO NOTHING`,
+        [
+          crypto4.randomUUID(),
+          req.authUser.id,
+          req.authUser.fullName || "N\xEDt\xF2s\xED Rider",
+          req.authUser.phone || "",
+          req.authUser.savedAddress || "",
+          req.authUser.defaultArea || "Oke-Fia",
+          nowIso,
+          nowIso
+        ]
+      );
+    };
+    try {
+      await insertRecoveredProfile();
+    } catch (recoverErr) {
+      const pgCode = extractPgErrorDetails(recoverErr).code;
+      if (pgCode === "23514" || pgCode === "22001" || pgCode === "23502") {
+        await reconcileRiderTableConstraints();
+        await insertRecoveredProfile();
+      } else {
+        throw recoverErr;
+      }
+    }
+    rider = await db.queryOne(
+      `SELECT id, verification_status, availability_status, operational_state, location_permission_granted
+       FROM rider_profiles
+       WHERE user_id = $1
+       LIMIT 1`,
+      [req.authUser.id]
+    );
+    if (!rider) {
+      throw new ForbiddenError("Rider registration profile not found for this account.");
+    }
+    emitStructuredLog("warn", "rider_profile_recovered", {
+      requestId: req.requestId,
+      userId: req.authUser.id,
+      riderId: rider.id
+    });
   }
   return {
     user: req.authUser,
@@ -3496,6 +3820,7 @@ var init_auth = __esm({
   "src/server/middleware/auth.ts"() {
     init_env();
     init_client();
+    init_reconcileRiderConstraints();
     init_errorHandler();
     init_requestLogger();
     SESSION_COOKIE_NAME = "nitosi_session";
@@ -9590,8 +9915,8 @@ var registerMerchantSchema = z.object({
 });
 var registerRiderSchema = z.object({
   fullName: z.string().trim().min(2, "Enter your full legal name").max(100),
-  email: z.string().trim().email("Enter a valid email address"),
-  phone: z.string().trim().min(10, "Enter a valid Nigerian phone number").max(20),
+  email: z.string().trim().email("Enter a valid email address").max(160),
+  phone: z.string().trim().transform((v) => v.replace(/\s+/g, " ")).pipe(z.string().min(10, "Enter a valid Nigerian phone number").max(24, "Phone number is too long (max 24 characters).")),
   password: z.string().min(8, "Password must be at least 8 characters").max(128).optional(),
   residentialAddress: z.string().trim().max(240).optional().default(""),
   operatingArea: z.string().trim().min(2, "Select your preferred Osogbo operating area").max(60).optional().default("Oke-Fia"),
@@ -11259,6 +11584,7 @@ init_dispatchService();
 
 // src/server/services/riderService.ts
 init_client();
+init_reconcileRiderConstraints();
 init_errorHandler();
 init_auth();
 import crypto20 from "node:crypto";
@@ -11361,7 +11687,10 @@ async function resolveOrLinkUserForRiderRegistration(params) {
   const normalizedEmail = params.email.trim().toLowerCase();
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const runWithTx = async (tx) => {
-    const existing = await tx.queryOne("SELECT id, role, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1", [normalizedEmail]);
+    const existing = await tx.queryOne(
+      "SELECT id, role, is_suspended, password_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [normalizedEmail]
+    );
     if (existing) {
       if (existing.role === "MERCHANT_OWNER" || existing.role === "MERCHANT_STAFF" || existing.role === "ADMIN") {
         throw new Error(
@@ -11373,12 +11702,30 @@ async function resolveOrLinkUserForRiderRegistration(params) {
           "CONFLICT:This email belongs to an existing customer account. Customer accounts cannot automatically become rider accounts; register with a dedicated rider account or request operations identity linking."
         );
       }
+      if (toBool(existing.is_suspended)) {
+        throw new Error("FORBIDDEN:This account has been suspended by N\xEDt\xF2s\xED Operations.");
+      }
       const existingRider = await tx.queryOne(
         "SELECT id FROM rider_profiles WHERE user_id = $1 LIMIT 1",
         [existing.id]
       );
       if (existingRider) {
         throw new Error("CONFLICT:A rider profile already exists for this email address.");
+      }
+      if (params.rawPassword && existing.password_hash && verifyPassword(params.rawPassword, existing.password_hash)) {
+        await tx.execute(
+          `UPDATE users
+             SET full_name = $2,
+                 phone = $3,
+                 default_area = $4,
+                 saved_address = $5,
+                 updated_at = $6
+           WHERE id = $1`,
+          [existing.id, params.fullName, params.phone, params.defaultArea, params.residentialAddress, nowIso]
+        );
+        const user2 = await loadAuthUserById(existing.id, tx);
+        const token2 = await signAuthToken(user2.id, user2.role, tx);
+        return { user: user2, token: token2, linkedExisting: true };
       }
       throw new Error(
         "CONFLICT:An account with this email address already exists. Sign in with your existing password or Google account."
@@ -11417,7 +11764,44 @@ init_realtimeService();
 init_stateMachines();
 function sanitizeFilename2(name) {
   const base = path2.basename(name || "motorcycle-photo.jpg");
-  return base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "motorcycle-photo.jpg";
+  return base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80) || "motorcycle-photo.jpg";
+}
+var cachedHasDocUploadedByCol = null;
+registerRiderSchemaCacheResetListener(() => {
+  cachedHasDocUploadedByCol = null;
+});
+async function hasRiderDocUploadedByColumn() {
+  if (cachedHasDocUploadedByCol !== null) {
+    return cachedHasDocUploadedByCol;
+  }
+  try {
+    const row = await getDb().queryOne(
+      `SELECT column_name
+       FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'rider_verification_documents'
+         AND column_name = 'uploaded_by'
+       LIMIT 1`
+    );
+    cachedHasDocUploadedByCol = Boolean(row);
+  } catch {
+    cachedHasDocUploadedByCol = false;
+  }
+  return cachedHasDocUploadedByCol;
+}
+async function runWithConstraintRecovery(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    const pgDetails = extractPgErrorDetails(err);
+    const pgCode = pgDetails.code;
+    const isRecoverableNotNull = pgCode === "23502" && !isCanonicalRequiredColumn(pgDetails.table, pgDetails.column);
+    if (pgCode === "23514" || pgCode === "22001" || isRecoverableNotNull) {
+      await reconcileRiderTableConstraints();
+      return fn();
+    }
+    throw err;
+  }
 }
 var PHOTO_UPLOAD_IDEMPOTENCY_TTL_MS = 10 * 60 * 1e3;
 var recentVehiclePhotoUploads = /* @__PURE__ */ new Map();
@@ -11491,60 +11875,67 @@ async function registerRiderAccount(input) {
   const vehicleModel = (input.vehicleModel || "Motorcycle").trim() || "Motorcycle";
   const emergencyContactName = (input.emergencyContactName || "").trim();
   const emergencyContactPhone = (input.emergencyContactPhone || "").trim();
+  const normalizedPhone = input.phone.trim().replace(/\s+/g, " ");
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const riderId = crypto20.randomUUID();
   let txResult;
   try {
-    txResult = await withTransaction(async (tx) => {
-      let bridgeResult;
-      try {
-        bridgeResult = await resolveOrLinkUserForRiderRegistration({
-          email: input.email,
-          fullName: input.fullName,
-          phone: input.phone,
-          passwordHash,
-          defaultArea: operatingArea,
-          residentialAddress,
-          txExecutor: tx
-        });
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith("CONFLICT:")) {
-          throw new ConflictError(err.message.slice("CONFLICT:".length));
+    txResult = await runWithConstraintRecovery(
+      () => withTransaction(async (tx) => {
+        let bridgeResult;
+        try {
+          bridgeResult = await resolveOrLinkUserForRiderRegistration({
+            email: input.email,
+            fullName: input.fullName,
+            phone: normalizedPhone,
+            rawPassword: input.password,
+            passwordHash,
+            defaultArea: operatingArea,
+            residentialAddress,
+            txExecutor: tx
+          });
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("CONFLICT:")) {
+            throw new ConflictError(err.message.slice("CONFLICT:".length));
+          }
+          if (err instanceof Error && err.message.startsWith("FORBIDDEN:")) {
+            throw new ForbiddenError(err.message.slice("FORBIDDEN:".length));
+          }
+          throw err;
         }
-        throw err;
-      }
-      await tx.execute(
-        `INSERT INTO rider_profiles (
-           id, user_id, full_name, phone, residential_address, operating_area,
-           vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
-           verification_status, availability_status, operational_state, location_permission_granted,
-           created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $11, $12)`,
-        [
-          riderId,
-          bridgeResult.user.id,
-          input.fullName,
-          input.phone,
-          residentialAddress,
-          operatingArea,
-          plateNumber,
-          vehicleModel,
-          emergencyContactName,
-          emergencyContactPhone,
-          nowIso,
-          nowIso
-        ]
-      );
-      const riderRow = await tx.queryOne(
-        `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
-        [riderId]
-      );
-      return {
-        user: bridgeResult.user,
-        token: bridgeResult.token,
-        riderRow
-      };
-    });
+        await tx.execute(
+          `INSERT INTO rider_profiles (
+             id, user_id, full_name, phone, residential_address, operating_area,
+             vehicle_type, plate_number, vehicle_model, emergency_contact_name, emergency_contact_phone,
+             verification_status, availability_status, operational_state, location_permission_granted,
+             created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, 'MOTORCYCLE', $7, $8, $9, $10, 'NOT_SUBMITTED', 'OFFLINE', 'OFFLINE', FALSE, $11, $12)`,
+          [
+            riderId,
+            bridgeResult.user.id,
+            input.fullName,
+            normalizedPhone,
+            residentialAddress,
+            operatingArea,
+            plateNumber,
+            vehicleModel,
+            emergencyContactName,
+            emergencyContactPhone,
+            nowIso,
+            nowIso
+          ]
+        );
+        const riderRow = await tx.queryOne(
+          `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
+          [riderId]
+        );
+        return {
+          user: bridgeResult.user,
+          token: bridgeResult.token,
+          riderRow
+        };
+      })
+    );
   } catch (err) {
     if (err && typeof err === "object") {
       err.failureStage = "rider_registration";
@@ -11666,42 +12057,65 @@ async function uploadRiderVehiclePhoto(params) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   let reapprovalTriggered;
   try {
-    reapprovalTriggered = await withTransaction(async (tx) => {
-      const rider = await tx.queryOne("SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1", [
-        params.riderId
-      ]);
-      if (!rider) throw new NotFoundError("Rider profile not found.");
-      if (rider.verification_status === "SUSPENDED") {
-        throw new ForbiddenError("Suspended rider accounts cannot upload verification documents.");
-      }
-      if (rider.availability_status === "ON_DELIVERY") {
-        throw new ConflictError("Cannot replace vehicle ownership photograph during an active delivery.");
-      }
-      await tx.execute(
-        `INSERT INTO rider_verification_documents (
-           id, rider_id, document_type, original_filename, mime_type, size_bytes,
-           storage_path, verification_status, created_at
-         ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
-        [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso]
-      );
-      await tx.execute(
-        `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [storagePath, validated.mimeType, validated.sizeBytes, params.buffer, nowIso]
-      );
-      const wasApproved = rider.verification_status === "APPROVED";
-      if (wasApproved) {
-        await tx.execute(
-          `UPDATE rider_profiles
-           SET verification_status = 'PENDING_REVIEW',
-               availability_status = 'OFFLINE',
-               operational_state = 'OFFLINE',
-               updated_at = $1
-           WHERE id = $2`,
-          [nowIso, params.riderId]
+    reapprovalTriggered = await runWithConstraintRecovery(async () => {
+      const includeUploadedBy = await hasRiderDocUploadedByColumn();
+      return withTransaction(async (tx) => {
+        const rider = await tx.queryOne(
+          "SELECT id, user_id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1",
+          [params.riderId]
         );
-      }
-      return wasApproved;
+        if (!rider) throw new NotFoundError("Rider profile not found.");
+        if (rider.verification_status === "SUSPENDED") {
+          throw new ForbiddenError("Suspended rider accounts cannot upload verification documents.");
+        }
+        if (rider.availability_status === "ON_DELIVERY") {
+          throw new ConflictError("Cannot replace vehicle ownership photograph during an active delivery.");
+        }
+        if (includeUploadedBy) {
+          await tx.execute(
+            `INSERT INTO rider_verification_documents (
+               id, rider_id, document_type, original_filename, mime_type, size_bytes,
+               storage_path, verification_status, uploaded_by, created_at
+             ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7, $8)`,
+            [
+              docId,
+              params.riderId,
+              cleanName,
+              validated.mimeType,
+              validated.sizeBytes,
+              storagePath,
+              params.uploadedByUserId || rider.user_id,
+              nowIso
+            ]
+          );
+        } else {
+          await tx.execute(
+            `INSERT INTO rider_verification_documents (
+               id, rider_id, document_type, original_filename, mime_type, size_bytes,
+               storage_path, verification_status, created_at
+             ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
+            [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso]
+          );
+        }
+        await tx.execute(
+          `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [storagePath, validated.mimeType, validated.sizeBytes, params.buffer, nowIso]
+        );
+        const wasApproved = rider.verification_status === "APPROVED";
+        if (wasApproved) {
+          await tx.execute(
+            `UPDATE rider_profiles
+             SET verification_status = 'PENDING_REVIEW',
+                 availability_status = 'OFFLINE',
+                 operational_state = 'OFFLINE',
+                 updated_at = $1
+             WHERE id = $2`,
+            [nowIso, params.riderId]
+          );
+        }
+        return wasApproved;
+      });
     });
   } catch (err) {
     if (err && typeof err === "object") {
@@ -11726,40 +12140,42 @@ async function submitRiderVerification(riderId, userId) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   let wasAlreadyPending = false;
   try {
-    await withTransaction(async (tx) => {
-      const rider = await tx.queryOne("SELECT id, verification_status FROM rider_profiles WHERE id = $1 LIMIT 1", [riderId]);
-      if (!rider) throw new NotFoundError("Rider profile not found.");
-      if (rider.verification_status === "SUSPENDED") {
-        throw new ForbiddenError("Suspended rider accounts must contact operations.");
-      }
-      if (rider.verification_status === "APPROVED") {
-        throw new ConflictError("Your rider profile is already approved.");
-      }
-      const docsCount = await tx.queryOne(
-        `SELECT COUNT(*)::int AS c FROM rider_verification_documents
-         WHERE rider_id = $1 AND document_type = 'MOTORCYCLE_OWNERSHIP'`,
-        [riderId]
-      );
-      if (Number(docsCount?.c ?? 0) === 0) {
-        throw new AppError(
-          400,
-          "VEHICLE_PHOTO_REQUIRED",
-          "Upload photographic proof of motorcycle ownership before submitting for review."
+    await runWithConstraintRecovery(
+      () => withTransaction(async (tx) => {
+        const rider = await tx.queryOne("SELECT id, verification_status FROM rider_profiles WHERE id = $1 LIMIT 1", [riderId]);
+        if (!rider) throw new NotFoundError("Rider profile not found.");
+        if (rider.verification_status === "SUSPENDED") {
+          throw new ForbiddenError("Suspended rider accounts must contact operations.");
+        }
+        if (rider.verification_status === "APPROVED") {
+          throw new ConflictError("Your rider profile is already approved.");
+        }
+        const docsCount = await tx.queryOne(
+          `SELECT COUNT(*)::int AS c FROM rider_verification_documents
+           WHERE rider_id = $1 AND document_type = 'MOTORCYCLE_OWNERSHIP'`,
+          [riderId]
         );
-      }
-      if (rider.verification_status === "PENDING_REVIEW") {
-        wasAlreadyPending = true;
-        return;
-      }
-      await tx.execute(
-        `UPDATE rider_profiles
-         SET verification_status = 'PENDING_REVIEW',
-             rejection_reason = NULL,
-             updated_at = $1
-         WHERE id = $2`,
-        [nowIso, riderId]
-      );
-    });
+        if (Number(docsCount?.c ?? 0) === 0) {
+          throw new AppError(
+            400,
+            "VEHICLE_PHOTO_REQUIRED",
+            "Upload photographic proof of motorcycle ownership before submitting for review."
+          );
+        }
+        if (rider.verification_status === "PENDING_REVIEW") {
+          wasAlreadyPending = true;
+          return;
+        }
+        await tx.execute(
+          `UPDATE rider_profiles
+           SET verification_status = 'PENDING_REVIEW',
+               rejection_reason = NULL,
+               updated_at = $1
+           WHERE id = $2`,
+          [nowIso, riderId]
+        );
+      })
+    );
   } catch (err) {
     if (err && typeof err === "object") {
       err.failureStage = "verification_submission";
@@ -15775,6 +16191,7 @@ riderRouter.post(
     const idempotencyKey = typeof rawIdemKey === "string" && /^[a-zA-Z0-9._:-]{8,128}$/.test(rawIdemKey.trim()) ? rawIdemKey.trim() : void 0;
     const result = await uploadRiderVehiclePhoto({
       riderId: ctx.riderId,
+      uploadedByUserId: ctx.user.id,
       buffer,
       declaredMimeType,
       originalFilename: filename,

@@ -15,7 +15,6 @@ import {
   View,
 } from 'react-native';
 import {
-  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Bike,
@@ -28,6 +27,7 @@ import {
 } from 'lucide-react-native';
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
 import { ApiRequestError, riderApi } from '../lib/api';
+import { useNotify } from '../notifications';
 import { NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { FormField } from '../components/FormField';
 import { VehiclePhotoUploader, type SelectedVehiclePhoto } from '../components/VehiclePhotoUploader';
@@ -40,6 +40,7 @@ interface RegistrationScreenProps {
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function RegistrationScreen({ onRegistered, onBackToLogin }: RegistrationScreenProps) {
+  const notify = useNotify();
   const [step, setStep] = useState<1 | 2>(1);
 
   // Minimal required onboarding details
@@ -58,9 +59,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
     email?: string;
     password?: string;
   }>({});
-  const [photoError, setPhotoError] = useState<string | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [duplicateEmailHit, setDuplicateEmailHit] = useState(false);
+  const [uploadFailed, setUploadFailed] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -88,7 +87,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
   const handleBackNavigation = () => {
     if (submitting) return true;
     if (step === 2 && !accountCreated) {
-      setSubmitError(null);
+      notify.dismissByKey('reg-submit-error');
       setStep(1);
       return true;
     }
@@ -131,8 +130,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
 
   const handleContinueToPhoto = () => {
     Keyboard.dismiss();
-    setSubmitError(null);
-    setDuplicateEmailHit(false);
+    notify.dismissByKey('reg-submit-error');
     if (!validateStepOne()) return;
     setStep(2);
   };
@@ -140,14 +138,16 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
   const handleSubmitApplication = async () => {
     if (submitting) return;
     Keyboard.dismiss();
-    setSubmitError(null);
-    setDuplicateEmailHit(false);
+    notify.dismissByKey('reg-submit-error');
+    notify.dismissByKey('reg-photo-error');
 
     if (!selectedPhoto) {
-      setPhotoError('Add a clear photograph of your delivery motorcycle before submitting.');
+      notify.warning('Add a clear photograph of your delivery motorcycle before submitting.', {
+        dedupeKey: 'reg-photo-error',
+      });
       return;
     }
-    setPhotoError(null);
+    setUploadFailed(false);
 
     setSubmitting(true);
     setUploadProgress(0.08);
@@ -182,25 +182,68 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
       await riderApi.submitVerification();
       setUploadProgress(1);
 
+      notify.success('Application submitted for verification.', {
+        dedupeKey: 'reg-submit-success',
+        haptic: true,
+      });
       await onRegistered();
     } catch (err) {
+      setUploadFailed(true);
       if (err instanceof ApiRequestError) {
         if (err.status === 409) {
-          setDuplicateEmailHit(true);
-          setSubmitError(
+          notify.warning(
             err.message ||
               'An account with this email already exists. Sign in with your existing password or Google account.',
+            {
+              title: 'Account already exists',
+              dedupeKey: 'reg-submit-error',
+              persistent: true,
+              action: {
+                label: 'Sign In',
+                onPress: onBackToLogin,
+              },
+            },
           );
-        } else if (err.status === 413 || err.code === 'UNSUPPORTED_IMAGE_FORMAT' || err.code === 'MIME_MISMATCH' || err.code === 'EMPTY_FILE') {
-          setPhotoError(err.message);
+        } else if (
+          err.status === 413 ||
+          err.code === 'UNSUPPORTED_IMAGE_FORMAT' ||
+          err.code === 'MIME_MISMATCH' ||
+          err.code === 'EMPTY_FILE'
+        ) {
+          notify.error(err.message, {
+            title: 'Photo issue',
+            dedupeKey: 'reg-photo-error',
+            haptic: true,
+          });
         } else {
-          setSubmitError(err.message);
+          notify.error(err.message, {
+            title: 'Submission failed',
+            dedupeKey: 'reg-submit-error',
+            haptic: true,
+            action: {
+              label: 'Retry',
+              onPress: () => {
+                handleSubmitApplication().catch(() => {});
+              },
+            },
+          });
         }
       } else {
-        setSubmitError(
+        notify.error(
           err instanceof Error
             ? err.message
             : 'Could not complete your application. Check your connection and try again.',
+          {
+            title: 'Submission failed',
+            dedupeKey: 'reg-submit-error',
+            haptic: true,
+            action: {
+              label: 'Retry',
+              onPress: () => {
+                handleSubmitApplication().catch(() => {});
+              },
+            },
+          },
         );
       }
     } finally {
@@ -383,55 +426,37 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
                   </Text>
                 </View>
 
-                {accountCreated ? (
-                  <View style={styles.infoBanner}>
-                    <CheckCircle2 size={17} color={NITOSI_COLORS.sageDark} />
-                    <Text style={styles.infoBannerText}>
-                      Your profile for {email.trim()} is ready. Upload your motorcycle photo below to finish submitting.
-                    </Text>
-                  </View>
-                ) : null}
-
                 <VehiclePhotoUploader
                   selectedPhoto={selectedPhoto}
                   uploading={submitting}
                   uploadProgress={uploadProgress}
                   uploadedConfirmed={Boolean(selectedPhoto && uploadedPhotoUriRef.current === selectedPhoto.uri)}
-                  error={photoError}
+                  uploadFailed={uploadFailed}
                   disabled={submitting}
                   onPhotoSelected={(photo) => {
                     uploadedPhotoUriRef.current = null;
                     uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
                     setSelectedPhoto(photo);
-                    setPhotoError(null);
-                    setSubmitError(null);
+                    setUploadFailed(false);
+                    notify.dismissByKey('reg-photo-error');
+                    notify.dismissByKey('reg-submit-error');
                   }}
                   onPhotoRemoved={() => {
                     uploadedPhotoUriRef.current = null;
                     uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
                     setSelectedPhoto(null);
-                    setPhotoError(null);
+                    setUploadFailed(false);
+                    notify.dismissByKey('reg-photo-error');
+                    notify.dismissByKey('reg-submit-error');
                   }}
-                  onValidationError={setPhotoError}
+                  onValidationError={(msg) => {
+                    if (msg) {
+                      notify.warning(msg, { dedupeKey: 'reg-photo-error' });
+                    } else {
+                      notify.dismissByKey('reg-photo-error');
+                    }
+                  }}
                 />
-
-                {submitError ? (
-                  <View style={styles.errorBanner} accessibilityRole="alert">
-                    <AlertCircle size={18} color={NITOSI_COLORS.red} style={styles.errorIcon} />
-                    <View style={styles.errorCopy}>
-                      <Text style={styles.errorText}>{submitError}</Text>
-                      {duplicateEmailHit ? (
-                        <TouchableOpacity
-                          onPress={onBackToLogin}
-                          style={styles.inlineSignInBtn}
-                          accessibilityRole="button"
-                        >
-                          <Text style={styles.inlineSignInText}>Go to Sign In</Text>
-                        </TouchableOpacity>
-                      ) : null}
-                    </View>
-                  </View>
-                ) : null}
 
                 <View style={styles.trustNote}>
                   <ShieldCheck size={16} color={NITOSI_COLORS.sageDark} />
@@ -607,57 +632,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: NITOSI_COLORS.muted,
     marginTop: 1,
-  },
-  infoBanner: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-    backgroundColor: NITOSI_COLORS.sageBg,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.sage,
-    borderRadius: NITOSI_RADII.md,
-    padding: 12,
-    marginBottom: 14,
-  },
-  infoBannerText: {
-    flex: 1,
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: '600',
-    color: NITOSI_COLORS.sageDark,
-  },
-  errorBanner: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    backgroundColor: NITOSI_COLORS.redBg,
-    borderWidth: 1,
-    borderColor: 'rgba(184, 51, 42, 0.35)',
-    borderRadius: NITOSI_RADII.md,
-    padding: 13,
-    marginTop: 14,
-  },
-  errorIcon: {
-    marginTop: 1,
-    marginRight: 9,
-  },
-  errorCopy: {
-    flex: 1,
-  },
-  errorText: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: '600',
-    color: NITOSI_COLORS.red,
-  },
-  inlineSignInBtn: {
-    marginTop: 8,
-    alignSelf: 'flex-start',
-  },
-  inlineSignInText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: NITOSI_COLORS.obsidian,
-    textDecorationLine: 'underline',
   },
   trustNote: {
     flexDirection: 'row',

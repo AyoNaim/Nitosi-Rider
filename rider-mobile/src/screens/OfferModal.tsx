@@ -10,6 +10,7 @@ import {
 import { AlertTriangle, Clock, MapPin, ShieldCheck } from 'lucide-react-native';
 import { NITOSI_COLORS } from '../theme/tokens';
 import { ApiRequestError, riderApi } from '../lib/api';
+import { NotificationViewport, useNotify } from '../notifications';
 import type { DeliveryOffer } from '../types';
 
 interface OfferModalProps {
@@ -20,13 +21,13 @@ interface OfferModalProps {
 }
 
 export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferModalProps) {
+  const notify = useNotify();
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [submitting, setSubmitting] = useState<'accept' | 'decline' | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!offer) return;
-    setError(null);
+    notify.dismissByKey('offer-outcome');
     const updateRemaining = () => {
       const diffSec = Math.max(0, Math.ceil((Date.parse(offer.expiresAt) - Date.now()) / 1000));
       setSecondsLeft(diffSec);
@@ -34,7 +35,7 @@ export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferMo
     updateRemaining();
     const id = setInterval(updateRemaining, 500);
     return () => clearInterval(id);
-  }, [offer?.id, offer?.expiresAt]);
+  }, [notify, offer?.id, offer?.expiresAt]);
 
   if (!offer) return null;
 
@@ -44,16 +45,22 @@ export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferMo
   const earningsNaira = Math.round(offer.estimatedEarningsKobo / 100).toLocaleString();
 
   const handleAccept = async () => {
-    setError(null);
+    notify.dismissByKey('offer-outcome');
     setSubmitting('accept');
     try {
       await riderApi.acceptOffer(offer.id);
       await onAccepted();
+      notify.success('Delivery offer accepted.', { dedupeKey: 'offer-outcome', haptic: true });
     } catch (err) {
       if (err instanceof ApiRequestError && (err.status === 409 || err.status === 410)) {
-        setError('This delivery has already been claimed by another rider or expired.');
+        notify.warning('This delivery was already claimed or expired.', {
+          dedupeKey: 'offer-outcome',
+        });
       } else {
-        setError(err instanceof Error ? err.message : 'Unable to accept offer.');
+        notify.error(err instanceof Error ? err.message : 'Unable to accept offer.', {
+          dedupeKey: 'offer-outcome',
+          haptic: true,
+        });
       }
     } finally {
       setSubmitting(null);
@@ -61,13 +68,16 @@ export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferMo
   };
 
   const handleDecline = async () => {
-    setError(null);
+    notify.dismissByKey('offer-outcome');
     setSubmitting('decline');
     try {
       await riderApi.declineOffer(offer.id, 'Rider declined offer');
       await onDeclined();
+      notify.info('Delivery offer declined.', { dedupeKey: 'offer-outcome' });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to decline offer.');
+      notify.error(err instanceof Error ? err.message : 'Unable to decline offer.', {
+        dedupeKey: 'offer-outcome',
+      });
     } finally {
       setSubmitting(null);
     }
@@ -76,6 +86,7 @@ export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferMo
   return (
     <Modal visible animationType="slide" transparent statusBarTranslucent>
       <View style={styles.backdrop}>
+        <NotificationViewport modalId="offer-modal" active={Boolean(offer)} />
         <View style={[styles.sheet, offer.isEmergencyRescue && styles.sheetRescue]}>
           <View style={styles.topMetaRow}>
             <View style={styles.titleBlock}>
@@ -148,12 +159,6 @@ export function OfferModal({ offer, onDismiss, onAccepted, onDeclined }: OfferMo
               </View>
             </View>
           </View>
-
-          {error ? (
-            <View style={styles.errorBox}>
-              <Text style={styles.errorText}>{error}</Text>
-            </View>
-          ) : null}
 
           <View style={styles.actions}>
             <TouchableOpacity
@@ -278,15 +283,6 @@ const styles = StyleSheet.create({
   stopName: { fontSize: 15, fontWeight: '700', color: NITOSI_COLORS.obsidian, marginTop: 2 },
   stopAddress: { fontSize: 13, color: NITOSI_COLORS.charcoal, marginTop: 2 },
   divider: { height: 1, backgroundColor: NITOSI_COLORS.border },
-  errorBox: {
-    marginTop: 12,
-    backgroundColor: NITOSI_COLORS.redBg,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.red,
-    borderRadius: 8,
-    padding: 10,
-  },
-  errorText: { fontSize: 13, fontWeight: '600', color: NITOSI_COLORS.red },
   actions: { marginTop: 16, gap: 10 },
   acceptBtn: {
     backgroundColor: NITOSI_COLORS.obsidian,

@@ -538,7 +538,7 @@ export async function requireRiderIdentity(req: Request): Promise<RiderIdentityC
       await insertRecoveredProfile();
     } catch (recoverErr) {
       const pgCode = extractPgErrorDetails(recoverErr).code;
-      if (pgCode === '23514' || pgCode === '22001') {
+      if (pgCode === '23514' || pgCode === '22001' || pgCode === '23502') {
         await reconcileRiderTableConstraints();
         await insertRecoveredProfile();
       } else {

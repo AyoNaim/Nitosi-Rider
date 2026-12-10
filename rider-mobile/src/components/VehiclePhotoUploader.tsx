@@ -10,7 +10,7 @@ import {
 } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import * as ImagePicker from 'expo-image-picker';
-import { Camera, CheckCircle2, Image as ImageIcon, RefreshCw, Trash2 } from 'lucide-react-native';
+import { AlertCircle, Camera, CheckCircle2, Image as ImageIcon, RefreshCw, Trash2 } from 'lucide-react-native';
 import Svg, { Circle, Path, Rect } from 'react-native-svg';
 import { VERCEL_SAFE_UPLOAD_BYTES, type UploadImageMimeType } from '../lib/api';
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
@@ -29,7 +29,7 @@ interface VehiclePhotoUploaderProps {
   uploading: boolean;
   uploadProgress: number; // 0..1
   uploadedConfirmed?: boolean;
-  error?: string | null;
+  uploadFailed?: boolean;
   disabled?: boolean;
   onPhotoSelected: (photo: SelectedVehiclePhoto) => void;
   onPhotoRemoved: () => void;
@@ -179,7 +179,7 @@ export function VehiclePhotoUploader({
   uploading,
   uploadProgress,
   uploadedConfirmed = false,
-  error,
+  uploadFailed = false,
   disabled = false,
   onPhotoSelected,
   onPhotoRemoved,
@@ -286,18 +286,30 @@ export function VehiclePhotoUploader({
 
           <View style={styles.previewMetaRow}>
             <View style={styles.statusRow}>
-              <CheckCircle2
-                size={17}
-                color={uploadedConfirmed ? NITOSI_COLORS.sageDark : NITOSI_COLORS.terracottaDark}
-              />
-              <Text style={styles.statusLabel} numberOfLines={1}>
+              {uploadFailed && !uploading ? (
+                <AlertCircle size={17} color={NITOSI_COLORS.red} />
+              ) : (
+                <CheckCircle2
+                  size={17}
+                  color={uploadedConfirmed ? NITOSI_COLORS.sageDark : NITOSI_COLORS.terracottaDark}
+                />
+              )}
+              <Text
+                style={[
+                  styles.statusLabel,
+                  uploadFailed && !uploading && styles.statusLabelError,
+                ]}
+                numberOfLines={1}
+              >
                 {uploading
                   ? `Uploading photo (${pct}%)...`
-                  : uploadedConfirmed
-                    ? 'Uploaded for review'
-                    : selectedPhoto
-                      ? `Ready to submit${selectedPhoto.sizeBytes ? ` · ${Math.max(1, Math.round(selectedPhoto.sizeBytes / 1024))} KB` : ''}`
-                      : existingUploadedLabel || 'Submitted vehicle photo'}
+                  : uploadFailed
+                    ? `Upload did not complete${selectedPhoto?.sizeBytes ? ` · ${Math.max(1, Math.round(selectedPhoto.sizeBytes / 1024))} KB` : ''}`
+                    : uploadedConfirmed
+                      ? 'Uploaded for review'
+                      : selectedPhoto
+                        ? `Ready to submit${selectedPhoto.sizeBytes ? ` · ${Math.max(1, Math.round(selectedPhoto.sizeBytes / 1024))} KB` : ''}`
+                        : existingUploadedLabel || 'Submitted vehicle photo'}
               </Text>
             </View>
           </View>
@@ -396,12 +408,6 @@ export function VehiclePhotoUploader({
           <Text style={styles.specNote}>JPEG, PNG or WebP · Max 4 MB · Private to Nítòsí Ops</Text>
         </View>
       )}
-
-      {error ? (
-        <View style={styles.errorBox}>
-          <Text style={styles.errorText}>{error}</Text>
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -536,6 +542,9 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: NITOSI_COLORS.obsidian,
   },
+  statusLabelError: {
+    color: NITOSI_COLORS.red,
+  },
   progressTrack: {
     height: 4,
     marginHorizontal: 14,
@@ -586,20 +595,5 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: NITOSI_COLORS.red,
-  },
-  errorBox: {
-    marginTop: 10,
-    backgroundColor: NITOSI_COLORS.redBg,
-    borderWidth: 1,
-    borderColor: 'rgba(184, 51, 42, 0.35)',
-    borderRadius: NITOSI_RADII.sm,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  errorText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: NITOSI_COLORS.red,
-    lineHeight: 18,
   },
 });

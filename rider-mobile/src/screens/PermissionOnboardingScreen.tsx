@@ -3,34 +3,45 @@ import { Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native'
 import * as Location from 'expo-location';
 import * as Notifications from 'expo-notifications';
 import { NITOSI_COLORS } from '../theme/tokens';
+import { useNotify } from '../notifications';
 
 interface PermissionOnboardingScreenProps {
   onPermissionsReady: () => void;
 }
 
 export function PermissionOnboardingScreen({ onPermissionsReady }: PermissionOnboardingScreenProps) {
+  const notify = useNotify();
   const [fgGranted, setFgGranted] = useState(false);
   const [bgGranted, setBgGranted] = useState(false);
   const [notifGranted, setNotifGranted] = useState(false);
   const [permanentlyDenied, setPermanentlyDenied] = useState(false);
 
-  const checkAll = async () => {
+  const checkAll = async (notifyIfIncomplete = false) => {
     const fg = await Location.getForegroundPermissionsAsync();
     const bg = await Location.getBackgroundPermissionsAsync();
     const notif = await Notifications.getPermissionsAsync();
     setFgGranted(fg.status === 'granted');
     setBgGranted(bg.status === 'granted');
     setNotifGranted(notif.status === 'granted');
-    if ((fg.status === 'denied' && !fg.canAskAgain) || (bg.status === 'denied' && !bg.canAskAgain)) {
+    const blocked = (fg.status === 'denied' && !fg.canAskAgain) || (bg.status === 'denied' && !bg.canAskAgain);
+    if (blocked) {
       setPermanentlyDenied(true);
     }
     if (fg.status === 'granted' && bg.status === 'granted') {
+      notify.dismissByKey('permission-incomplete');
       onPermissionsReady();
+      return;
+    }
+    if (notifyIfIncomplete) {
+      notify.warning('Allow foreground and background location ("Always") to go online.', {
+        dedupeKey: 'permission-incomplete',
+        action: blocked ? { label: 'Settings', onPress: () => { Linking.openSettings().catch(() => {}); } } : undefined,
+      });
     }
   };
 
   useEffect(() => {
-    checkAll().catch(() => {});
+    checkAll(false).catch(() => {});
   }, []);
 
   const requestSequence = async () => {
@@ -38,6 +49,12 @@ export function PermissionOnboardingScreen({ onPermissionsReady }: PermissionOnb
     setFgGranted(fg.status === 'granted');
     if (fg.status !== 'granted') {
       if (!fg.canAskAgain) setPermanentlyDenied(true);
+      notify.warning('Location permission is required to navigate pickups and drop-offs.', {
+        dedupeKey: 'permission-incomplete',
+        action: !fg.canAskAgain
+          ? { label: 'Settings', onPress: () => { Linking.openSettings().catch(() => {}); } }
+          : undefined,
+      });
       return;
     }
 
@@ -51,7 +68,15 @@ export function PermissionOnboardingScreen({ onPermissionsReady }: PermissionOnb
     setNotifGranted(notif.status === 'granted');
 
     if (fg.status === 'granted' && bg.status === 'granted') {
+      notify.success('Permissions enabled.', { dedupeKey: 'permission-incomplete' });
       onPermissionsReady();
+    } else {
+      notify.warning('Select "Allow all the time" for background location to receive dispatch offers.', {
+        dedupeKey: 'permission-incomplete',
+        action: !bg.canAskAgain
+          ? { label: 'Settings', onPress: () => { Linking.openSettings().catch(() => {}); } }
+          : undefined,
+      });
     }
   };
 
@@ -86,7 +111,7 @@ export function PermissionOnboardingScreen({ onPermissionsReady }: PermissionOnb
           </TouchableOpacity>
         )}
 
-        <TouchableOpacity style={styles.secondaryBtn} onPress={checkAll}>
+        <TouchableOpacity style={styles.secondaryBtn} onPress={() => checkAll(true)}>
           <Text style={styles.secondaryBtnText}>Re-check Permission Status</Text>
         </TouchableOpacity>
       </View>

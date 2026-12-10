@@ -33,21 +33,31 @@ export class ApiRequestError extends Error {
   }
 }
 
+function sanitizeRiderFacingMessage(rawMessage: string): string {
+  return rawMessage
+    .replace(/\s*\[[^\]]*(?:PG_\d+|registration|upload|submission)[^\]]*\]/gi, '')
+    .replace(/\s*\(Ref:\s*[a-zA-Z0-9-]+\)/gi, '')
+    .trim();
+}
+
 function formatClassifiedError(
   status: number,
   code: string,
   rawMessage: string,
   requestId?: string,
 ): { code: string; message: string; requestId?: string } {
-  const refSuffix = requestId ? ` (Ref: ${requestId})` : '';
+  if (__DEV__ && (status >= 500 || /PG_\d+/i.test(rawMessage))) {
+    console.warn('[riderApi]', { status, code, requestId, rawMessage });
+  }
+
+  const cleanedRaw = sanitizeRiderFacingMessage(rawMessage || '');
 
   if (status === 401 || code === 'UNAUTHORIZED') {
-    const cleanMsg = rawMessage?.trim();
     return {
       code: 'UNAUTHORIZED',
       message:
-        cleanMsg && !/^Request failed with status 401$/i.test(cleanMsg)
-          ? cleanMsg
+        cleanedRaw && !/^Request failed with status 401$/i.test(cleanedRaw)
+          ? cleanedRaw
           : 'Your session has expired. Please sign in again.',
       requestId,
     };
@@ -68,41 +78,51 @@ function formatClassifiedError(
   if (code === 'UNSUPPORTED_IMAGE_FORMAT' || code === 'MIME_MISMATCH' || code === 'UNSUPPORTED_UPLOAD_FORMAT') {
     return {
       code,
-      message: rawMessage || 'Unsupported image format. Please choose a JPEG, PNG, or WebP photograph.',
+      message: cleanedRaw || 'Unsupported image format. Please choose a JPEG, PNG, or WebP photograph.',
+      requestId,
+    };
+  }
+  if (
+    code === 'DATABASE_CONSTRAINT_ERROR' ||
+    /PG_\d+|violates .* constraint|syntax error at or near/i.test(rawMessage)
+  ) {
+    return {
+      code,
+      message: 'Some details could not be processed. Please review your entries and try again.',
       requestId,
     };
   }
   if (status === 408 || code === 'REQUEST_TIMEOUT' || code === 'UPLOAD_TIMEOUT') {
     return {
       code,
-      message: 'The request timed out. Check your mobile data or Wi-Fi connection and try again.',
+      message: 'The request timed out. Check your internet connection and try again.',
       requestId,
     };
   }
   if (status === 503 || code === 'SCHEMA_NOT_READY' || code === 'DATABASE_UNAVAILABLE') {
     return {
       code,
-      message: `Service is temporarily busy or updating. Please try again shortly.${refSuffix}`,
+      message: 'Service is temporarily busy. Please try again in a moment.',
       requestId,
     };
   }
   if (status >= 500) {
     const isGeneric =
-      !rawMessage ||
-      rawMessage === 'An unexpected error occurred while processing your request.' ||
-      /^Request failed with status \d+$/i.test(rawMessage) ||
-      rawMessage === 'Upload failed';
+      !cleanedRaw ||
+      cleanedRaw === 'An unexpected error occurred while processing your request.' ||
+      /^Request failed with status \d+$/i.test(cleanedRaw) ||
+      cleanedRaw === 'Upload failed';
     return {
       code,
       message: isGeneric
-        ? `We couldn't complete your submission right now. Please try again shortly.${refSuffix}`
-        : `${rawMessage}${refSuffix}`,
+        ? 'Something went wrong while processing your request. Please try again.'
+        : cleanedRaw,
       requestId,
     };
   }
   return {
     code,
-    message: rawMessage,
+    message: cleanedRaw || 'Unable to complete your request. Please try again.',
     requestId,
   };
 }

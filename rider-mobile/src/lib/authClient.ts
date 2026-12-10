@@ -46,13 +46,29 @@ export async function clearStoredRiderToken(): Promise<void> {
   }
 }
 
+function sanitizeOAuthErrorMessage(raw: string, fallback: string): string {
+  const cleaned = raw
+    .replace(/\s*\[[^\]]*(?:PG_\d+|registration|upload|submission|oauth)[^\]]*\]/gi, '')
+    .replace(/\s*\(Ref:\s*[a-zA-Z0-9-]+\)/gi, '')
+    .trim();
+
+  if (!cleaned || /PG_\d+|violates .* constraint|syntax error at or near/i.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
+
 function readServerErrorMessage(payload: unknown, fallback: string): string {
   if (!payload || typeof payload !== 'object') return fallback;
   const obj = payload as Record<string, unknown>;
-  if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    return sanitizeOAuthErrorMessage(obj.error, fallback);
+  }
   if (obj.error && typeof obj.error === 'object') {
     const msg = (obj.error as Record<string, unknown>).message;
-    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+    if (typeof msg === 'string' && msg.trim()) {
+      return sanitizeOAuthErrorMessage(msg, fallback);
+    }
   }
   return fallback;
 }
@@ -74,7 +90,7 @@ export async function startGoogleOAuthFlow(): Promise<{
     const err = await urlRes.json().catch(() => ({}));
     return {
       ok: false,
-      error: readServerErrorMessage(err, 'Google sign-in is not configured on the server.'),
+      error: readServerErrorMessage(err, 'Google sign-in is temporarily unavailable. Try again shortly.'),
     };
   }
   const { url } = (await urlRes.json()) as { url: string };
@@ -86,8 +102,14 @@ export async function startGoogleOAuthFlow(): Promise<{
   const parsed = Linking.parse(result.url);
   const code = typeof parsed.queryParams?.google_auth_code === 'string' ? parsed.queryParams.google_auth_code : null;
   if (!code) {
-    const errMsg = typeof parsed.queryParams?.google_auth_error === 'string' ? parsed.queryParams.google_auth_error : 'Google authentication failed.';
-    return { ok: false, error: errMsg };
+    const rawErrMsg =
+      typeof parsed.queryParams?.google_auth_error === 'string'
+        ? parsed.queryParams.google_auth_error
+        : 'Google authentication failed.';
+    return {
+      ok: false,
+      error: sanitizeOAuthErrorMessage(rawErrMsg, 'Google authentication failed. Please try again.'),
+    };
   }
 
   const exchangeRes = await fetch(`${API_BASE_URL}/api/auth/google/exchange`, {
@@ -99,7 +121,7 @@ export async function startGoogleOAuthFlow(): Promise<{
   if (!exchangeRes.ok || !payload.token) {
     return {
       ok: false,
-      error: readServerErrorMessage(payload, 'Could not exchange Google authorization code.'),
+      error: readServerErrorMessage(payload, 'Could not complete Google sign-in. Please try again.'),
     };
   }
   await setStoredRiderToken(payload.token);

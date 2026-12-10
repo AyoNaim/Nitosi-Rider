@@ -20,6 +20,7 @@ import {
 } from 'lucide-react-native';
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { useNotify } from '../notifications';
 import { NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import type { RiderDocument, RiderProfile } from '../types';
 
@@ -38,6 +39,7 @@ export function VerificationStateScreen({
   onResubmit,
   onLogout,
 }: VerificationStateScreenProps) {
+  const notify = useNotify();
   const [refreshing, setRefreshing] = useState(false);
   const [photoUri, setPhotoUri] = useState<string | null>(null);
   const [loadingPhoto, setLoadingPhoto] = useState(false);
@@ -72,6 +74,24 @@ export function VerificationStateScreen({
     setRefreshing(true);
     try {
       await onRefresh();
+      if (rider.verificationStatus === 'PENDING_REVIEW') {
+        notify.info('Your application is still under review.', {
+          dedupeKey: 'verification-refresh-status',
+        });
+      }
+    } catch (err) {
+      notify.error(
+        err instanceof Error ? err.message : 'Unable to check verification status right now.',
+        {
+          dedupeKey: 'verification-refresh-error',
+          action: {
+            label: 'Retry',
+            onPress: () => {
+              handleRefresh().catch(() => {});
+            },
+          },
+        },
+      );
     } finally {
       setRefreshing(false);
     }

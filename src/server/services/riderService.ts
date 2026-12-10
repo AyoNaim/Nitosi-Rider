@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { getDb, toBool, toInt, withTransaction } from '../db/client';
-import { reconcileRiderTableConstraints } from '../db/reconcileRiderConstraints';
+import {
+  isCanonicalRequiredColumn,
+  reconcileRiderTableConstraints,
+  registerRiderSchemaCacheResetListener,
+} from '../db/reconcileRiderConstraints';
 import {
   AppError,
   ConflictError,
@@ -29,12 +33,40 @@ function sanitizeFilename(name: string): string {
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'motorcycle-photo.jpg';
 }
 
+let cachedHasDocUploadedByCol: boolean | null = null;
+registerRiderSchemaCacheResetListener(() => {
+  cachedHasDocUploadedByCol = null;
+});
+
+async function hasRiderDocUploadedByColumn(): Promise<boolean> {
+  if (cachedHasDocUploadedByCol !== null) {
+    return cachedHasDocUploadedByCol;
+  }
+  try {
+    const row = await getDb().queryOne<{ column_name: string }>(
+      `SELECT column_name
+       FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'rider_verification_documents'
+         AND column_name = 'uploaded_by'
+       LIMIT 1`,
+    );
+    cachedHasDocUploadedByCol = Boolean(row);
+  } catch {
+    cachedHasDocUploadedByCol = false;
+  }
+  return cachedHasDocUploadedByCol;
+}
+
 async function runWithConstraintRecovery<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    const pgCode = extractPgErrorDetails(err).code;
-    if (pgCode === '23514' || pgCode === '22001') {
+    const pgDetails = extractPgErrorDetails(err);
+    const pgCode = pgDetails.code;
+    const isRecoverableNotNull =
+      pgCode === '23502' && !isCanonicalRequiredColumn(pgDetails.table, pgDetails.column);
+    if (pgCode === '23514' || pgCode === '22001' || isRecoverableNotNull) {
       await reconcileRiderTableConstraints();
       return fn();
     }
@@ -339,6 +371,7 @@ export async function updateRiderProfile(
 
 export async function uploadRiderVehiclePhoto(params: {
   riderId: string;
+  uploadedByUserId?: string;
   buffer: Buffer;
   declaredMimeType?: string;
   originalFilename: string;
@@ -377,15 +410,18 @@ export async function uploadRiderVehiclePhoto(params: {
 
   let reapprovalTriggered: boolean;
   try {
-    reapprovalTriggered = await runWithConstraintRecovery(() =>
-      withTransaction(async (tx) => {
+    reapprovalTriggered = await runWithConstraintRecovery(async () => {
+      const includeUploadedBy = await hasRiderDocUploadedByColumn();
+      return withTransaction(async (tx) => {
         const rider = await tx.queryOne<{
           id: string;
+          user_id: string;
           verification_status: RiderVerificationStatus;
           availability_status: string;
-        }>('SELECT id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1', [
-          params.riderId,
-        ]);
+        }>(
+          'SELECT id, user_id, verification_status, availability_status FROM rider_profiles WHERE id = $1 LIMIT 1',
+          [params.riderId],
+        );
         if (!rider) throw new NotFoundError('Rider profile not found.');
         if (rider.verification_status === 'SUSPENDED') {
           throw new ForbiddenError('Suspended rider accounts cannot upload verification documents.');
@@ -394,13 +430,32 @@ export async function uploadRiderVehiclePhoto(params: {
           throw new ConflictError('Cannot replace vehicle ownership photograph during an active delivery.');
         }
 
-        await tx.execute(
-          `INSERT INTO rider_verification_documents (
-             id, rider_id, document_type, original_filename, mime_type, size_bytes,
-             storage_path, verification_status, created_at
-           ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
-          [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso],
-        );
+        if (includeUploadedBy) {
+          await tx.execute(
+            `INSERT INTO rider_verification_documents (
+               id, rider_id, document_type, original_filename, mime_type, size_bytes,
+               storage_path, verification_status, uploaded_by, created_at
+             ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7, $8)`,
+            [
+              docId,
+              params.riderId,
+              cleanName,
+              validated.mimeType,
+              validated.sizeBytes,
+              storagePath,
+              params.uploadedByUserId || rider.user_id,
+              nowIso,
+            ],
+          );
+        } else {
+          await tx.execute(
+            `INSERT INTO rider_verification_documents (
+               id, rider_id, document_type, original_filename, mime_type, size_bytes,
+               storage_path, verification_status, created_at
+             ) VALUES ($1, $2, 'MOTORCYCLE_OWNERSHIP', $3, $4, $5, $6, 'PENDING_REVIEW', $7)`,
+            [docId, params.riderId, cleanName, validated.mimeType, validated.sizeBytes, storagePath, nowIso],
+          );
+        }
 
         await tx.execute(
           `INSERT INTO rider_verification_photo_blobs (storage_path, mime_type, size_bytes, data, created_at)
@@ -422,8 +477,8 @@ export async function uploadRiderVehiclePhoto(params: {
         }
 
         return wasApproved;
-      }),
-    );
+      });
+    });
   } catch (err) {
     if (err && typeof err === 'object') {
       (err as { failureStage?: string }).failureStage = 'vehicle_photo_upload';

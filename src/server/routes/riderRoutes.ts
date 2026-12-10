@@ -238,6 +238,7 @@ riderRouter.post(
 
     const result = await uploadRiderVehiclePhoto({
       riderId: ctx.riderId,
+      uploadedByUserId: ctx.user.id,
       buffer,
       declaredMimeType,
       originalFilename: filename,

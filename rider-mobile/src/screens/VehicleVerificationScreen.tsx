@@ -11,6 +11,7 @@ import {
 import { AlertTriangle, ArrowLeft, LogOut, ShieldCheck } from 'lucide-react-native';
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { useNotify } from '../notifications';
 import { NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { VehiclePhotoUploader, type SelectedVehiclePhoto } from '../components/VehiclePhotoUploader';
 import type { RiderDocument, RiderProfile } from '../types';
@@ -30,12 +31,13 @@ export function VehicleVerificationScreen({
   onBack,
   onLogout,
 }: VehicleVerificationScreenProps) {
+  const notify = useNotify();
   const [selectedPhoto, setSelectedPhoto] = useState<SelectedVehiclePhoto | null>(null);
   const [existingPreviewUri, setExistingPreviewUri] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadedConfirmed, setUploadedConfirmed] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [uploadFailed, setUploadFailed] = useState(false);
   const uploadedPhotoUriRef = useRef<string | null>(null);
   const uploadIdempotencyKeyRef = useRef<string>(`upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
 
@@ -72,13 +74,16 @@ export function VehicleVerificationScreen({
 
   const handleSubmit = async () => {
     if (uploading) return;
-    setError(null);
+    notify.dismissByKey('vehicle-upload-error');
 
     if (!selectedPhoto && !latestDoc) {
-      setError('Select or take a photograph of your delivery motorcycle first.');
+      notify.warning('Select or take a photograph of your delivery motorcycle first.', {
+        dedupeKey: 'vehicle-upload-error',
+      });
       return;
     }
 
+    setUploadFailed(false);
     setUploading(true);
     setUploadProgress(0.12);
     try {
@@ -101,9 +106,27 @@ export function VehicleVerificationScreen({
       }
 
       setUploadProgress(1);
+      notify.success('Vehicle photograph submitted for review.', {
+        dedupeKey: 'vehicle-submit-success',
+        haptic: true,
+      });
       await onRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not upload motorcycle photograph. Try again.');
+      setUploadFailed(true);
+      notify.error(
+        err instanceof Error ? err.message : 'Could not upload motorcycle photograph. Please try again.',
+        {
+          title: 'Upload failed',
+          dedupeKey: 'vehicle-upload-error',
+          haptic: true,
+          action: {
+            label: 'Retry',
+            onPress: () => {
+              handleSubmit().catch(() => {});
+            },
+          },
+        },
+      );
     } finally {
       setUploading(false);
     }
@@ -175,23 +198,31 @@ export function VehicleVerificationScreen({
             uploading={uploading}
             uploadProgress={uploadProgress}
             uploadedConfirmed={uploadedConfirmed}
-            error={error}
+            uploadFailed={uploadFailed}
             disabled={uploading}
             onPhotoSelected={(photo) => {
               uploadedPhotoUriRef.current = null;
               uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
               setSelectedPhoto(photo);
               setUploadedConfirmed(false);
-              setError(null);
+              setUploadFailed(false);
+              notify.dismissByKey('vehicle-upload-error');
             }}
             onPhotoRemoved={() => {
               uploadedPhotoUriRef.current = null;
               uploadIdempotencyKeyRef.current = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
               setSelectedPhoto(null);
               setUploadedConfirmed(false);
-              setError(null);
+              setUploadFailed(false);
+              notify.dismissByKey('vehicle-upload-error');
             }}
-            onValidationError={setError}
+            onValidationError={(msg) => {
+              if (msg) {
+                notify.warning(msg, { dedupeKey: 'vehicle-upload-error' });
+              } else {
+                notify.dismissByKey('vehicle-upload-error');
+              }
+            }}
           />
 
           <View style={styles.trustNote}>

@@ -114,6 +114,35 @@ const CANONICAL_CONSTRAINTS: Array<{ table: string; name: string; checkSql: stri
   },
 ];
 
+const CANONICAL_REQUIRED_COLUMNS: Record<string, ReadonlySet<string>> = {
+  users: new Set(['id', 'full_name', 'phone', 'role']),
+  user_sessions: new Set(['id', 'user_id', 'role', 'expires_at']),
+  rider_profiles: new Set(['id', 'user_id', 'full_name', 'phone']),
+  rider_verification_documents: new Set([
+    'id',
+    'rider_id',
+    'document_type',
+    'original_filename',
+    'mime_type',
+    'size_bytes',
+    'storage_path',
+    'verification_status',
+  ]),
+  rider_verification_photo_blobs: new Set(['storage_path', 'mime_type', 'size_bytes', 'data']),
+};
+
+export function isCanonicalRequiredColumn(table?: string | null, column?: string | null): boolean {
+  if (!table || !column) return false;
+  const cols = CANONICAL_REQUIRED_COLUMNS[table];
+  return cols ? cols.has(column) : false;
+}
+
+const resetListeners: Array<() => void> = [];
+
+export function registerRiderSchemaCacheResetListener(listener: () => void): void {
+  resetListeners.push(listener);
+}
+
 function quoteIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
 }
@@ -121,12 +150,16 @@ function quoteIdent(ident: string): string {
 export function resetRiderConstraintsCacheForTest(): void {
   reconciledOnce = false;
   reconcileInFlight = null;
+  for (const listener of resetListeners) {
+    listener();
+  }
 }
 
 /**
- * Reconciles legacy CHECK constraints and narrow VARCHAR column lengths on rider onboarding
- * tables when an existing PostgreSQL/Supabase database predates canonical constraints.
- * Only runs on-demand when a constraint/truncation error is observed, at most once per instance.
+ * Reconciles legacy CHECK constraints, narrow VARCHAR column lengths, and extra legacy
+ * NOT NULL columns without defaults on rider onboarding tables when an existing
+ * PostgreSQL/Supabase database predates canonical constraints.
+ * Only runs on-demand when a constraint/truncation/not-null error is observed, at most once per instance.
  */
 export async function reconcileRiderTableConstraints(): Promise<void> {
   if (reconciledOnce) return;
@@ -188,6 +221,31 @@ export async function reconcileRiderTableConstraints(): Promise<void> {
           .catch(() => {});
       }
 
+      const requiredCols = await db.query<{
+        table_name: string;
+        column_name: string;
+      }>(
+        `SELECT table_name, column_name
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name IN (${tableListSql})
+           AND is_nullable = 'NO'
+           AND column_default IS NULL`,
+      );
+
+      let relaxedNotNullCount = 0;
+      for (const col of requiredCols.rows) {
+        if (isCanonicalRequiredColumn(col.table_name, col.column_name)) continue;
+        await db
+          .exec(
+            `ALTER TABLE ${quoteIdent(col.table_name)} ALTER COLUMN ${quoteIdent(col.column_name)} DROP NOT NULL`,
+          )
+          .then(() => {
+            relaxedNotNullCount += 1;
+          })
+          .catch(() => {});
+      }
+
       for (const spec of CANONICAL_CONSTRAINTS) {
         await db
           .exec(
@@ -197,9 +255,13 @@ export async function reconcileRiderTableConstraints(): Promise<void> {
       }
 
       reconciledOnce = true;
+      for (const listener of resetListeners) {
+        listener();
+      }
       emitStructuredLog('warn', 'rider_constraints_reconciled', {
         droppedScanned: existingConstraints.rows.length,
         widenedColumns: shortCols.rows.length,
+        relaxedNotNullCount,
       });
     } finally {
       reconcileInFlight = null;

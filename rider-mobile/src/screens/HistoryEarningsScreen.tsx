@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { NITOSI_COLORS } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { useNotify } from '../notifications';
 import type { RiderDeliveryHistoryItem } from '../types';
 
 interface HistoryEarningsScreenProps {
@@ -16,6 +17,7 @@ interface HistoryEarningsScreenProps {
 }
 
 export function HistoryEarningsScreen({ onBack }: HistoryEarningsScreenProps) {
+  const notify = useNotify();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<RiderDeliveryHistoryItem[]>([]);
@@ -25,13 +27,24 @@ export function HistoryEarningsScreen({ onBack }: HistoryEarningsScreenProps) {
   const loadData = async () => {
     setLoading(true);
     setError(null);
+    notify.dismissByKey('history-error');
     try {
       const res = await riderApi.getDeliveriesAndEarnings();
       setDeliveries(res.deliveries);
       setCompletedCount(res.earnings.completedCount);
       setTotalKobo(res.earnings.totalEarningsKobo);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to fetch delivery earnings.');
+      const msg = err instanceof Error ? err.message : 'Unable to fetch delivery earnings.';
+      setError(msg);
+      notify.error(msg, {
+        dedupeKey: 'history-error',
+        action: {
+          label: 'Retry',
+          onPress: () => {
+            loadData().catch(() => {});
+          },
+        },
+      });
     } finally {
       setLoading(false);
     }
@@ -65,9 +78,18 @@ export function HistoryEarningsScreen({ onBack }: HistoryEarningsScreenProps) {
 
       {loading ? (
         <ActivityIndicator color={NITOSI_COLORS.obsidian} style={{ marginTop: 24 }} />
-      ) : error ? (
-        <View style={styles.errorBox}>
-          <Text style={styles.errorText}>{error}</Text>
+      ) : error && deliveries.length === 0 ? (
+        <View style={styles.emptyCard}>
+          <Text style={styles.emptyTitle}>Unable to Load Earnings</Text>
+          <Text style={styles.emptyBody}>{error}</Text>
+          <TouchableOpacity
+            style={styles.retryBtn}
+            onPress={() => {
+              loadData().catch(() => {});
+            }}
+          >
+            <Text style={styles.retryBtnText}>Retry</Text>
+          </TouchableOpacity>
         </View>
       ) : deliveries.length === 0 ? (
         <View style={styles.emptyCard}>
@@ -118,8 +140,6 @@ const styles = StyleSheet.create({
   },
   summaryLabel: { fontSize: 10, fontWeight: '700', letterSpacing: 1, color: NITOSI_COLORS.muted },
   summaryValue: { fontSize: 22, fontWeight: '800', color: NITOSI_COLORS.obsidian, marginTop: 4 },
-  errorBox: { backgroundColor: NITOSI_COLORS.redBg, borderRadius: 8, padding: 12 },
-  errorText: { color: NITOSI_COLORS.red, fontWeight: '600', fontSize: 13 },
   emptyCard: {
     backgroundColor: NITOSI_COLORS.boneElevated,
     borderWidth: 1,
@@ -129,6 +149,15 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { fontSize: 16, fontWeight: '700', color: NITOSI_COLORS.obsidian, marginBottom: 4 },
   emptyBody: { fontSize: 13, lineHeight: 19, color: NITOSI_COLORS.charcoal },
+  retryBtn: {
+    marginTop: 12,
+    alignSelf: 'flex-start',
+    backgroundColor: NITOSI_COLORS.obsidian,
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+  },
+  retryBtnText: { color: NITOSI_COLORS.bone, fontWeight: '700', fontSize: 13 },
   rowCard: {
     backgroundColor: NITOSI_COLORS.white,
     borderWidth: 1,

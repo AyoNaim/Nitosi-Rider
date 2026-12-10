@@ -14,16 +14,15 @@ import {
   TouchableWithoutFeedback,
   View,
 } from 'react-native';
-import { AlertCircle, ArrowRight, HelpCircle, Lock, Mail } from 'lucide-react-native';
+import { ArrowRight, HelpCircle, Lock, Mail } from 'lucide-react-native';
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
-import { riderApi } from '../lib/api';
+import { ApiRequestError, riderApi } from '../lib/api';
 import { startGoogleOAuthFlow } from '../lib/authClient';
+import { useNotify } from '../notifications';
 import { GoogleMarkIcon, NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { FormField } from '../components/FormField';
 
 interface AuthScreenProps {
-  externalNotice?: string | null;
-  onClearExternalNotice?: () => void;
   onSignedIn: () => Promise<void>;
   onNavigateRegister: () => void;
 }
@@ -31,16 +30,14 @@ interface AuthScreenProps {
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function AuthScreen({
-  externalNotice,
-  onClearExternalNotice,
   onSignedIn,
   onNavigateRegister,
 }: AuthScreenProps) {
+  const notify = useNotify();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [emailError, setEmailError] = useState<string | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
   const [loadingMode, setLoadingMode] = useState<'EMAIL' | 'GOOGLE' | null>(null);
   const [troubleOpen, setTroubleOpen] = useState(false);
 
@@ -67,7 +64,6 @@ export function AuthScreen({
   }, [troubleOpen]);
 
   const busy = loadingMode !== null;
-  const activeBanner = formError || externalNotice || null;
 
   const validate = (): boolean => {
     let valid = true;
@@ -95,17 +91,26 @@ export function AuthScreen({
 
   const handlePasswordLogin = async () => {
     Keyboard.dismiss();
-    setFormError(null);
-    onClearExternalNotice?.();
+    notify.dismissByKey('auth-login-error');
 
     if (!validate()) return;
 
     setLoadingMode('EMAIL');
     try {
       await riderApi.login(email.trim(), password);
+      notify.success('Signed in to Nítòsí Rider.', { dedupeKey: 'auth-login' });
       await onSignedIn();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to sign in. Check your credentials and try again.');
+      const msg =
+        err instanceof Error ? err.message : 'Unable to sign in. Check your credentials and try again.';
+      const isNetworkErr =
+        err instanceof ApiRequestError && (err.status === 0 || err.status === 408 || err.status >= 500);
+      notify.error(msg, {
+        title: 'Sign-in failed',
+        dedupeKey: 'auth-login-error',
+        haptic: true,
+        action: isNetworkErr ? { label: 'Retry', onPress: handlePasswordLogin } : undefined,
+      });
     } finally {
       setLoadingMode(null);
     }
@@ -113,21 +118,37 @@ export function AuthScreen({
 
   const handleGoogleLogin = async () => {
     Keyboard.dismiss();
-    setFormError(null);
     setEmailError(null);
     setPasswordError(null);
-    onClearExternalNotice?.();
+    notify.dismissByKey('auth-login-error');
 
     setLoadingMode('GOOGLE');
     try {
       const outcome = await startGoogleOAuthFlow();
       if (!outcome.ok) {
-        setFormError(outcome.error || 'Google sign-in did not complete.');
+        const msg = outcome.error || 'Google sign-in did not complete.';
+        if (/cancelled/i.test(msg)) {
+          notify.info(msg, { dedupeKey: 'auth-google-cancel' });
+        } else {
+          notify.error(msg, {
+            title: 'Google sign-in failed',
+            dedupeKey: 'auth-login-error',
+            haptic: true,
+          });
+        }
       } else {
+        notify.success('Signed in with Google.', { dedupeKey: 'auth-login' });
         await onSignedIn();
       }
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Google sign-in could not be completed.');
+      notify.error(
+        err instanceof Error ? err.message : 'Google sign-in could not be completed.',
+        {
+          title: 'Google sign-in failed',
+          dedupeKey: 'auth-login-error',
+          haptic: true,
+        },
+      );
     } finally {
       setLoadingMode(null);
     }
@@ -162,13 +183,6 @@ export function AuthScreen({
               </Text>
             </View>
 
-            {activeBanner ? (
-              <View style={styles.bannerError} accessibilityRole="alert">
-                <AlertCircle size={18} color={NITOSI_COLORS.red} style={styles.bannerIcon} />
-                <Text style={styles.bannerErrorText}>{activeBanner}</Text>
-              </View>
-            ) : null}
-
             <View style={styles.formSurface}>
               <FormField
                 label="Email Address"
@@ -185,7 +199,6 @@ export function AuthScreen({
                 onChangeText={(text) => {
                   setEmail(text);
                   if (emailError) setEmailError(null);
-                  if (formError) setFormError(null);
                 }}
                 onSubmitEditing={() => passwordRef.current?.focus()}
                 error={emailError}
@@ -207,7 +220,6 @@ export function AuthScreen({
                 onChangeText={(text) => {
                   setPassword(text);
                   if (passwordError) setPasswordError(null);
-                  if (formError) setFormError(null);
                 }}
                 onSubmitEditing={handlePasswordLogin}
                 error={passwordError}
@@ -281,7 +293,7 @@ export function AuthScreen({
               <Text style={styles.footerLabel}>New to Nítòsí Rider?</Text>
               <TouchableOpacity
                 onPress={() => {
-                  onClearExternalNotice?.();
+                  notify.dismissByKey('auth-login-error');
                   onNavigateRegister();
                 }}
                 disabled={busy}
@@ -343,27 +355,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 22,
     color: NITOSI_COLORS.charcoal,
-  },
-  bannerError: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    backgroundColor: NITOSI_COLORS.redBg,
-    borderWidth: 1,
-    borderColor: 'rgba(184, 51, 42, 0.35)',
-    borderRadius: NITOSI_RADII.md,
-    padding: 13,
-    marginBottom: 16,
-  },
-  bannerIcon: {
-    marginTop: 1,
-    marginRight: 9,
-  },
-  bannerErrorText: {
-    flex: 1,
-    fontSize: 13,
-    lineHeight: 19,
-    fontWeight: '600',
-    color: NITOSI_COLORS.red,
   },
   formSurface: {
     backgroundColor: NITOSI_COLORS.boneElevated,

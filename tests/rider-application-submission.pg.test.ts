@@ -793,4 +793,61 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
       errSpy.mockRestore();
     }
   });
+
+  it('Test K: handles legacy uploaded_by and unexpected NOT NULL columns (PG 23502) on rider_verification_documents seamlessly', async () => {
+    const db = getDb();
+    resetRiderConstraintsCacheForTest();
+
+    // Add legacy NOT NULL columns similar to pre-existing live Supabase tables
+    await db.exec(
+      `ALTER TABLE rider_verification_documents
+       ADD COLUMN IF NOT EXISTS uploaded_by TEXT NOT NULL DEFAULT 'legacy-user-seed'`,
+    );
+    await db.exec('ALTER TABLE rider_verification_documents ALTER COLUMN uploaded_by DROP DEFAULT');
+
+    await db.exec(
+      `ALTER TABLE rider_verification_documents
+       ADD COLUMN IF NOT EXISTS legacy_source TEXT NOT NULL DEFAULT 'legacy-seed'`,
+    );
+    await db.exec('ALTER TABLE rider_verification_documents ALTER COLUMN legacy_source DROP DEFAULT');
+
+    const reg = await api<{
+      token: string;
+      user: { id: string };
+      rider: { id: string };
+    }>('/api/rider/register', {
+      method: 'POST',
+      body: {
+        fullName: 'Legacy NotNull Column Rider',
+        email: `legacy-notnull-${Date.now()}@nitosi.ng`,
+        phone: '08065554433',
+        password: 'LegacyNotNullPass2026!',
+      },
+    });
+    expect(reg.status).toBe(201);
+
+    // Upload hits legacy_source NOT NULL (23502) -> reconciles & relaxes legacy_source NOT NULL,
+    // populates uploaded_by with the authenticated user ID, and succeeds on retry with 201!
+    const uploadRes = await api<{ document: { id: string } }>('/api/rider/verification/vehicle-photo', {
+      method: 'POST',
+      token: reg.data.token,
+      headers: { 'Content-Type': 'image/jpeg', 'X-Filename': 'test-bike.jpg' },
+      body: makeValidJpegBuffer(2048),
+    });
+    expect(uploadRes.status).toBe(201);
+
+    const savedDoc = await db.queryOne<{ uploaded_by: string | null }>(
+      'SELECT uploaded_by FROM rider_verification_documents WHERE id = $1',
+      [uploadRes.data.document.id],
+    );
+    expect(savedDoc?.uploaded_by).toBe(reg.data.user.id);
+
+    const submitRes = await api<{ rider: { verificationStatus: string } }>('/api/rider/verification/submit', {
+      method: 'POST',
+      token: reg.data.token,
+      body: {},
+    });
+    expect(submitRes.status).toBe(200);
+    expect(submitRes.data.rider.verificationStatus).toBe('PENDING_REVIEW');
+  });
 });
