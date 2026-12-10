@@ -31,7 +31,7 @@ jobs:
       - name: Check EXPO_TOKEN configuration
         id: token_check
         env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN || vars.EXPO_TOKEN }}
         run: |
           if [ -z "$EXPO_TOKEN" ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
@@ -70,6 +70,6 @@ jobs:
       - name: Publish OTA update to production channel
         if: steps.token_check.outputs.enabled == 'true'
         env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN || vars.EXPO_TOKEN }}
           UPDATE_MSG: ${{ github.event.inputs.message || github.event.head_commit.message || 'Nitosi Rider OTA update' }}
         run: npx --yes eas-cli update --branch production --platform android --non-interactive --message "$UPDATE_MSG"
