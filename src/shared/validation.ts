@@ -72,13 +72,13 @@ export const registerRiderSchema = z.object({
   email: z.string().trim().email('Enter a valid email address'),
   phone: z.string().trim().min(10, 'Enter a valid Nigerian phone number').max(20),
   password: z.string().min(8, 'Password must be at least 8 characters').max(128).optional(),
-  residentialAddress: z.string().trim().min(5, 'Enter your residential address').max(240),
-  operatingArea: z.string().trim().min(2, 'Select your preferred Osogbo operating area').max(60).default('Oke-Fia'),
+  residentialAddress: z.string().trim().max(240).optional().default(''),
+  operatingArea: z.string().trim().min(2, 'Select your preferred Osogbo operating area').max(60).optional().default('Oke-Fia'),
   vehicleType: z.literal('MOTORCYCLE').default('MOTORCYCLE'),
-  plateNumber: z.string().trim().min(4, 'Enter your motorcycle plate number').max(24),
-  vehicleModel: z.string().trim().min(2, 'Enter motorcycle make/model').max(80).default('Bajaj Boxer BM150'),
-  emergencyContactName: z.string().trim().min(2, 'Enter emergency contact name').max(100),
-  emergencyContactPhone: z.string().trim().min(10, 'Enter emergency contact phone').max(20),
+  plateNumber: z.string().trim().max(24).optional().default(''),
+  vehicleModel: z.string().trim().max(80).optional().default('Motorcycle'),
+  emergencyContactName: z.string().trim().max(100).optional().default(''),
+  emergencyContactPhone: z.string().trim().max(20).optional().default(''),
 });
 
 export const updateRiderProfileSchema = z.object({

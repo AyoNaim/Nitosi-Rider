@@ -17,11 +17,32 @@ const ALLOWED_RETURN_ROUTES = new Set<SafeReturnRoute>([
   'account',
 ]);
 
+const ALLOWED_MOBILE_REDIRECT_SCHEMES = new Set(['nitosi-rider:', 'exp:', 'exps:']);
+
 export function normalizeSafeReturnRoute(raw?: string | null): SafeReturnRoute {
   if (raw && ALLOWED_RETURN_ROUTES.has(raw as SafeReturnRoute)) {
     return raw as SafeReturnRoute;
   }
   return 'home';
+}
+
+export function normalizeSafeMobileAppRedirect(raw?: string | null): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || trimmed.length > 512) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_MOBILE_REDIRECT_SCHEMES.has(parsed.protocol.toLowerCase())) {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export function hashOAuthCode(code: string): string {
@@ -312,6 +333,7 @@ export async function verifyGoogleIdTokenWithJwks(
 export async function createGoogleAuthUrl(params: {
   redirectUri: string;
   returnRoute?: string | null;
+  appRedirect?: string | null;
   intentId?: string | null;
   flowMode?: 'popup' | 'redirect';
 }): Promise<{ url: string; state: string }> {
@@ -334,8 +356,13 @@ export async function createGoogleAuthUrl(params: {
   const nowIso = new Date(nowMs).toISOString();
   const expiresAtIso = new Date(nowMs + 10 * 60 * 1000).toISOString();
 
-  const safeRoute = normalizeSafeReturnRoute(params.returnRoute);
   const flowMode = params.flowMode === 'redirect' ? 'redirect' : 'popup';
+  const safeAppRedirect =
+    flowMode === 'redirect'
+      ? normalizeSafeMobileAppRedirect(params.appRedirect ?? params.returnRoute)
+      : null;
+  const safeRoute = normalizeSafeReturnRoute(params.returnRoute);
+  const persistedReturnTarget = safeAppRedirect ?? safeRoute;
   let validIntentId: string | null = null;
   if (params.intentId) {
     const intentRow = await db.queryOne<{ id: string }>('SELECT id FROM purchase_intents WHERE id = $1 LIMIT 1', [
@@ -348,7 +375,7 @@ export async function createGoogleAuthUrl(params: {
     `INSERT INTO oauth_states (
       state, nonce, code_verifier, redirect_uri, return_route, intent_id, flow_mode, expires_at, created_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [state, nonce, codeVerifier, params.redirectUri, safeRoute, validIntentId, flowMode, expiresAtIso, nowIso],
+    [state, nonce, codeVerifier, params.redirectUri, persistedReturnTarget, validIntentId, flowMode, expiresAtIso, nowIso],
   );
 
   const authParams = new URLSearchParams({
@@ -375,12 +402,14 @@ export type GoogleCallbackOutcome =
       handoffCode: string;
       intentId: string | null;
       returnRoute: SafeReturnRoute;
+      appRedirectUrl?: string | null;
       flowMode: 'popup' | 'redirect';
     }
   | {
       status: 'CANCELLED';
       intentId: string | null;
       returnRoute: SafeReturnRoute;
+      appRedirectUrl?: string | null;
       flowMode: 'popup' | 'redirect';
       message: string;
     }
@@ -388,6 +417,7 @@ export type GoogleCallbackOutcome =
       status: 'ERROR';
       intentId: string | null;
       returnRoute: SafeReturnRoute;
+      appRedirectUrl?: string | null;
       flowMode: 'popup' | 'redirect';
       message: string;
     };
@@ -434,11 +464,19 @@ export async function handleGoogleCallback(
   );
 
   if (!consumedState) {
-    const existing = await db.queryOne<{ consumed_at: string | null; expires_at: string; flow_mode: 'popup' | 'redirect' }>(
-      'SELECT consumed_at, expires_at, flow_mode FROM oauth_states WHERE state = $1 LIMIT 1',
+    const existing = await db.queryOne<{
+      consumed_at: string | null;
+      expires_at: string;
+      flow_mode: 'popup' | 'redirect';
+      return_route: string;
+    }>(
+      'SELECT consumed_at, expires_at, flow_mode, return_route FROM oauth_states WHERE state = $1 LIMIT 1',
       [stateParam],
     );
 
+    const existingFlowMode = existing?.flow_mode === 'redirect' ? 'redirect' : 'popup';
+    const existingAppRedirect =
+      existingFlowMode === 'redirect' ? normalizeSafeMobileAppRedirect(existing?.return_route) : null;
     const isExpired = Boolean(existing && !existing.consumed_at && new Date(existing.expires_at).getTime() <= Date.now());
     await recordAuditLogSafe({
       action: 'GOOGLE_AUTH_FAILURE',
@@ -458,7 +496,8 @@ export async function handleGoogleCallback(
         status: 'ERROR',
         intentId: null,
         returnRoute: 'home',
-        flowMode: existing?.flow_mode === 'redirect' ? 'redirect' : 'popup',
+        appRedirectUrl: existingAppRedirect,
+        flowMode: existingFlowMode,
         message: 'Google sign-in timed out. Please try again.',
       };
     }
@@ -467,13 +506,16 @@ export async function handleGoogleCallback(
       status: 'ERROR',
       intentId: null,
       returnRoute: 'home',
-      flowMode: existing?.flow_mode === 'redirect' ? 'redirect' : 'popup',
+      appRedirectUrl: existingAppRedirect,
+      flowMode: existingFlowMode,
       message: 'This Google sign-in link has already been used or is invalid. Please try again.',
     };
   }
 
-  const safeRoute = normalizeSafeReturnRoute(consumedState.return_route);
   const flowMode = consumedState.flow_mode === 'redirect' ? 'redirect' : 'popup';
+  const appRedirectUrl =
+    flowMode === 'redirect' ? normalizeSafeMobileAppRedirect(consumedState.return_route) : null;
+  const safeRoute = normalizeSafeReturnRoute(consumedState.return_route);
 
   if (query.error) {
     await recordAuditLogSafe({
@@ -489,6 +531,7 @@ export async function handleGoogleCallback(
         status: 'CANCELLED',
         intentId: consumedState.intent_id,
         returnRoute: safeRoute,
+        appRedirectUrl,
         flowMode,
         message: 'Google sign-in was cancelled. Your selection is still right here.',
       };
@@ -497,6 +540,7 @@ export async function handleGoogleCallback(
       status: 'ERROR',
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: `Google sign-in could not complete (${query.error}).`,
     };
@@ -516,6 +560,7 @@ export async function handleGoogleCallback(
       status: 'ERROR',
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: 'Google authorization code missing.',
     };
@@ -527,6 +572,7 @@ export async function handleGoogleCallback(
       status: 'ERROR',
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: 'Google Sign-In credentials are not configured on the server.',
     };
@@ -701,6 +747,7 @@ export async function handleGoogleCallback(
       handoffCode: result.handoffCode,
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
     };
   } catch (err) {
@@ -717,6 +764,7 @@ export async function handleGoogleCallback(
       status: 'ERROR',
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: msg,
     };

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <title>Nítòsí Rider App Icon</title>
+  <!-- Authoritative Nítòsí Obsidian base tile evolved from NitosiMark -->
+  <rect width="512" height="512" rx="112" fill="#22221F" />
+  <rect id="inner-rim" x="10" y="10" width="492" height="492" rx="102" stroke="#EDE9DF" stroke-opacity="0.08" stroke-width="2" />
+
+  <!-- Core Nítòsí 'N' Courier Corridor -->
+  <path
+    d="M158 334V198C158 176 184 166 199 182L313 324C328 340 354 330 354 308V184"
+    stroke="#EDE9DF"
+    stroke-width="34"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Terracotta Express Velocity Arc & Forward Dispatch Chevron (with crisp negative space) -->
+  <path
+    d="M196 130C238 96 292 102 325 134"
+    stroke="#B86B49"
+    stroke-width="22"
+    stroke-linecap="round"
+  />
+  <path
+    d="M302 136L329 138L327 111"
+    stroke="#B86B49"
+    stroke-width="20"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Rider Pickup Origin Node (Terracotta + Bone Beacon Center) -->
+  <circle cx="158" cy="346" r="28" fill="#B86B49" />
+  <circle cx="158" cy="346" r="9" fill="#EDE9DF" />
+
+  <!-- Verified Delivery Destination Node (Sage) -->
+  <circle cx="354" cy="176" r="28" fill="#B7C5A5" />
+  <circle cx="354" cy="176" r="9" fill="#22221F" />
+</svg>

@@ -863,4 +863,133 @@ describe('Nítòsí Rider Dispatch, Geospatial Routing & Emergency SOS Integrati
       else delete process.env.VERCEL;
     }
   });
+
+  it('9. Supports simplified rider signup (name, phone, email, password + binary vehicle photo) through admin approval', async () => {
+    // Register with minimal personal fields only (omitting residentialAddress, plateNumber, emergency contact)
+    const simpleReg = await api<{
+      token: string;
+      rider: {
+        id: string;
+        fullName: string;
+        phone: string;
+        vehicleType: string;
+        verificationStatus: string;
+      };
+    }>('/api/rider/register', {
+      method: 'POST',
+      body: {
+        fullName: 'Tobi Adebisi',
+        email: 'rider.tobi.simple@nitosi.ng',
+        phone: '+234 807 611 2094',
+        password: 'SimpleRider2026!',
+        vehicleType: 'MOTORCYCLE',
+      },
+    });
+    expect(simpleReg.status).toBe(201);
+    expect(simpleReg.data.rider.verificationStatus).toBe('NOT_SUBMITTED');
+    expect(simpleReg.data.rider.vehicleType).toBe('MOTORCYCLE');
+
+    const tobiToken = simpleReg.data.token;
+    const tobiRiderId = simpleReg.data.rider.id;
+
+    // Cannot submit verification or go online without a vehicle photograph
+    const noPhotoSubmit = await api('/api/rider/verification/submit', {
+      method: 'POST',
+      token: tobiToken,
+    });
+    expect(noPhotoSubmit.status).toBe(400);
+
+    const unapprovedOnline = await api('/api/rider/availability/online', {
+      method: 'POST',
+      token: tobiToken,
+      body: { locationPermissionGranted: true, latitude: 7.775, longitude: 4.552, accuracyMeters: 12 },
+    });
+    expect(unapprovedOnline.status).toBe(403);
+
+    // Binary upload mirroring mobile XMLHttpRequest upload
+    const binaryUpload = await api<{ document: { id: string; sizeBytes: number } }>(
+      '/api/rider/verification/vehicle-photo',
+      {
+        method: 'POST',
+        token: tobiToken,
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Filename': encodeURIComponent('motorcycle-simplified.png'),
+        },
+        body: Buffer.from(VALID_PNG_BASE64, 'base64'),
+      },
+    );
+    expect(binaryUpload.status).toBe(201);
+    const docId = binaryUpload.data.document.id;
+    expect(binaryUpload.data.document.sizeBytes).toBeGreaterThan(0);
+
+    // Submit transitions to PENDING_REVIEW (never auto-approved)
+    const submitRes = await api<{ rider: { verificationStatus: string } }>('/api/rider/verification/submit', {
+      method: 'POST',
+      token: tobiToken,
+    });
+    expect(submitRes.status).toBe(200);
+    expect(submitRes.data.rider.verificationStatus).toBe('PENDING_REVIEW');
+
+    // Authorized rider & admin can fetch photo; unrelated customer gets 403
+    const riderPhoto = await api(`/api/rider/verification-photos/${docId}`, { token: tobiToken });
+    expect(riderPhoto.status).toBe(200);
+
+    const custPhoto = await api(`/api/rider/verification-photos/${docId}`, { token: customerToken });
+    expect(custPhoto.status).toBe(403);
+
+    const adminPhoto = await api(`/api/admin/riders/${tobiRiderId}/documents/${docId}`, { token: adminToken });
+    expect(adminPhoto.status).toBe(200);
+
+    // Admin rejects with clear reason -> rider sees REJECTED & resubmits
+    const rejectRes = await api<{ rider: { verificationStatus: string; rejectionReason: string } }>(
+      `/api/admin/riders/${tobiRiderId}/review`,
+      {
+        method: 'POST',
+        token: adminToken,
+        body: { decision: 'REJECTED', reason: 'Motorcycle front frame is cut off; retake in daylight.' },
+      },
+    );
+    expect(rejectRes.status).toBe(200);
+    expect(rejectRes.data.rider.verificationStatus).toBe('REJECTED');
+
+    const resubUpload = await api('/api/rider/verification/vehicle-photo', {
+      method: 'POST',
+      token: tobiToken,
+      headers: {
+        'Content-Type': 'image/png',
+        'X-Filename': encodeURIComponent('motorcycle-resubmitted.png'),
+      },
+      body: Buffer.from(VALID_PNG_BASE64, 'base64'),
+    });
+    expect(resubUpload.status).toBe(201);
+
+    const resubmit = await api<{ rider: { verificationStatus: string } }>('/api/rider/verification/submit', {
+      method: 'POST',
+      token: tobiToken,
+    });
+    expect(resubmit.status).toBe(200);
+    expect(resubmit.data.rider.verificationStatus).toBe('PENDING_REVIEW');
+
+    // Admin approves -> rider is APPROVED and can go online
+    const approveRes = await api<{ rider: { verificationStatus: string } }>(
+      `/api/admin/riders/${tobiRiderId}/review`,
+      {
+        method: 'POST',
+        token: adminToken,
+        body: { decision: 'APPROVED', reason: 'Simplified onboarding motorcycle photo clearly verified.' },
+      },
+    );
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.data.rider.verificationStatus).toBe('APPROVED');
+
+    const nowOnline = await api<{ rider: { availabilityStatus: string } }>('/api/rider/availability/online', {
+      method: 'POST',
+      token: tobiToken,
+      body: { locationPermissionGranted: true, latitude: 7.775, longitude: 4.552, accuracyMeters: 12 },
+    });
+    expect(nowOnline.status).toBe(200);
+    expect(nowOnline.data.rider.availabilityStatus).toBe('ONLINE');
+  });
 });
+

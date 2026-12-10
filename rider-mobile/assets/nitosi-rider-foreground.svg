@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <title>Nítòsí Rider Adaptive Foreground</title>
+  <!-- Positioned strictly within Android's 66% adaptive icon safe zone -->
+  <g transform="translate(256 256) scale(0.84) translate(-256 -256)">
+    <path
+      d="M158 334V198C158 176 184 166 199 182L313 324C328 340 354 330 354 308V184"
+      stroke="#EDE9DF"
+      stroke-width="35"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M196 130C238 96 292 102 325 134"
+      stroke="#B86B49"
+      stroke-width="23"
+      stroke-linecap="round"
+    />
+    <path
+      d="M302 136L329 138L327 111"
+      stroke="#B86B49"
+      stroke-width="21"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <circle cx="158" cy="346" r="29" fill="#B86B49" />
+    <circle cx="158" cy="346" r="9" fill="#EDE9DF" />
+    <circle cx="354" cy="176" r="29" fill="#B7C5A5" />
+    <circle cx="354" cy="176" r="9" fill="#22221F" />
+  </g>
+</svg>

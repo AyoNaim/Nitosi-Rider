@@ -68,7 +68,7 @@ export async function startGoogleOAuthFlow(): Promise<{
 }> {
   const redirectBack = Linking.createURL('auth');
   const urlRes = await fetch(
-    `${API_BASE_URL}/api/auth/google/url?flowMode=redirect&returnRoute=${encodeURIComponent(redirectBack)}`,
+    `${API_BASE_URL}/api/auth/google/url?flowMode=redirect&appRedirect=${encodeURIComponent(redirectBack)}&returnRoute=${encodeURIComponent(redirectBack)}`,
   );
   if (!urlRes.ok) {
     const err = await urlRes.json().catch(() => ({}));

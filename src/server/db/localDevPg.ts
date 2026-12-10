@@ -65,25 +65,40 @@ export async function createLocalDevPgExecutor(dataDirPath?: string): Promise<Db
     candidates.push(path.join(os.tmpdir(), `nitosi-pglite-${uid}`));
   }
 
-  let chosenDir: string | undefined;
+  let pglite: PGlite | null = null;
   for (const candidate of candidates) {
-    if (candidate && ensureWritablePGliteDir(candidate)) {
-      chosenDir = candidate;
+    if (!candidate || !ensureWritablePGliteDir(candidate)) {
+      continue;
+    }
+    try {
+      pglite = await PGlite.create({
+        dataDir: candidate,
+        extensions: { pg_trgm },
+      });
       break;
+    } catch {
+      // Local dev cluster files can be left corrupted after an abrupt dev-server restart;
+      // reset the disposable local dev directory once and re-initialize cleanly.
+      try {
+        fs.rmSync(candidate, { recursive: true, force: true });
+        if (ensureWritablePGliteDir(candidate)) {
+          pglite = await PGlite.create({
+            dataDir: candidate,
+            extensions: { pg_trgm },
+          });
+          console.info(`[Nitosi Dev] Reinitialized local PGlite directory ${candidate} after unclean shutdown.`);
+          break;
+        }
+      } catch {
+        // Try next candidate or fall back to in-memory PGlite
+      }
     }
   }
 
-  let pglite: PGlite;
-  try {
-    pglite = await PGlite.create({
-      dataDir: chosenDir,
-      extensions: { pg_trgm },
-    });
-  } catch (err) {
-    if (!chosenDir) {
-      throw err;
+  if (!pglite) {
+    if (dataDirPath) {
+      console.info('[Nitosi Dev] Persistent local PGlite directory unavailable; using in-memory PGlite for this session.');
     }
-    console.warn(`[Nitosi Dev] PGlite directory ${chosenDir} unavailable, falling back to in-memory PGlite:`, err);
     pglite = await PGlite.create({
       extensions: { pg_trgm },
     });

@@ -8694,11 +8694,30 @@ var ALLOWED_RETURN_ROUTES = /* @__PURE__ */ new Set([
   "business-detail",
   "account"
 ]);
+var ALLOWED_MOBILE_REDIRECT_SCHEMES = /* @__PURE__ */ new Set(["nitosi-rider:", "exp:", "exps:"]);
 function normalizeSafeReturnRoute(raw) {
   if (raw && ALLOWED_RETURN_ROUTES.has(raw)) {
     return raw;
   }
   return "home";
+}
+function normalizeSafeMobileAppRedirect(raw) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || trimmed.length > 512) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_MOBILE_REDIRECT_SCHEMES.has(parsed.protocol.toLowerCase())) {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 function hashOAuthCode(code) {
   return crypto15.createHash("sha256").update(code).digest("hex");
@@ -8924,8 +8943,10 @@ async function createGoogleAuthUrl(params) {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAtIso = new Date(nowMs + 10 * 60 * 1e3).toISOString();
-  const safeRoute = normalizeSafeReturnRoute(params.returnRoute);
   const flowMode = params.flowMode === "redirect" ? "redirect" : "popup";
+  const safeAppRedirect = flowMode === "redirect" ? normalizeSafeMobileAppRedirect(params.appRedirect ?? params.returnRoute) : null;
+  const safeRoute = normalizeSafeReturnRoute(params.returnRoute);
+  const persistedReturnTarget = safeAppRedirect ?? safeRoute;
   let validIntentId = null;
   if (params.intentId) {
     const intentRow = await db.queryOne("SELECT id FROM purchase_intents WHERE id = $1 LIMIT 1", [
@@ -8937,7 +8958,7 @@ async function createGoogleAuthUrl(params) {
     `INSERT INTO oauth_states (
       state, nonce, code_verifier, redirect_uri, return_route, intent_id, flow_mode, expires_at, created_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [state, nonce, codeVerifier, params.redirectUri, safeRoute, validIntentId, flowMode, expiresAtIso, nowIso]
+    [state, nonce, codeVerifier, params.redirectUri, persistedReturnTarget, validIntentId, flowMode, expiresAtIso, nowIso]
   );
   const authParams = new URLSearchParams({
     client_id: creds.clientId,
@@ -8984,9 +9005,11 @@ async function handleGoogleCallback(query, deps = {}) {
   );
   if (!consumedState) {
     const existing = await db.queryOne(
-      "SELECT consumed_at, expires_at, flow_mode FROM oauth_states WHERE state = $1 LIMIT 1",
+      "SELECT consumed_at, expires_at, flow_mode, return_route FROM oauth_states WHERE state = $1 LIMIT 1",
       [stateParam]
     );
+    const existingFlowMode = existing?.flow_mode === "redirect" ? "redirect" : "popup";
+    const existingAppRedirect = existingFlowMode === "redirect" ? normalizeSafeMobileAppRedirect(existing?.return_route) : null;
     const isExpired = Boolean(existing && !existing.consumed_at && new Date(existing.expires_at).getTime() <= Date.now());
     await recordAuditLogSafe({
       action: "GOOGLE_AUTH_FAILURE",
@@ -9001,7 +9024,8 @@ async function handleGoogleCallback(query, deps = {}) {
         status: "ERROR",
         intentId: null,
         returnRoute: "home",
-        flowMode: existing?.flow_mode === "redirect" ? "redirect" : "popup",
+        appRedirectUrl: existingAppRedirect,
+        flowMode: existingFlowMode,
         message: "Google sign-in timed out. Please try again."
       };
     }
@@ -9009,12 +9033,14 @@ async function handleGoogleCallback(query, deps = {}) {
       status: "ERROR",
       intentId: null,
       returnRoute: "home",
-      flowMode: existing?.flow_mode === "redirect" ? "redirect" : "popup",
+      appRedirectUrl: existingAppRedirect,
+      flowMode: existingFlowMode,
       message: "This Google sign-in link has already been used or is invalid. Please try again."
     };
   }
-  const safeRoute = normalizeSafeReturnRoute(consumedState.return_route);
   const flowMode = consumedState.flow_mode === "redirect" ? "redirect" : "popup";
+  const appRedirectUrl = flowMode === "redirect" ? normalizeSafeMobileAppRedirect(consumedState.return_route) : null;
+  const safeRoute = normalizeSafeReturnRoute(consumedState.return_route);
   if (query.error) {
     await recordAuditLogSafe({
       action: "GOOGLE_AUTH_FAILURE",
@@ -9029,6 +9055,7 @@ async function handleGoogleCallback(query, deps = {}) {
         status: "CANCELLED",
         intentId: consumedState.intent_id,
         returnRoute: safeRoute,
+        appRedirectUrl,
         flowMode,
         message: "Google sign-in was cancelled. Your selection is still right here."
       };
@@ -9037,6 +9064,7 @@ async function handleGoogleCallback(query, deps = {}) {
       status: "ERROR",
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: `Google sign-in could not complete (${query.error}).`
     };
@@ -9055,6 +9083,7 @@ async function handleGoogleCallback(query, deps = {}) {
       status: "ERROR",
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: "Google authorization code missing."
     };
@@ -9065,6 +9094,7 @@ async function handleGoogleCallback(query, deps = {}) {
       status: "ERROR",
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: "Google Sign-In credentials are not configured on the server."
     };
@@ -9220,6 +9250,7 @@ async function handleGoogleCallback(query, deps = {}) {
       handoffCode: result.handoffCode,
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode
     };
   } catch (err) {
@@ -9236,6 +9267,7 @@ async function handleGoogleCallback(query, deps = {}) {
       status: "ERROR",
       intentId: consumedState.intent_id,
       returnRoute: safeRoute,
+      appRedirectUrl,
       flowMode,
       message: msg
     };
@@ -9392,13 +9424,13 @@ var registerRiderSchema = z.object({
   email: z.string().trim().email("Enter a valid email address"),
   phone: z.string().trim().min(10, "Enter a valid Nigerian phone number").max(20),
   password: z.string().min(8, "Password must be at least 8 characters").max(128).optional(),
-  residentialAddress: z.string().trim().min(5, "Enter your residential address").max(240),
-  operatingArea: z.string().trim().min(2, "Select your preferred Osogbo operating area").max(60).default("Oke-Fia"),
+  residentialAddress: z.string().trim().max(240).optional().default(""),
+  operatingArea: z.string().trim().min(2, "Select your preferred Osogbo operating area").max(60).optional().default("Oke-Fia"),
   vehicleType: z.literal("MOTORCYCLE").default("MOTORCYCLE"),
-  plateNumber: z.string().trim().min(4, "Enter your motorcycle plate number").max(24),
-  vehicleModel: z.string().trim().min(2, "Enter motorcycle make/model").max(80).default("Bajaj Boxer BM150"),
-  emergencyContactName: z.string().trim().min(2, "Enter emergency contact name").max(100),
-  emergencyContactPhone: z.string().trim().min(10, "Enter emergency contact phone").max(20)
+  plateNumber: z.string().trim().max(24).optional().default(""),
+  vehicleModel: z.string().trim().max(80).optional().default("Motorcycle"),
+  emergencyContactName: z.string().trim().max(100).optional().default(""),
+  emergencyContactPhone: z.string().trim().max(20).optional().default("")
 });
 var updateRiderProfileSchema = z.object({
   fullName: z.string().trim().min(2).max(100).optional(),
@@ -10195,18 +10227,27 @@ authRouter.get(
   asyncHandler(async (req, res) => {
     rejectIfAuthenticated(req, "sign in with Google");
     const returnRoute = typeof req.query.returnRoute === "string" ? req.query.returnRoute : "home";
+    const appRedirect = typeof req.query.appRedirect === "string" ? req.query.appRedirect : null;
     const intentId = typeof req.query.intentId === "string" ? req.query.intentId : null;
     const flowMode = req.query.flowMode === "redirect" ? "redirect" : "popup";
     const redirectUri = getGoogleRedirectUri(req);
     const data = await createGoogleAuthUrl({
       redirectUri,
       returnRoute,
+      appRedirect,
       intentId,
       flowMode
     });
     res.json(data);
   })
 );
+function buildMobileAppRedirectUrl(baseUrl, params) {
+  const target = new URL(baseUrl);
+  for (const [key, value] of Object.entries(params)) {
+    target.searchParams.set(key, value);
+  }
+  return target.toString();
+}
 function renderGoogleCallbackHtml(payload, fallbackRelativeUrl) {
   const safePayload = JSON.stringify(payload).replace(/</g, "\\u003c");
   const safeFallback = JSON.stringify(fallbackRelativeUrl).replace(/</g, "\\u003c");
@@ -10255,6 +10296,16 @@ authRouter.get(
       { requestId: req.requestId }
     );
     if (outcome.status === "SUCCESS") {
+      if (outcome.appRedirectUrl) {
+        res.redirect(
+          302,
+          buildMobileAppRedirectUrl(outcome.appRedirectUrl, {
+            google_auth_code: outcome.handoffCode,
+            ...outcome.intentId ? { intent: outcome.intentId } : {}
+          })
+        );
+        return;
+      }
       const qs2 = new URLSearchParams({
         google_auth_code: outcome.handoffCode,
         view: outcome.returnRoute
@@ -10274,6 +10325,16 @@ authRouter.get(
       return;
     }
     if (outcome.status === "CANCELLED") {
+      if (outcome.appRedirectUrl) {
+        res.redirect(
+          302,
+          buildMobileAppRedirectUrl(outcome.appRedirectUrl, {
+            google_auth_cancelled: "1",
+            ...outcome.intentId ? { intent: outcome.intentId } : {}
+          })
+        );
+        return;
+      }
       const qs2 = new URLSearchParams({
         google_auth_cancelled: "1",
         view: outcome.returnRoute
@@ -10289,6 +10350,16 @@ authRouter.get(
           },
           `/?${qs2.toString()}`
         )
+      );
+      return;
+    }
+    if (outcome.appRedirectUrl) {
+      res.redirect(
+        302,
+        buildMobileAppRedirectUrl(outcome.appRedirectUrl, {
+          google_auth_error: outcome.message,
+          ...outcome.intentId ? { intent: outcome.intentId } : {}
+        })
       );
       return;
     }
@@ -11226,6 +11297,12 @@ function mapRiderDocRow(row) {
 }
 async function registerRiderAccount(input) {
   const passwordHash = input.password ? hashPassword(input.password) : `!OAUTH_OR_MOBILE_${crypto20.randomBytes(16).toString("hex")}`;
+  const residentialAddress = (input.residentialAddress || "").trim();
+  const operatingArea = (input.operatingArea || "Oke-Fia").trim() || "Oke-Fia";
+  const plateNumber = (input.plateNumber || "").trim().toUpperCase();
+  const vehicleModel = (input.vehicleModel || "Motorcycle").trim() || "Motorcycle";
+  const emergencyContactName = (input.emergencyContactName || "").trim();
+  const emergencyContactPhone = (input.emergencyContactPhone || "").trim();
   let bridgeResult;
   try {
     bridgeResult = await resolveOrLinkUserForRiderRegistration({
@@ -11233,8 +11310,8 @@ async function registerRiderAccount(input) {
       fullName: input.fullName,
       phone: input.phone,
       passwordHash,
-      defaultArea: input.operatingArea,
-      residentialAddress: input.residentialAddress
+      defaultArea: operatingArea,
+      residentialAddress
     });
   } catch (err) {
     if (err instanceof Error && err.message.startsWith("CONFLICT:")) {
@@ -11257,12 +11334,12 @@ async function registerRiderAccount(input) {
       bridgeResult.user.id,
       input.fullName,
       input.phone,
-      input.residentialAddress,
-      input.operatingArea,
-      input.plateNumber.toUpperCase(),
-      input.vehicleModel,
-      input.emergencyContactName,
-      input.emergencyContactPhone,
+      residentialAddress,
+      operatingArea,
+      plateNumber,
+      vehicleModel,
+      emergencyContactName,
+      emergencyContactPhone,
       nowIso,
       nowIso
     ]

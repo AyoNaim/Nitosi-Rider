@@ -670,18 +670,28 @@ authRouter.get(
   asyncHandler(async (req, res) => {
     rejectIfAuthenticated(req, 'sign in with Google');
     const returnRoute = typeof req.query.returnRoute === 'string' ? req.query.returnRoute : 'home';
+    const appRedirect = typeof req.query.appRedirect === 'string' ? req.query.appRedirect : null;
     const intentId = typeof req.query.intentId === 'string' ? req.query.intentId : null;
     const flowMode = req.query.flowMode === 'redirect' ? 'redirect' : 'popup';
     const redirectUri = getGoogleRedirectUri(req);
     const data = await createGoogleAuthUrl({
       redirectUri,
       returnRoute,
+      appRedirect,
       intentId,
       flowMode,
     });
     res.json(data);
   }),
 );
+
+function buildMobileAppRedirectUrl(baseUrl: string, params: Record<string, string>): string {
+  const target = new URL(baseUrl);
+  for (const [key, value] of Object.entries(params)) {
+    target.searchParams.set(key, value);
+  }
+  return target.toString();
+}
 
 function renderGoogleCallbackHtml(payload: Record<string, unknown>, fallbackRelativeUrl: string): string {
   const safePayload = JSON.stringify(payload).replace(/</g, '\\u003c');
@@ -733,6 +743,16 @@ authRouter.get(
     );
 
     if (outcome.status === 'SUCCESS') {
+      if (outcome.appRedirectUrl) {
+        res.redirect(
+          302,
+          buildMobileAppRedirectUrl(outcome.appRedirectUrl, {
+            google_auth_code: outcome.handoffCode,
+            ...(outcome.intentId ? { intent: outcome.intentId } : {}),
+          }),
+        );
+        return;
+      }
       const qs = new URLSearchParams({
         google_auth_code: outcome.handoffCode,
         view: outcome.returnRoute,
@@ -756,6 +776,16 @@ authRouter.get(
     }
 
     if (outcome.status === 'CANCELLED') {
+      if (outcome.appRedirectUrl) {
+        res.redirect(
+          302,
+          buildMobileAppRedirectUrl(outcome.appRedirectUrl, {
+            google_auth_cancelled: '1',
+            ...(outcome.intentId ? { intent: outcome.intentId } : {}),
+          }),
+        );
+        return;
+      }
       const qs = new URLSearchParams({
         google_auth_cancelled: '1',
         view: outcome.returnRoute,
@@ -775,6 +805,17 @@ authRouter.get(
             `/?${qs.toString()}`,
           ),
         );
+      return;
+    }
+
+    if (outcome.appRedirectUrl) {
+      res.redirect(
+        302,
+        buildMobileAppRedirectUrl(outcome.appRedirectUrl, {
+          google_auth_error: outcome.message,
+          ...(outcome.intentId ? { intent: outcome.intentId } : {}),
+        }),
+      );
       return;
     }
 

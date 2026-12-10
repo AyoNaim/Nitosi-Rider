@@ -127,7 +127,7 @@ export function RiderVerificationTab({
                     </td>
                     <td className="py-3 px-4 text-xs text-[#45443F]">{rider.operatingArea}</td>
                     <td className="py-3 px-4 text-xs font-mono text-[#22221F]">
-                      {rider.plateNumber}
+                      {rider.plateNumber || rider.vehicleModel || 'Motorcycle'}
                     </td>
                     <td className="py-3 px-4 text-xs font-semibold text-[#22221F]">
                       {rider.verificationStatus.replace(/_/g, ' ')}
@@ -159,18 +159,25 @@ export function RiderVerificationTab({
                 </p>
                 <h2 className="text-lg font-bold text-[#22221F] mt-0.5">{selected.fullName}</h2>
                 <p className="text-xs text-[#45443F] mt-1">
-                  {selected.email} · {selected.phone} · {selected.residentialAddress}
+                  {[selected.email, selected.phone, selected.residentialAddress].filter(Boolean).join(' · ')}
                 </p>
               </div>
 
               <div className="border-t border-b border-[#22221F]/10 py-3 space-y-1 text-xs text-[#45443F]">
                 <div>
-                  Vehicle: <strong className="text-[#22221F]">{selected.vehicleModel}</strong> (
-                  <span className="font-mono">{selected.plateNumber}</span>)
+                  Vehicle: <strong className="text-[#22221F]">{selected.vehicleModel || 'Motorcycle'}</strong>
+                  {selected.plateNumber ? (
+                    <>
+                      {' '}(<span className="font-mono">{selected.plateNumber}</span>)
+                    </>
+                  ) : null}
                 </div>
-                <div>
-                  Emergency Contact: {selected.emergencyContactName} ({selected.emergencyContactPhone})
-                </div>
+                {selected.emergencyContactName || selected.emergencyContactPhone ? (
+                  <div>
+                    Emergency Contact: {selected.emergencyContactName || 'N/A'}
+                    {selected.emergencyContactPhone ? ` (${selected.emergencyContactPhone})` : ''}
+                  </div>
+                ) : null}
                 {selected.rejectionReason && (
                   <div className="text-[#B8332A] font-medium">
                     Rejection note: {selected.rejectionReason}

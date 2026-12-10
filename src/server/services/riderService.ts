@@ -79,17 +79,23 @@ export async function registerRiderAccount(input: {
   email: string;
   phone: string;
   password?: string;
-  residentialAddress: string;
-  operatingArea: string;
-  vehicleType: 'MOTORCYCLE';
-  plateNumber: string;
-  vehicleModel: string;
-  emergencyContactName: string;
-  emergencyContactPhone: string;
+  residentialAddress?: string;
+  operatingArea?: string;
+  vehicleType?: 'MOTORCYCLE';
+  plateNumber?: string;
+  vehicleModel?: string;
+  emergencyContactName?: string;
+  emergencyContactPhone?: string;
 }): Promise<{ user: AuthUser; token: string; rider: RiderProfileRecord }> {
   const passwordHash = input.password
     ? hashPassword(input.password)
     : `!OAUTH_OR_MOBILE_${crypto.randomBytes(16).toString('hex')}`;
+  const residentialAddress = (input.residentialAddress || '').trim();
+  const operatingArea = (input.operatingArea || 'Oke-Fia').trim() || 'Oke-Fia';
+  const plateNumber = (input.plateNumber || '').trim().toUpperCase();
+  const vehicleModel = (input.vehicleModel || 'Motorcycle').trim() || 'Motorcycle';
+  const emergencyContactName = (input.emergencyContactName || '').trim();
+  const emergencyContactPhone = (input.emergencyContactPhone || '').trim();
 
   let bridgeResult: { user: AuthUser; token: string; linkedExisting: boolean };
   try {
@@ -98,8 +104,8 @@ export async function registerRiderAccount(input: {
       fullName: input.fullName,
       phone: input.phone,
       passwordHash,
-      defaultArea: input.operatingArea,
-      residentialAddress: input.residentialAddress,
+      defaultArea: operatingArea,
+      residentialAddress,
     });
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('CONFLICT:')) {
@@ -124,12 +130,12 @@ export async function registerRiderAccount(input: {
       bridgeResult.user.id,
       input.fullName,
       input.phone,
-      input.residentialAddress,
-      input.operatingArea,
-      input.plateNumber.toUpperCase(),
-      input.vehicleModel,
-      input.emergencyContactName,
-      input.emergencyContactPhone,
+      residentialAddress,
+      operatingArea,
+      plateNumber,
+      vehicleModel,
+      emergencyContactName,
+      emergencyContactPhone,
       nowIso,
       nowIso,
     ],

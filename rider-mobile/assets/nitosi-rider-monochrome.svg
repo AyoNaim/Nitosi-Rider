@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <title>Nítòsí Rider Monochrome Icon</title>
+  <!-- Single-tone vector silhouette for Android 13+ Material You themed icons -->
+  <g transform="translate(256 256) scale(0.84) translate(-256 -256)">
+    <path
+      d="M158 308V198C158 176 184 166 199 182L313 324C328 340 354 330 354 308V212"
+      stroke="#FFFFFF"
+      stroke-width="35"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M196 130C238 96 292 102 325 134"
+      stroke="#FFFFFF"
+      stroke-width="23"
+      stroke-linecap="round"
+    />
+    <path
+      d="M302 136L329 138L327 111"
+      stroke="#FFFFFF"
+      stroke-width="21"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <circle cx="158" cy="346" r="28" fill="#FFFFFF" />
+    <circle cx="354" cy="176" r="26" stroke="#FFFFFF" stroke-width="14" />
+  </g>
+</svg>

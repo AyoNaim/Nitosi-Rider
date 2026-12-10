@@ -1,0 +1,507 @@
+import React, { useState } from 'react';
+import {
+  ActivityIndicator,
+  Image,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import * as ImagePicker from 'expo-image-picker';
+import { Camera, CheckCircle2, Image as ImageIcon, RefreshCw, Trash2 } from 'lucide-react-native';
+import Svg, { Circle, Path, Rect } from 'react-native-svg';
+import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
+
+export interface SelectedVehiclePhoto {
+  uri: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  filename: string;
+  sizeBytes?: number;
+}
+
+interface VehiclePhotoUploaderProps {
+  selectedPhoto: SelectedVehiclePhoto | null;
+  existingUploadedLabel?: string | null;
+  existingPreviewUri?: string | null;
+  uploading: boolean;
+  uploadProgress: number; // 0..1
+  uploadedConfirmed?: boolean;
+  error?: string | null;
+  disabled?: boolean;
+  onPhotoSelected: (photo: SelectedVehiclePhoto) => void;
+  onPhotoRemoved: () => void;
+  onValidationError: (message: string | null) => void;
+}
+
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+
+function normalizeMime(rawMime?: string | null, uri?: string): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  const normalized = rawMime?.toLowerCase().trim();
+  if (normalized === 'image/jpeg' || normalized === 'image/jpg') return 'image/jpeg';
+  if (normalized === 'image/png') return 'image/png';
+  if (normalized === 'image/webp') return 'image/webp';
+  if (!normalized && uri) {
+    const clean = uri.split('?')[0]?.toLowerCase() || '';
+    if (clean.endsWith('.png')) return 'image/png';
+    if (clean.endsWith('.webp')) return 'image/webp';
+    if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  }
+  if (normalized?.startsWith('image/')) {
+    // Unknown format like HEIC/GIF — reject cleanly unless converted to JPEG by picker
+    return null;
+  }
+  return 'image/jpeg';
+}
+
+function MotorcycleFrameIllustration() {
+  return (
+    <Svg width={96} height={64} viewBox="0 0 96 64" fill="none">
+      {/* Subtle geometric viewfinder frame */}
+      <Path d="M8 18V10H18" stroke={NITOSI_COLORS.terracotta} strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" />
+      <Path d="M78 10H88V18" stroke={NITOSI_COLORS.terracotta} strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" />
+      <Path d="M8 46V54H18" stroke={NITOSI_COLORS.terracotta} strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" />
+      <Path d="M78 54H88V46" stroke={NITOSI_COLORS.terracotta} strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" />
+      {/* Ground line */}
+      <Path d="M18 48H78" stroke={NITOSI_COLORS.boneBorder} strokeWidth={2} strokeLinecap="round" />
+      {/* Wheels */}
+      <Circle cx={28} cy={40} r={9} stroke={NITOSI_COLORS.obsidian} strokeWidth={2.8} fill={NITOSI_COLORS.boneElevated} />
+      <Circle cx={28} cy={40} r={2.5} fill={NITOSI_COLORS.terracotta} />
+      <Circle cx={68} cy={40} r={9} stroke={NITOSI_COLORS.obsidian} strokeWidth={2.8} fill={NITOSI_COLORS.boneElevated} />
+      <Circle cx={68} cy={40} r={2.5} fill={NITOSI_COLORS.sageDark} />
+      {/* Clean geometric motorcycle frame & courier box */}
+      <Path
+        d="M28 40L39 27H54L68 40M39 27L35 20H29M54 27L60 19H66"
+        stroke={NITOSI_COLORS.obsidian}
+        strokeWidth={2.8}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <Rect x={22} y={17} width={11} height={8} rx={2} fill={NITOSI_COLORS.terracotta} />
+    </Svg>
+  );
+}
+
+export function VehiclePhotoUploader({
+  selectedPhoto,
+  existingUploadedLabel,
+  existingPreviewUri,
+  uploading,
+  uploadProgress,
+  uploadedConfirmed = false,
+  error,
+  disabled = false,
+  onPhotoSelected,
+  onPhotoRemoved,
+  onValidationError,
+}: VehiclePhotoUploaderProps) {
+  const [picking, setPicking] = useState(false);
+
+  const handlePick = async (fromCamera: boolean) => {
+    if (picking || uploading || disabled) return;
+    onValidationError(null);
+    setPicking(true);
+
+    try {
+      if (fromCamera) {
+        const perm = await ImagePicker.requestCameraPermissionsAsync();
+        if (perm.status !== 'granted') {
+          onValidationError(
+            perm.canAskAgain === false
+              ? 'Camera access is turned off in Android Settings. Enable Camera permission or choose a photo from Gallery.'
+              : 'Camera permission is needed to photograph your motorcycle.',
+          );
+          return;
+        }
+      } else {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (perm.status !== 'granted') {
+          onValidationError(
+            perm.canAskAgain === false
+              ? 'Photos permission is turned off in Android Settings. Enable Media access or take a new photo with the camera.'
+              : 'Gallery permission is needed to choose a photo of your motorcycle.',
+          );
+          return;
+        }
+      }
+
+      const result = fromCamera
+        ? await ImagePicker.launchCameraAsync({
+            mediaTypes: ['images'],
+            allowsEditing: true,
+            aspect: [4, 3],
+            quality: 0.72,
+          })
+        : await ImagePicker.launchImageLibraryAsync({
+            mediaTypes: ['images'],
+            allowsEditing: true,
+            aspect: [4, 3],
+            quality: 0.72,
+          });
+
+      if (result.canceled || !result.assets?.[0]) {
+        return;
+      }
+
+      const asset = result.assets[0];
+      const mimeType = normalizeMime(asset.mimeType, asset.uri);
+      if (!mimeType) {
+        onValidationError('Unsupported image format. Please capture or choose a JPEG, PNG, or WebP photograph.');
+        return;
+      }
+
+      if (typeof asset.fileSize === 'number' && asset.fileSize > MAX_FILE_BYTES) {
+        onValidationError('This image exceeds 5 MB. Please choose a smaller photograph or retake using the camera.');
+        return;
+      }
+
+      const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+      onPhotoSelected({
+        uri: asset.uri,
+        mimeType,
+        filename: asset.fileName || `motorcycle-verification.${ext}`,
+        sizeBytes: asset.fileSize,
+      });
+    } catch {
+      onValidationError(
+        fromCamera
+          ? 'Could not open device camera. You can choose an existing photograph from your gallery instead.'
+          : 'Could not read the selected image from your gallery. Please try another photo.',
+      );
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const activePreviewUri = selectedPhoto?.uri || existingPreviewUri || null;
+  const pct = Math.max(8, Math.min(100, Math.round(uploadProgress * 100)));
+
+  return (
+    <View style={styles.container}>
+      {activePreviewUri ? (
+        <View style={styles.previewCard}>
+          <Image
+            source={{ uri: activePreviewUri }}
+            style={styles.previewImage}
+            resizeMode="cover"
+            accessibilityLabel="Selected motorcycle photograph preview"
+          />
+
+          <View style={styles.previewMetaRow}>
+            <View style={styles.statusRow}>
+              <CheckCircle2
+                size={17}
+                color={uploadedConfirmed ? NITOSI_COLORS.sageDark : NITOSI_COLORS.terracottaDark}
+              />
+              <Text style={styles.statusLabel} numberOfLines={1}>
+                {uploading
+                  ? `Uploading photo (${pct}%)...`
+                  : uploadedConfirmed
+                    ? 'Uploaded for review'
+                    : selectedPhoto
+                      ? `Ready to submit${selectedPhoto.sizeBytes ? ` · ${Math.max(1, Math.round(selectedPhoto.sizeBytes / 1024))} KB` : ''}`
+                      : existingUploadedLabel || 'Submitted vehicle photo'}
+              </Text>
+            </View>
+          </View>
+
+          {uploading ? (
+            <View style={styles.progressTrack}>
+              <View style={[styles.progressFill, { width: `${pct}%` }]} />
+            </View>
+          ) : null}
+
+          <View style={styles.previewActions}>
+            <TouchableOpacity
+              style={styles.actionSecondary}
+              onPress={() => handlePick(true)}
+              disabled={uploading || picking || disabled}
+              accessibilityRole="button"
+              accessibilityLabel="Retake motorcycle photo with camera"
+            >
+              <RefreshCw size={15} color={NITOSI_COLORS.obsidian} />
+              <Text style={styles.actionSecondaryText}>Retake</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.actionSecondary}
+              onPress={() => handlePick(false)}
+              disabled={uploading || picking || disabled}
+              accessibilityRole="button"
+              accessibilityLabel="Choose a different motorcycle photo from gallery"
+            >
+              <ImageIcon size={15} color={NITOSI_COLORS.obsidian} />
+              <Text style={styles.actionSecondaryText}>Replace</Text>
+            </TouchableOpacity>
+
+            {selectedPhoto ? (
+              <TouchableOpacity
+                style={styles.actionRemove}
+                onPress={onPhotoRemoved}
+                disabled={uploading || picking || disabled}
+                accessibilityRole="button"
+                accessibilityLabel="Remove selected motorcycle photo"
+              >
+                <Trash2 size={15} color={NITOSI_COLORS.red} />
+                <Text style={styles.actionRemoveText}>Remove</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        </View>
+      ) : (
+        <View style={styles.dropzone}>
+          <View style={styles.illustrationWrap}>
+            <MotorcycleFrameIllustration />
+          </View>
+
+          <Text style={styles.dropTitle}>Photograph your delivery motorcycle</Text>
+          <Text style={styles.dropInstruction}>
+            Take a clear photo of the bicycle or motorcycle you'll use for deliveries. Our team will review it before activating your rider account.
+          </Text>
+
+          {existingUploadedLabel ? (
+            <View style={styles.existingBanner}>
+              <CheckCircle2 size={15} color={NITOSI_COLORS.sageDark} />
+              <Text style={styles.existingBannerText}>{existingUploadedLabel}</Text>
+            </View>
+          ) : null}
+
+          <View style={styles.triggerColumn}>
+            <TouchableOpacity
+              style={styles.cameraButton}
+              onPress={() => handlePick(true)}
+              disabled={picking || uploading || disabled}
+              accessibilityRole="button"
+              accessibilityLabel="Take motorcycle photo with camera"
+            >
+              {picking ? (
+                <ActivityIndicator color={NITOSI_COLORS.bone} size="small" />
+              ) : (
+                <>
+                  <Camera size={18} color={NITOSI_COLORS.bone} />
+                  <Text style={styles.cameraButtonText}>Take Photo with Camera</Text>
+                </>
+              )}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.galleryButton}
+              onPress={() => handlePick(false)}
+              disabled={picking || uploading || disabled}
+              accessibilityRole="button"
+              accessibilityLabel="Choose motorcycle photo from device gallery"
+            >
+              <ImageIcon size={17} color={NITOSI_COLORS.obsidian} />
+              <Text style={styles.galleryButtonText}>Choose from Gallery</Text>
+            </TouchableOpacity>
+          </View>
+
+          <Text style={styles.specNote}>JPEG, PNG or WebP · Max 5 MB · Private to Nítòsí Ops</Text>
+        </View>
+      )}
+
+      {error ? (
+        <View style={styles.errorBox}>
+          <Text style={styles.errorText}>{error}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    width: '100%',
+  },
+  dropzone: {
+    backgroundColor: NITOSI_COLORS.boneElevated,
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.lg,
+    padding: 20,
+    alignItems: 'center',
+  },
+  illustrationWrap: {
+    width: 112,
+    height: 76,
+    borderRadius: NITOSI_RADII.md,
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.boneBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 14,
+  },
+  dropTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: NITOSI_COLORS.obsidian,
+    textAlign: 'center',
+    marginBottom: 6,
+  },
+  dropInstruction: {
+    fontSize: 13,
+    lineHeight: 19,
+    color: NITOSI_COLORS.charcoal,
+    textAlign: 'center',
+    marginBottom: 16,
+  },
+  existingBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: NITOSI_COLORS.sageBg,
+    borderRadius: NITOSI_RADII.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 14,
+  },
+  existingBannerText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: NITOSI_COLORS.sageDark,
+  },
+  triggerColumn: {
+    width: '100%',
+    gap: 10,
+  },
+  cameraButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 9,
+    minHeight: 50,
+    backgroundColor: NITOSI_COLORS.obsidian,
+    borderRadius: NITOSI_RADII.md,
+    paddingVertical: 13,
+    paddingHorizontal: 16,
+  },
+  cameraButtonText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: NITOSI_COLORS.bone,
+  },
+  galleryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    minHeight: 48,
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1.5,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.md,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+  },
+  galleryButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: NITOSI_COLORS.obsidian,
+  },
+  specNote: {
+    marginTop: 12,
+    fontSize: 11,
+    fontWeight: '500',
+    color: NITOSI_COLORS.muted,
+    textAlign: 'center',
+  },
+  previewCard: {
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1.5,
+    borderColor: NITOSI_COLORS.boneBorder,
+    borderRadius: NITOSI_RADII.lg,
+    overflow: 'hidden',
+  },
+  previewImage: {
+    width: '100%',
+    height: 220,
+    backgroundColor: NITOSI_COLORS.bone,
+  },
+  previewMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 10,
+  },
+  statusRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  statusLabel: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+    color: NITOSI_COLORS.obsidian,
+  },
+  progressTrack: {
+    height: 4,
+    marginHorizontal: 14,
+    marginBottom: 10,
+    backgroundColor: NITOSI_COLORS.bone,
+    borderRadius: 2,
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    backgroundColor: NITOSI_COLORS.terracotta,
+  },
+  previewActions: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingBottom: 14,
+  },
+  actionSecondary: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 44,
+    backgroundColor: NITOSI_COLORS.boneElevated,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.boneBorder,
+    borderRadius: NITOSI_RADII.sm,
+    paddingHorizontal: 10,
+  },
+  actionSecondaryText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: NITOSI_COLORS.obsidian,
+  },
+  actionRemove: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    minHeight: 44,
+    backgroundColor: NITOSI_COLORS.redBg,
+    borderRadius: NITOSI_RADII.sm,
+    paddingHorizontal: 12,
+  },
+  actionRemoveText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: NITOSI_COLORS.red,
+  },
+  errorBox: {
+    marginTop: 10,
+    backgroundColor: NITOSI_COLORS.redBg,
+    borderWidth: 1,
+    borderColor: 'rgba(184, 51, 42, 0.35)',
+    borderRadius: NITOSI_RADII.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  errorText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: NITOSI_COLORS.red,
+    lineHeight: 18,
+  },
+});

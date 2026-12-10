@@ -678,4 +678,91 @@ describe('Centralized ENABLE_DEMO_DATA Isolation, Claim Console & Serverless Sta
       else delete process.env.NITOSI_LOG_IN_TEST;
     }
   });
+
+  it('10. Redirects mobile Google OAuth callbacks to allowlisted nitosi-rider://auth deep links instead of the web console and blocks open redirects', async () => {
+    const {
+      normalizeSafeMobileAppRedirect,
+      createGoogleAuthUrl,
+      handleGoogleCallback,
+    } = await import('../src/server/services/googleAuthService');
+
+    // Allowlisted mobile deep links
+    expect(normalizeSafeMobileAppRedirect('nitosi-rider://auth')).toBe('nitosi-rider://auth');
+    expect(normalizeSafeMobileAppRedirect('exp://127.0.0.1:8081/--/auth')).toBe('exp://127.0.0.1:8081/--/auth');
+    // Untrusted web/script origins rejected
+    expect(normalizeSafeMobileAppRedirect('https://evil.example/steal')).toBeNull();
+    expect(normalizeSafeMobileAppRedirect('http://localhost:3000/admin')).toBeNull();
+    expect(normalizeSafeMobileAppRedirect('javascript:alert(1)')).toBeNull();
+
+    const prevClientId = process.env.GOOGLE_CLIENT_ID;
+    const prevClientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    process.env.GOOGLE_CLIENT_ID = 'test-client-id.apps.googleusercontent.com';
+    process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret-value';
+
+    try {
+      // 1. Live HTTP route: GET /api/auth/google/url with mobile deep-link -> GET /api/auth/google/callback redirects to nitosi-rider://auth (not /?...)
+      const urlRes = await api<{ url: string; state: string }>(
+        `/api/auth/google/url?flowMode=redirect&returnRoute=${encodeURIComponent('nitosi-rider://auth')}`,
+      );
+      expect(urlRes.status).toBe(200);
+      expect(urlRes.data.state).toBeTruthy();
+
+      const cbCancelledRes = await fetch(
+        `${baseUrl}/api/auth/google/callback?state=${encodeURIComponent(urlRes.data.state)}&error=access_denied`,
+        { redirect: 'manual' },
+      );
+      expect(cbCancelledRes.status).toBe(302);
+      expect(cbCancelledRes.headers.get('location')).toBe('nitosi-rider://auth?google_auth_cancelled=1');
+
+      // 2. Successful mobile Google callback preserves nitosi-rider://auth handoff target while keeping oauth_handoffs.return_route = 'home'
+      const authStart = await createGoogleAuthUrl({
+        redirectUri: `${baseUrl}/api/auth/google/callback`,
+        appRedirect: 'nitosi-rider://auth',
+        returnRoute: 'nitosi-rider://auth',
+        flowMode: 'redirect',
+      });
+      const successOutcome = await handleGoogleCallback(
+        { code: 'fake-google-code', state: authStart.state },
+        {
+          fetchFn: (async () =>
+            new Response(
+              JSON.stringify({
+                id_token: 'fake.id.token',
+                access_token: 'fake-access-token',
+                token_type: 'Bearer',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )) as typeof fetch,
+          verifyIdTokenFn: async () => ({
+            sub: 'google-rider-sub-101',
+            email: 'rider.google@osogbo.ng',
+            emailVerified: true,
+            name: 'Google Rider',
+          }),
+        },
+      );
+      expect(successOutcome.status).toBe('SUCCESS');
+      expect(successOutcome.appRedirectUrl).toBe('nitosi-rider://auth');
+      expect(successOutcome.returnRoute).toBe('home');
+
+      // 3. Untrusted external returnRoute in redirect mode is stripped and stays on web HTML flow
+      const maliciousRes = await api<{ url: string; state: string }>(
+        `/api/auth/google/url?flowMode=redirect&returnRoute=${encodeURIComponent('https://evil.example/phish')}`,
+      );
+      expect(maliciousRes.status).toBe(200);
+      const maliciousCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?state=${encodeURIComponent(maliciousRes.data.state)}&error=access_denied`,
+        { redirect: 'manual' },
+      );
+      expect(maliciousCb.status).toBe(200);
+      const html = await maliciousCb.text();
+      expect(html).not.toContain('evil.example');
+      expect(html).toContain('google_auth_cancelled=1');
+    } finally {
+      if (prevClientId !== undefined) process.env.GOOGLE_CLIENT_ID = prevClientId;
+      else delete process.env.GOOGLE_CLIENT_ID;
+      if (prevClientSecret !== undefined) process.env.GOOGLE_CLIENT_SECRET = prevClientSecret;
+      else delete process.env.GOOGLE_CLIENT_SECRET;
+    }
+  });
 });

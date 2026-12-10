@@ -4,16 +4,21 @@
     "slug": "nitosi-rider",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "scheme": "nitosi-rider",
     "userInterfaceStyle": "light",
     "splash": {
+      "image": "./assets/splash-icon.png",
       "backgroundColor": "#EDE9DF",
       "resizeMode": "contain"
     },
     "android": {
       "package": "com.nitosi.rider",
       "versionCode": 1,
+      "icon": "./assets/icon.png",
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "monochromeImage": "./assets/monochrome-icon.png",
         "backgroundColor": "#22221F"
       },
       "permissions": [
@@ -68,6 +73,7 @@
       [
         "expo-notifications",
         {
+          "icon": "./assets/notification-icon.png",
           "color": "#B86B49"
         }
       ],

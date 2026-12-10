@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, AppState, StyleSheet } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import NetInfo from '@react-native-community/netinfo';
 import * as Location from 'expo-location';
 import { NITOSI_COLORS } from './src/theme/tokens';
 import { clearStoredRiderToken, getStoredRiderToken } from './src/lib/authClient';
-import { flushOfflineDeliveryActions, getOfflineQueueCount, riderApi } from './src/lib/api';
+import { ApiRequestError, flushOfflineDeliveryActions, getOfflineQueueCount, riderApi } from './src/lib/api';
 import { setupAndroidNotificationChannels, triggerLocalOfferNotification } from './src/services/notifications';
 import { syncBackgroundLocationTracking } from './src/services/locationTask';
 import { RiderRealtimeClient } from './src/services/realtimeClient';
+import { NitosiRiderLogo } from './src/components/NitosiRiderLogo';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { RegistrationScreen } from './src/screens/RegistrationScreen';
 import { VehicleVerificationScreen } from './src/screens/VehicleVerificationScreen';
@@ -28,6 +29,7 @@ type SubScreen = 'MAIN' | 'HISTORY' | 'PROFILE' | 'UPDATE_PHOTO';
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [authMode, setAuthMode] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [rider, setRider] = useState<RiderProfile | null>(null);
   const [documents, setDocuments] = useState<RiderDocument[]>([]);
   const [activeDelivery, setActiveDelivery] = useState<ActiveDelivery | null>(null);
@@ -42,6 +44,7 @@ export default function App() {
   const [gpsAvailable, setGpsAvailable] = useState(true);
   const [queuedActionCount, setQueuedActionCount] = useState(0);
   const realtimeRef = useRef<RiderRealtimeClient | null>(null);
+  const hasBootedRef = useRef(false);
 
   const checkLocationPermissions = useCallback(async () => {
     const fg = await Location.getForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
@@ -57,14 +60,17 @@ export default function App() {
     const token = await getStoredRiderToken();
     if (!token) {
       setRider(null);
+      setDocuments([]);
       setActiveDelivery(null);
       setPendingOffers([]);
       setBooting(false);
+      hasBootedRef.current = true;
       return;
     }
 
     try {
       const me = await riderApi.getMe();
+      setAuthNotice(null);
       setRider(me.rider);
       setDocuments(me.documents);
       setActiveDelivery(me.activeDelivery);
@@ -87,10 +93,21 @@ export default function App() {
       } else {
         await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
       }
-    } catch {
+    } catch (err) {
       await clearStoredRiderToken();
       setRider(null);
+      setDocuments([]);
+      setActiveDelivery(null);
+      setPendingOffers([]);
+      if (err instanceof ApiRequestError && err.status === 403) {
+        setAuthNotice(
+          'This Google account does not have a Nítòsí Rider profile. Apply as a rider below or sign in with your rider account.',
+        );
+      } else if (err instanceof ApiRequestError && err.status === 401 && hasBootedRef.current) {
+        setAuthNotice('Your rider session expired. Please sign in again.');
+      }
     } finally {
+      hasBootedRef.current = true;
       setBooting(false);
     }
   }, []);
@@ -179,19 +196,22 @@ export default function App() {
     await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
     realtimeRef.current?.disconnect();
     await riderApi.logout();
+    setAuthNotice(null);
     setRider(null);
+    setDocuments([]);
     setActiveDelivery(null);
     setPendingOffers([]);
     setSubScreen('MAIN');
+    setAuthMode('LOGIN');
   };
 
   if (booting) {
     return (
       <SafeAreaProvider>
         <SafeAreaView style={styles.center}>
-          <StatusBar style="dark" />
-          <ActivityIndicator size="large" color={NITOSI_COLORS.obsidian} />
-          <Text style={styles.bootText}>Connecting Nítòsí Rider...</Text>
+          <StatusBar style="dark" backgroundColor={NITOSI_COLORS.bone} />
+          <NitosiRiderLogo size="lg" />
+          <ActivityIndicator size="small" color={NITOSI_COLORS.terracottaDark} style={{ marginTop: 18 }} />
         </SafeAreaView>
       </SafeAreaProvider>
     );
@@ -200,17 +220,26 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <SafeAreaView style={styles.safeRoot}>
-        <StatusBar style="dark" />
+        <StatusBar style="dark" backgroundColor={NITOSI_COLORS.bone} />
         {!rider ? (
           authMode === 'LOGIN' ? (
             <AuthScreen
+              externalNotice={authNotice}
+              onClearExternalNotice={() => setAuthNotice(null)}
               onSignedIn={refreshWorkspace}
-              onNavigateRegister={() => setAuthMode('REGISTER')}
+              onNavigateRegister={() => {
+                setAuthNotice(null);
+                setSubScreen('MAIN');
+                setAuthMode('REGISTER');
+              }}
             />
           ) : (
             <RegistrationScreen
               onRegistered={refreshWorkspace}
-              onBackToLogin={() => setAuthMode('LOGIN')}
+              onBackToLogin={() => {
+                setSubScreen('MAIN');
+                setAuthMode('LOGIN');
+              }}
             />
           )
         ) : rider.verificationStatus === 'NOT_SUBMITTED' || subScreen === 'UPDATE_PHOTO' ? (
@@ -221,11 +250,13 @@ export default function App() {
               await refreshWorkspace();
               setSubScreen('MAIN');
             }}
+            onBack={subScreen === 'UPDATE_PHOTO' ? () => setSubScreen('MAIN') : undefined}
             onLogout={handleLogout}
           />
         ) : rider.verificationStatus !== 'APPROVED' ? (
           <VerificationStateScreen
             rider={rider}
+            documents={documents}
             onRefresh={refreshWorkspace}
             onResubmit={() => setSubScreen('UPDATE_PHOTO')}
             onLogout={handleLogout}
@@ -301,7 +332,5 @@ const styles = StyleSheet.create({
     backgroundColor: NITOSI_COLORS.bone,
     justifyContent: 'center',
     alignItems: 'center',
-    gap: 12,
   },
-  bootText: { fontSize: 14, fontWeight: '600', color: NITOSI_COLORS.charcoal },
 });

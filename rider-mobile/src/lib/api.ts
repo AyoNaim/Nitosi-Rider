@@ -173,17 +173,29 @@ export const riderApi = {
     email: string;
     phone: string;
     password: string;
-    residentialAddress: string;
-    operatingArea: string;
-    plateNumber: string;
-    vehicleModel: string;
-    emergencyContactName: string;
-    emergencyContactPhone: string;
+    residentialAddress?: string;
+    operatingArea?: string;
+    plateNumber?: string;
+    vehicleModel?: string;
+    emergencyContactName?: string;
+    emergencyContactPhone?: string;
   }) {
     const res = await riderFetch<{ token: string; rider: RiderProfile }>('/api/rider/register', {
       method: 'POST',
       skipAuth: true,
-      body: JSON.stringify({ ...input, vehicleType: 'MOTORCYCLE' }),
+      body: JSON.stringify({
+        fullName: input.fullName.trim(),
+        email: input.email.trim(),
+        phone: input.phone.trim(),
+        password: input.password,
+        operatingArea: input.operatingArea?.trim() || 'Oke-Fia',
+        vehicleType: 'MOTORCYCLE',
+        vehicleModel: input.vehicleModel?.trim() || 'Motorcycle',
+        ...(input.residentialAddress?.trim() ? { residentialAddress: input.residentialAddress.trim() } : {}),
+        ...(input.plateNumber?.trim() ? { plateNumber: input.plateNumber.trim() } : {}),
+        ...(input.emergencyContactName?.trim() ? { emergencyContactName: input.emergencyContactName.trim() } : {}),
+        ...(input.emergencyContactPhone?.trim() ? { emergencyContactPhone: input.emergencyContactPhone.trim() } : {}),
+      }),
     });
     await setStoredRiderToken(res.token);
     return res;
@@ -206,25 +218,91 @@ export const riderApi = {
     });
   },
 
-  async uploadVehiclePhotoFromUri(uri: string, mimeType: 'image/jpeg' | 'image/png' | 'image/webp', filename: string) {
+  async uploadVehiclePhotoFromUri(
+    uri: string,
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
+    filename: string,
+    onProgress?: (fraction: number) => void,
+  ) {
     const token = await getStoredRiderToken();
     const fileRes = await fetch(uri);
     const blob = await fileRes.blob();
-    const res = await fetch(`${API_BASE_URL}/api/rider/verification/vehicle-photo`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': mimeType,
-        'X-Filename': encodeURIComponent(filename),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: blob,
-    });
-    const payload = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const parsedErr = extractMobileApiError(payload, 'UPLOAD_FAILED', 'Upload failed');
-      throw new ApiRequestError(res.status, parsedErr.code, parsedErr.message);
+    if (!blob || blob.size === 0) {
+      throw new ApiRequestError(400, 'EMPTY_FILE', 'Selected image file is empty. Choose another photo.');
     }
-    return payload as { document: RiderDocument; reapprovalTriggered: boolean };
+    if (blob.size > 5 * 1024 * 1024) {
+      throw new ApiRequestError(
+        413,
+        'FILE_TOO_LARGE',
+        'Image exceeds the 5 MB limit. Choose a smaller photo or retake with standard resolution.',
+      );
+    }
+
+    onProgress?.(0.15);
+
+    const payload = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${API_BASE_URL}/api/rider/verification/vehicle-photo`);
+      xhr.timeout = 25_000;
+      xhr.setRequestHeader('Content-Type', mimeType);
+      xhr.setRequestHeader('X-Filename', encodeURIComponent(filename));
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          onProgress?.(Math.min(0.95, Math.max(0.2, evt.loaded / evt.total)));
+        }
+      };
+
+      xhr.onload = () => {
+        onProgress?.(1);
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = xhr.responseText ? (JSON.parse(xhr.responseText) as Record<string, unknown>) : {};
+        } catch {
+          parsed = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed);
+        } else {
+          const parsedErr = extractMobileApiError(parsed, 'UPLOAD_FAILED', 'Upload failed');
+          reject(new ApiRequestError(xhr.status || 500, parsedErr.code, parsedErr.message));
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new ApiRequestError(0, 'NETWORK_ERROR', 'Network error while uploading motorcycle photo. Check your connection and retry.'));
+      };
+      xhr.ontimeout = () => {
+        reject(new ApiRequestError(408, 'UPLOAD_TIMEOUT', 'Upload timed out. Check your connection and try again.'));
+      };
+
+      xhr.send(blob);
+    });
+
+    return payload as unknown as { document: RiderDocument; reapprovalTriggered: boolean };
+  },
+
+  async fetchAuthorizedPhotoDataUri(docId: string): Promise<string | null> {
+    const token = await getStoredRiderToken();
+    if (!token || !docId) return null;
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/rider/verification-photos/${encodeURIComponent(docId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    } catch {
+      return null;
+    }
   },
 
   submitVerification() {
