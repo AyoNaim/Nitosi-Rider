@@ -10,7 +10,7 @@ interface NitosiRiderMarkProps {
 
 /**
  * Vector emblem derived directly from Nítòsí's original brand mark (`public/favicon.svg`)
- * and `rider-mobile/assets/nitosi-rider-icon.svg``.
+ * and `rider-mobile/assets/nitosi-rider-icon.svg`.
  */
 export function NitosiRiderMark({ size = 44, variant = 'dark' }: NitosiRiderMarkProps) {
   const frameFill = variant === 'light' ? NITOSI_COLORS.boneElevated : NITOSI_COLORS.obsidian;
