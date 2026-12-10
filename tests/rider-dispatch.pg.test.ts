@@ -991,5 +991,53 @@ describe('Nítòsí Rider Dispatch, Geospatial Routing & Emergency SOS Integrati
     expect(nowOnline.status).toBe(200);
     expect(nowOnline.data.rider.availabilityStatus).toBe('ONLINE');
   });
+
+  it('10. Expands dispatch search radius via DISPATCH_MAX_RADIUS_KM (e.g. 100km for out-of-city testing) and keeps 10km default when unset', async () => {
+    const db = getDb();
+    await db.execute("UPDATE rider_profiles SET availability_status = 'OFFLINE', operational_state = 'OFFLINE'");
+
+    const tunde = await login('rider.tunde@nitosi.ng', 'NitosiRider2026!');
+    // Put Tunde ~84km southwest of Osogbo (Ibadan coordinates: 7.3775, 3.9470)
+    const farOnline = await api('/api/rider/availability/online', {
+      method: 'POST',
+      token: tunde.token,
+      body: { locationPermissionGranted: true, latitude: 7.3775, longitude: 3.947, accuracyMeters: 12 },
+    });
+    expect(farOnline.status).toBe(200);
+
+    const merchantRow = await db.queryOne<{ id: string }>(
+      "SELECT id FROM businesses WHERE slug = 'oluyole-care-pharmacy-oke-fia' LIMIT 1",
+    );
+    const custRow = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE email = 'ada.customer@nitosi.ng'");
+    const orderId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO orders (
+         id, order_number, order_category, customer_id, business_id, fulfilment_method,
+         delivery_area, delivery_address, delivery_instructions,
+         requires_pharmacist_confirmation, requires_prescription_validation, prescription_verified,
+         subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
+         status, payment_status, payment_provider, payment_reference, created_at, updated_at
+       ) VALUES ($1, 'ORD-RADIUS-100KM', 'RESTAURANT', $2, $3, 'DELIVERY', 'Oke-Fia', '10 Gbongan Rd', 'Call on arrival', FALSE, FALSE, FALSE, 500000, 75000, 12500, 587500, 'READY_FOR_DISPATCH', 'PAID', 'FLUTTERWAVE', 'FLW-RADIUS-01', $4, $4)`,
+      [orderId, custRow!.id, merchantRow!.id, nowIso],
+    );
+
+    const prevRadiusEnv = process.env.DISPATCH_MAX_RADIUS_KM;
+    try {
+      delete process.env.DISPATCH_MAX_RADIUS_KM;
+      const defaultCycle = await dispatchOrderWave(orderId);
+      expect(defaultCycle.status).toBe('ESCALATED_TO_OPS');
+      expect(defaultCycle.currentRadiusMeters).toBe(10_000);
+
+      process.env.DISPATCH_MAX_RADIUS_KM = '100';
+      const expandedCycle = await dispatchOrderWave(orderId, { forceWave: 1 });
+      expect(expandedCycle.status).toBe('SEARCHING');
+      expect(expandedCycle.currentRadiusMeters).toBe(100_000);
+      expect(expandedCycle.candidatesSnapshot.some((c) => c.riderName === 'Tunde Adeyemi' && c.eligible)).toBe(true);
+    } finally {
+      if (prevRadiusEnv !== undefined) process.env.DISPATCH_MAX_RADIUS_KM = prevRadiusEnv;
+      else delete process.env.DISPATCH_MAX_RADIUS_KM;
+    }
+  });
 });
 

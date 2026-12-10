@@ -45,6 +45,42 @@ export const DEFAULT_DISPATCH_CONFIG: DispatchConfig = {
   },
 };
 
+export function getConfiguredDispatchConfig(base: DispatchConfig = DEFAULT_DISPATCH_CONFIG): DispatchConfig {
+  const rawKm = process.env.DISPATCH_MAX_RADIUS_KM?.trim();
+  if (!rawKm) return base;
+
+  const parsedKm = Number(rawKm);
+  if (!Number.isFinite(parsedKm) || parsedKm <= 0) {
+    return base;
+  }
+
+  const clampedKm = Math.min(500, Math.max(1, parsedKm));
+  const maxMeters = Math.round(clampedKm * 1000);
+
+  if (maxMeters <= base.waveRadiiMeters[3]) {
+    return {
+      ...base,
+      waveRadiiMeters: [
+        Math.min(base.waveRadiiMeters[0], maxMeters),
+        Math.min(base.waveRadiiMeters[1], maxMeters),
+        Math.min(base.waveRadiiMeters[2], maxMeters),
+        maxMeters,
+      ],
+    };
+  }
+
+  const wave3Meters = Math.max(base.waveRadiiMeters[2], Math.round(maxMeters * 0.4));
+  return {
+    ...base,
+    waveRadiiMeters: [
+      base.waveRadiiMeters[0],
+      base.waveRadiiMeters[2],
+      Math.min(maxMeters, wave3Meters),
+      maxMeters,
+    ],
+  };
+}
+
 function computeRiderEarningsKobo(deliveryFeeKobo: number, isEmergencyRescue: boolean): number {
   const base = Math.max(50000, Math.round((deliveryFeeKobo || 75000) * 0.8));
   return isEmergencyRescue ? base + 25000 : base;
@@ -351,7 +387,7 @@ export async function dispatchOrderWave(
     config?: DispatchConfig;
   } = {},
 ): Promise<DispatchCycleRecord> {
-  const cfg = options.config ?? DEFAULT_DISPATCH_CONFIG;
+  const cfg = options.config ?? getConfiguredDispatchConfig();
   const db = getDb();
   const order = await loadEligibleOrderForDispatch(db, orderId, {
     isEmergencyRescue: options.isEmergencyRescue,
@@ -541,7 +577,7 @@ export async function dispatchOrderWave(
       orderId,
       orderNumber: order.order_number,
       businessName: order.business_name,
-      reason: 'No eligible online riders within 10km; manual or retry dispatch needed.',
+      reason: `No eligible online riders within ${Math.round(chosenRadius / 1000)}km; manual or retry dispatch needed.`,
     });
   } else {
     const nextStatus = options.isEmergencyRescue ? 'EMERGENCY_RESCUE' : 'SEARCHING';
