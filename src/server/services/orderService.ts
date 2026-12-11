@@ -13,7 +13,7 @@ import type {
   PaymentStatus,
 } from '../../shared/types';
 import { calculateOrderTotalsKobo, canTransitionOrder } from '../../shared/stateMachines';
-import { ConflictError, ForbiddenError, NotFoundError } from '../middleware/errorHandler';
+import { ConflictError, extractPgErrorDetails, ForbiddenError, NotFoundError } from '../middleware/errorHandler';
 import { createNotificationSafe } from './jobScheduler';
 import { dispatchOrderWave } from './dispatchService';
 import { trackAnalyticsEvent } from './analyticsService';
@@ -689,11 +689,16 @@ export async function transitionMerchantOrderStatus(
     try {
       await dispatchOrderWave(orderId);
     } catch (err) {
+      const pg = extractPgErrorDetails(err);
       emitStructuredLog('warn', 'order_ready_dispatch_deferred', {
         tag: '[DISPATCH]',
         message: `[DISPATCH] Automatic dispatch deferred or skipped`,
         orderId,
         orderNumber,
+        ...(pg.code ? { dbCode: pg.code } : {}),
+        ...(pg.constraint ? { constraint: pg.constraint } : {}),
+        ...(pg.table ? { table: pg.table } : {}),
+        ...(pg.column ? { column: pg.column } : {}),
         reason: err instanceof Error ? err.message : String(err),
       });
     }

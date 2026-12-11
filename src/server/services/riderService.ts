@@ -751,7 +751,14 @@ export async function dispatchWaitingEscalatedOrdersForRider(
      FROM dispatch_cycles dc
      JOIN orders o ON o.id = dc.order_id
      LEFT JOIN delivery_requests dr ON dr.order_id = o.id
-     WHERE dc.status = 'ESCALATED_TO_OPS'
+     WHERE (
+         dc.status = 'ESCALATED_TO_OPS'
+         OR (
+           dc.status IN ('SEARCHING', 'EMERGENCY_RESCUE')
+           AND dc.next_wave_at IS NULL
+           AND dc.updated_at <= NOW() - INTERVAL '30 seconds'
+         )
+       )
        AND o.fulfilment_method = 'DELIVERY'
        AND o.payment_status = 'PAID'
        AND o.status IN ('READY', 'READY_FOR_DISPATCH')
@@ -769,17 +776,32 @@ export async function dispatchWaitingEscalatedOrdersForRider(
 
   const dispatchedOrderIds: string[] = [];
   if (waitingOrders.rows.length > 0) {
-    const { dispatchOrderWave } = await import('./dispatchService');
+    const { dispatchOrderWaveDetailed } = await import('./dispatchService');
     for (const row of waitingOrders.rows) {
       try {
-        await dispatchOrderWave(row.order_id, { dispatchSource: 'RECOVERY_RETRY' });
-        dispatchedOrderIds.push(row.order_id);
+        const result = await dispatchOrderWaveDetailed(row.order_id, { dispatchSource: 'RECOVERY_RETRY' });
+        if (result.dispatched && result.offersCreatedCount > 0) {
+          dispatchedOrderIds.push(row.order_id);
+          emitStructuredLog('info', 'rider_waiting_order_dispatch_completed', {
+            tag: '[DISPATCH]',
+            message: `[DISPATCH] Waiting order recovery dispatched ${result.offersCreatedCount} offer(s)`,
+            triggerReason,
+            riderId,
+            orderId: row.order_id,
+            offersCreatedCount: result.offersCreatedCount,
+          });
+        }
       } catch (err) {
+        const pg = extractPgErrorDetails(err);
         emitStructuredLog('warn', 'rider_waiting_order_dispatch_skipped', {
           tag: '[DISPATCH]',
           triggerReason,
           riderId,
           orderId: row.order_id,
+          ...(pg.code ? { dbCode: pg.code } : {}),
+          ...(pg.constraint ? { constraint: pg.constraint } : {}),
+          ...(pg.table ? { table: pg.table } : {}),
+          ...(pg.column ? { column: pg.column } : {}),
           reason: err instanceof Error ? err.message : String(err),
         });
       }

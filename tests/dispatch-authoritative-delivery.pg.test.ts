@@ -5,6 +5,7 @@ import { createApiApp } from '../src/server/app';
 import { closeDb, getDb, setTestDb } from '../src/server/db/client';
 import { createLocalDevPgExecutor } from '../src/server/db/localDevPg';
 import { runMigrations } from '../src/server/db/migrations';
+import { resetDispatchConstraintsCacheForTest } from '../src/server/db/reconcileDispatchConstraints';
 import { seedInitialData } from '../src/server/db/seed';
 import { dispatchOrderWaveDetailed, processExpiredDispatchOffers } from '../src/server/services/dispatchService';
 import type { DeliveryOfferRecord, DispatchExecutionResult } from '../src/shared/types';
@@ -788,5 +789,212 @@ describe('Authoritative Dispatch Delivery, Manual Admin Dispatch & 18 Regression
       body: { category: 'RESTAURANT', deliveryArea: 'Dada Estate', targetPool: 'LIVE' },
     });
     expect(simBlocked.status).toBe(403);
+  });
+
+  it('Production bug regression: recovers from drifted legacy delivery_offers.assignment_id NOT NULL for both manual admin dispatch & GPS recovery, then accepts delivery', async () => {
+    process.env.DISPATCH_OUT_OF_TOWN_TESTING = 'true';
+    process.env.DISPATCH_MAX_RADIUS_KM = '20000';
+    resetDispatchConstraintsCacheForTest();
+
+    const db = getDb();
+    // Simulate drifted production delivery_offers table with legacy `assignment_id TEXT NOT NULL`
+    await db.exec('ALTER TABLE delivery_offers ADD COLUMN IF NOT EXISTS assignment_id TEXT');
+    await db.exec('ALTER TABLE delivery_offers ALTER COLUMN assignment_id SET NOT NULL');
+
+    try {
+      const ayo = await registerRider(adminToken, {
+        email: 'ayo.recovery@nitosi.ng',
+        fullName: 'Ayo Recovery',
+        phone: '+234 803 888 1001',
+        plate: 'OSG-REC-1',
+      });
+
+      const goOnline = await api('/api/rider/availability/online', {
+        method: 'POST',
+        token: ayo.token,
+        body: { locationPermissionGranted: true, ...AKURE_GPS },
+      });
+      expect(goOnline.status).toBe(200);
+
+      // 1. Auto-dispatch when order becomes READY while assignment_id was initially NOT NULL -> self-heals & persists PENDING offer
+      const { orderId: ordAuto } = await createPaidReadyOrder(customerToken, merchantToken, businessId, menuItemId);
+      const autoOffers = await db.query<{ id: string; rider_id: string; status: string }>(
+        "SELECT id, rider_id, status FROM delivery_offers WHERE order_id = $1 AND status = 'PENDING'",
+        [ordAuto],
+      );
+      expect(autoOffers.rows).toHaveLength(1);
+      expect(autoOffers.rows[0].rider_id).toBe(ayo.riderId);
+
+      // Verify rider declines auto offer so order escalates, then verify gps_recovery also recovers & dispatches cleanly
+      await api(`/api/rider/offers/${autoOffers.rows[0].id}/decline`, {
+        method: 'POST',
+        token: ayo.token,
+        body: { reason: 'Testing GPS recovery flow next' },
+      }).then((r) => expect(r.status).toBe(200));
+
+      const escalatedCycle = await db.queryOne<{ status: string }>(
+        'SELECT status FROM dispatch_cycles WHERE order_id = $1',
+        [ordAuto],
+      );
+      expect(escalatedCycle?.status).toBe('ESCALATED_TO_OPS');
+
+      // Re-introduce NOT NULL drift + make previous GPS appear stale so GPS update triggers gps_recovery
+      resetDispatchConstraintsCacheForTest();
+      await db.execute("UPDATE delivery_offers SET assignment_id = COALESCE(assignment_id, 'legacy-' || id)");
+      await db.exec('ALTER TABLE delivery_offers ALTER COLUMN assignment_id SET NOT NULL');
+      await db.execute(
+        "UPDATE rider_latest_location SET received_at = NOW() - INTERVAL '10 minutes' WHERE rider_id = $1",
+        [ayo.riderId],
+      );
+
+      // Register second eligible rider or allow gps_recovery on another escalated order (since ayo declined ordAuto, create ordGps escalated while ayo was temporarily offline)
+      await api('/api/rider/availability/offline', { method: 'POST', token: ayo.token }).then((r) =>
+        expect(r.status).toBe(200),
+      );
+      const { orderId: ordGps } = await createPaidReadyOrder(customerToken, merchantToken, businessId, menuItemId);
+      const gpsCycle = await db.queryOne<{ status: string }>(
+        'SELECT status FROM dispatch_cycles WHERE order_id = $1',
+        [ordGps],
+      );
+      expect(gpsCycle?.status).toBe('ESCALATED_TO_OPS');
+
+      // Mark rider online with stale location, then send fresh GPS to trigger gps_recovery while assignment_id is NOT NULL
+      await db.execute(
+        "UPDATE rider_profiles SET availability_status = 'ONLINE', operational_state = 'ONLINE_AVAILABLE' WHERE id = $1",
+        [ayo.riderId],
+      );
+      await db.execute(
+        "UPDATE rider_latest_location SET received_at = NOW() - INTERVAL '10 minutes' WHERE rider_id = $1",
+        [ayo.riderId],
+      );
+      const gpsRes = await api<{ accepted: boolean }>('/api/rider/location', {
+        method: 'POST',
+        token: ayo.token,
+        body: { latitude: AKURE_GPS.latitude + 0.0005, longitude: AKURE_GPS.longitude, accuracyMeters: 5 },
+      });
+      expect(gpsRes.status).toBe(200);
+      expect(gpsRes.data.accepted).toBe(true);
+
+      const gpsOffers = await db.query<{ id: string; dispatch_source: string; status: string }>(
+        "SELECT id, dispatch_source, status FROM delivery_offers WHERE order_id = $1 AND status = 'PENDING'",
+        [ordGps],
+      );
+      expect(gpsOffers.rows).toHaveLength(1);
+      expect(gpsOffers.rows[0].dispatch_source).toBe('RECOVERY_RETRY');
+      await db.execute("UPDATE delivery_offers SET status = 'CANCELLED' WHERE id = $1", [gpsOffers.rows[0].id]);
+
+      // 2. Re-introduce NOT NULL drift to verify manual admin dispatch ALSO recovers cleanly on demand
+      resetDispatchConstraintsCacheForTest();
+      await db.execute("UPDATE delivery_offers SET assignment_id = COALESCE(assignment_id, 'legacy-' || id)");
+      await db.exec('ALTER TABLE delivery_offers ALTER COLUMN assignment_id SET NOT NULL');
+
+      const { orderId: ordManual } = await createPaidReadyOrder(customerToken, merchantToken, businessId, menuItemId);
+      await db.execute('DELETE FROM delivery_offers WHERE order_id = $1', [ordManual]);
+      await db.execute("UPDATE rider_profiles SET operational_state = 'ONLINE_AVAILABLE' WHERE id = $1", [ayo.riderId]);
+
+      const manualRes = await api<DispatchExecutionResult>(
+        `/api/admin/dispatch/orders/${ordManual}/dispatch-rider`,
+        { method: 'POST', token: adminToken, body: { riderId: ayo.riderId } },
+      );
+      expect(manualRes.status).toBe(201);
+      expect(manualRes.data.dispatched).toBe(true);
+      expect(manualRes.data.offersCreatedCount).toBe(1);
+      const manualOfferId = manualRes.data.offersCreated[0].id;
+
+      // 3. Rider accepts manual offer -> delivery_requests row created atomically
+      const acceptRes = await api<{ deliveryId: string }>(`/api/rider/offers/${manualOfferId}/accept`, {
+        method: 'POST',
+        token: ayo.token,
+      });
+      expect(acceptRes.status).toBe(200);
+      const deliveryRow = await db.queryOne<{ id: string; rider_id: string; status: string }>(
+        'SELECT id, rider_id, status FROM delivery_requests WHERE order_id = $1',
+        [ordManual],
+      );
+      expect(deliveryRow).toEqual({
+        id: acceptRes.data.deliveryId,
+        rider_id: ayo.riderId,
+        status: 'ASSIGNED',
+      });
+    } finally {
+      await db.exec('ALTER TABLE delivery_offers DROP COLUMN IF EXISTS assignment_id').catch(() => {});
+      resetDispatchConstraintsCacheForTest();
+    }
+  });
+
+  it('Atomicity & Diagnostics: non-recoverable delivery_offers failure rolls back dispatch_cycles, returns DATABASE_CONSTRAINT_ERROR, and emits no realtime broadcast', async () => {
+    process.env.DISPATCH_OUT_OF_TOWN_TESTING = 'true';
+    process.env.DISPATCH_MAX_RADIUS_KM = '20000';
+    process.env.SUPABASE_URL = 'https://mock-supabase.local';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-key';
+
+    const db = getDb();
+    const rider = await registerRider(adminToken, {
+      email: 'rollback.rider@nitosi.ng',
+      fullName: 'Rollback Rider',
+      phone: '+234 803 999 1001',
+      plate: 'OSG-RBK-1',
+    });
+    await api('/api/rider/availability/online', {
+      method: 'POST',
+      token: rider.token,
+      body: { locationPermissionGranted: true, ...AKURE_GPS },
+    });
+
+    const { orderId } = await createPaidReadyOrder(customerToken, merchantToken, businessId, menuItemId);
+    await db.execute('DELETE FROM delivery_offers WHERE order_id = $1', [orderId]);
+    await db.execute('DELETE FROM dispatch_audit_events WHERE order_id = $1', [orderId]);
+    await db.execute('DELETE FROM dispatch_cycles WHERE order_id = $1', [orderId]);
+    await db.execute("UPDATE rider_profiles SET operational_state = 'ONLINE_AVAILABLE' WHERE id = $1", [rider.riderId]);
+
+    const broadcasts: Array<{ event: string }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/realtime/v1/api/broadcast')) {
+        const parsed = JSON.parse(String(init?.body || '{}')) as { messages: Array<{ event: string }> };
+        broadcasts.push(...parsed.messages);
+        return new Response(JSON.stringify({ ok: true }), { status: 202 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    // Install a non-recoverable trigger (PG 23502 on canonical column `order_id`) to test clean rollback
+    await db.exec(`
+      CREATE OR REPLACE FUNCTION test_fail_offer_insert() RETURNS TRIGGER AS $$
+      BEGIN
+        RAISE EXCEPTION 'null value in column "order_id" of relation "delivery_offers" violates not-null constraint'
+          USING ERRCODE = '23502', TABLE = 'delivery_offers', COLUMN = 'order_id';
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER trg_test_fail_offer_insert
+        BEFORE INSERT ON delivery_offers
+        FOR EACH ROW EXECUTE FUNCTION test_fail_offer_insert();
+    `);
+
+    try {
+      // Auto dispatch fails cleanly without leaving an orphaned dispatch_cycles row
+      await expect(dispatchOrderWaveDetailed(orderId)).rejects.toThrow();
+      const orphanedCycle = await db.queryOne('SELECT id FROM dispatch_cycles WHERE order_id = $1', [orderId]);
+      expect(orphanedCycle).toBeUndefined();
+      expect(broadcasts).toHaveLength(0);
+
+      // Manual dispatch returns structured 400 DATABASE_CONSTRAINT_ERROR and leaves zero partial rows
+      const manualFail = await api<{
+        error: { code: string; details?: { dbCode?: string; table?: string; column?: string } };
+      }>(`/api/admin/dispatch/orders/${orderId}/dispatch-rider`, {
+        method: 'POST',
+        token: adminToken,
+        body: { riderId: rider.riderId },
+      });
+      expect(manualFail.status).toBe(400);
+      expect(manualFail.data.error.code).toBe('DATABASE_CONSTRAINT_ERROR');
+      expect(manualFail.data.error.details?.dbCode).toBe('23502');
+      expect(broadcasts).toHaveLength(0);
+      expect(await db.queryOne('SELECT id FROM delivery_offers WHERE order_id = $1', [orderId])).toBeUndefined();
+      expect(await db.queryOne('SELECT id FROM dispatch_cycles WHERE order_id = $1', [orderId])).toBeUndefined();
+    } finally {
+      await db.exec('DROP TRIGGER IF EXISTS trg_test_fail_offer_insert ON delivery_offers');
+      await db.exec('DROP FUNCTION IF EXISTS test_fail_offer_insert()');
+    }
   });
 });

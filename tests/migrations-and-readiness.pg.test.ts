@@ -440,6 +440,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
+        '009_reconcile_delivery_offers_legacy_columns',
       ]);
 
       // Confirm pre-existing rows survived intact with backfilled created_at / received_at defaults
@@ -589,6 +590,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
+        '009_reconcile_delivery_offers_legacy_columns',
       ]);
       expect(readinessBefore.missingSchemaObjects).toEqual([
         'users.is_demo',
@@ -615,6 +617,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
+        '009_reconcile_delivery_offers_legacy_columns',
       ]);
 
       const readinessAfter = await verifyDatabaseSchemaReady(executor);
@@ -777,6 +780,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
+        '009_reconcile_delivery_offers_legacy_columns',
       ]);
       expect(readinessBefore.missingSchemaObjects).toContain('rider_verification_documents.created_at');
 
@@ -785,6 +789,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
+        '009_reconcile_delivery_offers_legacy_columns',
       ]);
 
       const doc = await executor.queryOne<{ id: string; created_at: string }>(
@@ -796,6 +801,85 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
       const readinessAfter = await verifyDatabaseSchemaReady(executor);
       expect(readinessAfter.ready).toBe(true);
       expect(readinessAfter.missingSchemaObjects).toEqual([]);
+    } finally {
+      await pglite.close();
+    }
+  });
+
+  it('Test B4 — Migration 009 relaxes legacy delivery_offers.assignment_id NOT NULL without losing existing rows/FKs and recovers stranded dispatch_cycles', async () => {
+    const { pglite, executor } = await createFreshPg();
+    try {
+      await runMigrations(executor);
+
+      // Simulate drifted production DB where 001..008 applied, but pre-003 delivery_offers retained assignment_id NOT NULL + FK
+      await pglite.exec(`
+        DELETE FROM schema_migrations WHERE id = '009_reconcile_delivery_offers_legacy_columns';
+        CREATE TABLE IF NOT EXISTS legacy_assignments (
+          id TEXT PRIMARY KEY
+        );
+        INSERT INTO legacy_assignments (id) VALUES ('asgn-legacy-1');
+        ALTER TABLE delivery_offers ADD COLUMN assignment_id TEXT REFERENCES legacy_assignments(id);
+        INSERT INTO users (id, email, full_name, phone, role) VALUES
+          ('usr-b4-cust', 'b4cust@nitosi.ng', 'B4 Cust', '+2348010001111', 'CUSTOMER'),
+          ('usr-b4-rid', 'b4rid@nitosi.ng', 'B4 Rider', '+2348010002222', 'RIDER');
+        INSERT INTO organisations (id, name, slug) VALUES ('org-b4', 'B4 Org', 'b4-org');
+        INSERT INTO businesses (
+          id, organisation_id, slug, name, type, category_label, tagline, description,
+          area, address, latitude, longitude, phone, email, hero_image_url
+        ) VALUES (
+          'biz-b4', 'org-b4', 'b4-biz', 'B4 Biz', 'RESTAURANT', 'Food', 'Tag', 'Desc',
+          'Oke-Fia', '1 Main St', 7.7725, 4.552, '+2348010003333', 'b4@nitosi.ng', '/hero.jpg'
+        );
+        INSERT INTO orders (
+          id, order_number, customer_id, business_id, fulfilment_method,
+          delivery_area, delivery_address, subtotal_kobo, delivery_fee_kobo, service_fee_kobo,
+          total_kobo, status, payment_status, payment_provider, payment_reference
+        ) VALUES
+          ('ord-b4-1', 'ORD-B4-1', 'usr-b4-cust', 'biz-b4', 'DELIVERY', 'Oke-Fia', '2 Main St', 100000, 70000, 2500, 172500, 'READY', 'PAID', 'PAYSTACK', 'PSK-B4-1'),
+          ('ord-b4-2', 'ORD-B4-2', 'usr-b4-cust', 'biz-b4', 'DELIVERY', 'Oke-Fia', '3 Main St', 100000, 70000, 2500, 172500, 'READY', 'PAID', 'PAYSTACK', 'PSK-B4-2');
+        INSERT INTO rider_profiles (id, user_id, full_name, phone, verification_status, availability_status)
+          VALUES ('rider-b4-1', 'usr-b4-rid', 'B4 Rider', '+2348010002222', 'APPROVED', 'ONLINE');
+        INSERT INTO dispatch_cycles (id, order_id, status, next_wave_at) VALUES
+          ('cyc-b4-1', 'ord-b4-1', 'ASSIGNED', NULL),
+          ('cyc-b4-stranded', 'ord-b4-2', 'SEARCHING', NULL);
+        INSERT INTO delivery_offers (
+          id, dispatch_cycle_id, order_id, rider_id, dispatch_wave, status,
+          estimated_pickup_seconds, estimated_pickup_distance_meters, assignment_id, expires_at
+        ) VALUES (
+          'off-b4-legacy', 'cyc-b4-1', 'ord-b4-1', 'rider-b4-1', 1, 'ACCEPTED',
+          120, 500, 'asgn-legacy-1', NOW() + INTERVAL '5 minutes'
+        );
+        ALTER TABLE delivery_offers ALTER COLUMN assignment_id SET NOT NULL;
+      `);
+
+      const res = await runMigrations(executor);
+      expect(res.applied).toEqual(['009_reconcile_delivery_offers_legacy_columns']);
+
+      // Existing legacy row & assignment_id value must survive intact
+      const legacyOffer = await executor.queryOne<{ id: string; assignment_id: string | null }>(
+        "SELECT id, assignment_id FROM delivery_offers WHERE id = 'off-b4-legacy'",
+      );
+      expect(legacyOffer).toEqual({ id: 'off-b4-legacy', assignment_id: 'asgn-legacy-1' });
+
+      // Canonical insert omitting assignment_id now succeeds cleanly
+      const canonicalInsert = await executor.execute(
+        `INSERT INTO delivery_offers (
+           id, dispatch_cycle_id, order_id, rider_id, dispatch_wave, dispatch_source, status,
+           estimated_pickup_seconds, estimated_pickup_distance_meters, estimated_earnings_kobo,
+           is_emergency_rescue, ranking_summary, idempotency_key, expires_at
+         ) VALUES (
+           'off-b4-new', 'cyc-b4-stranded', 'ord-b4-2', 'rider-b4-1', 1, 'AUTO_WAVE', 'PENDING',
+           180, 750, 60000, FALSE, 'Wave 1', 'idem-b4-new', NOW() + INTERVAL '5 minutes'
+         )`,
+      );
+      expect(canonicalInsert.rowCount).toBe(1);
+
+      // Stranded SEARCHING cycle with next_wave_at IS NULL and 0 pending offers was recovered to ESCALATED_TO_OPS
+      const recoveredCycle = await executor.queryOne<{ status: string; next_wave_at: string | null }>(
+        "SELECT status, next_wave_at FROM dispatch_cycles WHERE id = 'cyc-b4-stranded'",
+      );
+      expect(recoveredCycle?.status).toBe('ESCALATED_TO_OPS');
+      expect(recoveredCycle?.next_wave_at).toBeTruthy();
     } finally {
       await pglite.close();
     }
