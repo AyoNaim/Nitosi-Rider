@@ -24,6 +24,12 @@ import { ActiveDeliveryScreen } from './src/screens/ActiveDeliveryScreen';
 import { EmergencySosModal } from './src/screens/EmergencySosModal';
 import { HistoryEarningsScreen } from './src/screens/HistoryEarningsScreen';
 import { ProfileSettingsScreen } from './src/screens/ProfileSettingsScreen';
+import { RiderDevToolsModal } from './src/screens/RiderDevToolsModal';
+import {
+  logMobileDiagnostic,
+  recordMobileGpsTelemetry,
+  recordMobilePollOutcome,
+} from './src/lib/diagnostics';
 import type { ActiveDelivery, DeliveryOffer, RiderDocument, RiderProfile } from './src/types';
 
 type SubScreen = 'MAIN' | 'HISTORY' | 'PROFILE' | 'UPDATE_PHOTO';
@@ -39,6 +45,7 @@ export default function App() {
   const [subScreen, setSubScreen] = useState<SubScreen>('MAIN');
   const [activeOfferModal, setActiveOfferModal] = useState<DeliveryOffer | null>(null);
   const [sosOpen, setSosOpen] = useState(false);
+  const [devToolsOpen, setDevToolsOpen] = useState(false);
 
   const [networkConnected, setNetworkConnected] = useState(true);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
@@ -121,6 +128,19 @@ export default function App() {
       setActiveDelivery(me.activeDelivery);
       setPendingOffers(me.pendingOffers);
       setQueuedActionCount(await getOfflineQueueCount());
+      recordMobilePollOutcome(me.pendingOffers.length);
+
+      if (me.pendingOffers.length > 0) {
+        logMobileDiagnostic({
+          level: 'info',
+          category: 'FLOW',
+          event: 'mobile_offers_received_poll',
+          message: `/api/rider/me returned ${me.pendingOffers.length} pending offer(s)`,
+          route: '/api/rider/me',
+          statusCode: 200,
+          details: { offerIds: me.pendingOffers.map((o) => o.id), availability: me.rider.availabilityStatus },
+        });
+      }
 
       if (me.pendingOffers.length > 0 && !me.activeDelivery) {
         const currentIds = new Set(me.pendingOffers.map((o) => o.id));
@@ -199,10 +219,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const errorUtils = (globalThis as {
+      ErrorUtils?: {
+        getGlobalHandler?: () => (error: unknown, isFatal?: boolean) => void;
+        setGlobalHandler?: (handler: (error: unknown, isFatal?: boolean) => void) => void;
+      };
+    }).ErrorUtils;
+    const prevHandler = errorUtils?.getGlobalHandler?.();
+    if (errorUtils?.setGlobalHandler) {
+      errorUtils.setGlobalHandler((err, isFatal) => {
+        logMobileDiagnostic({
+          level: 'error',
+          category: 'ERROR',
+          event: isFatal ? 'uncaught_fatal_js_error' : 'uncaught_js_error',
+          message: err instanceof Error ? err.message : String(err),
+          details: { isFatal: Boolean(isFatal) },
+        });
+        prevHandler?.(err, isFatal);
+      });
+    }
+
     setupAndroidNotificationChannels().catch(() => {});
     checkLocationPermissions().catch(() => {});
     refreshWorkspace().catch(() => {});
     checkForOtaUpdate(true).catch(() => {});
+
+    return () => {
+      if (prevHandler && errorUtils?.setGlobalHandler) {
+        errorUtils.setGlobalHandler(prevHandler);
+      }
+    };
   }, [checkForOtaUpdate, checkLocationPermissions, refreshWorkspace]);
 
   // Network reconnection & offline queue flush
@@ -304,7 +350,15 @@ export default function App() {
         }
 
         if (!pos || (pos.coords.latitude === 0 && pos.coords.longitude === 0)) {
-          setGpsWarning('Waiting for a valid GPS fix — move near an open area and tap Refresh GPS.');
+          const msg = 'Waiting for a valid GPS fix — move near an open area and tap Refresh GPS.';
+          setGpsWarning(msg);
+          recordMobileGpsTelemetry({ error: msg });
+          logMobileDiagnostic({
+            level: 'warn',
+            category: 'GPS',
+            event: 'fg_gps_no_fix',
+            message: `${msg} (trigger: ${reason})`,
+          });
           return false;
         }
 
@@ -316,9 +370,16 @@ export default function App() {
         });
 
         if (acc > 150) {
-          setGpsWarning(
-            `GPS accuracy is weak (±${Math.round(acc)}m, max 150m). Move near a window or outdoors and tap Refresh GPS.`,
-          );
+          const msg = `GPS accuracy is weak (±${Math.round(acc)}m, max 150m). Move near a window or outdoors and tap Refresh GPS.`;
+          setGpsWarning(msg);
+          recordMobileGpsTelemetry({ error: msg });
+          logMobileDiagnostic({
+            level: 'warn',
+            category: 'GPS',
+            event: 'fg_gps_accuracy_rejected',
+            message: msg,
+            details: { reason, accuracyMeters: Math.round(acc) },
+          });
           return false;
         }
 
@@ -328,6 +389,16 @@ export default function App() {
         const effectiveRecordedAt = new Date(
           fixAgeMs >= -30_000 && fixAgeMs <= 60_000 ? pos.timestamp : nowMs,
         ).toISOString();
+
+        recordMobileGpsTelemetry({
+          fix: {
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracy: acc,
+            recordedAt: effectiveRecordedAt,
+            source: 'foreground',
+          },
+        });
 
         await riderApi.sendLocation({
           latitude: pos.coords.latitude,
@@ -339,15 +410,28 @@ export default function App() {
           activeDeliveryId: activeDeliveryRef.current?.deliveryId ?? null,
         });
 
+        const uploadedIso = new Date().toISOString();
         setGpsWarning(null);
-        setLastGpsSyncAt(new Date().toISOString());
+        setLastGpsSyncAt(uploadedIso);
+        recordMobileGpsTelemetry({ uploadedAt: uploadedIso, error: null });
+        if (reason === 'manual' || reason === 'mount') {
+          logMobileDiagnostic({
+            level: 'info',
+            category: 'GPS',
+            event: 'fg_gps_synced',
+            message: `Synced live GPS (${reason}, ±${Math.round(acc)}m)`,
+            details: { reason, latitude: pos.coords.latitude, longitude: pos.coords.longitude, accuracyMeters: Math.round(acc) },
+          });
+        }
         return true;
       } catch (err) {
         if (err instanceof ApiRequestError && err.status === 409) {
           refreshWorkspace().catch(() => {});
           return false;
         }
-        setGpsWarning(err instanceof Error ? err.message : 'Unable to sync GPS position with dispatch.');
+        const msg = err instanceof Error ? err.message : 'Unable to sync GPS position with dispatch.';
+        setGpsWarning(msg);
+        recordMobileGpsTelemetry({ error: msg });
         return false;
       } finally {
         gpsHeartbeatInFlightRef.current = false;
@@ -553,6 +637,7 @@ export default function App() {
                   onBack={() => setSubScreen('MAIN')}
                   onUpdated={refreshWorkspace}
                   onUpdatePhoto={() => setSubScreen('UPDATE_PHOTO')}
+                  onOpenDevTools={() => setDevToolsOpen(true)}
                   onLogout={handleLogout}
                 />
               ) : activeDelivery ? (
@@ -581,6 +666,7 @@ export default function App() {
                   }}
                   onOpenOffer={(offer) => setActiveOfferModal(offer)}
                   onOpenSos={() => setSosOpen(true)}
+                  onOpenDevTools={() => setDevToolsOpen(true)}
                   onOpenHistory={() => setSubScreen('HISTORY')}
                   onOpenProfile={() => setSubScreen('PROFILE')}
                 />
@@ -616,6 +702,24 @@ export default function App() {
                 deliveryId={activeDelivery?.deliveryId ?? null}
                 onClose={() => setSosOpen(false)}
                 onTriggered={refreshWorkspace}
+              />
+
+              <RiderDevToolsModal
+                visible={devToolsOpen}
+                onClose={() => setDevToolsOpen(false)}
+                rider={rider}
+                pendingOffers={pendingOffers}
+                networkConnected={networkConnected}
+                realtimeConnected={realtimeConnected}
+                permissionsReady={permissionsReady}
+                gpsAvailable={gpsAvailable}
+                gpsWarning={gpsWarning}
+                lastGpsSyncAt={lastGpsSyncAt}
+                syncedGpsCoords={syncedGpsCoords}
+                onRunSyncTest={async () => {
+                  await pushLiveGpsHeartbeat('manual');
+                  await refreshWorkspace();
+                }}
               />
             </SafeAreaView>
           )}

@@ -1,6 +1,7 @@
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { riderApi } from '../lib/api';
+import { logMobileDiagnostic, recordMobileGpsTelemetry } from '../lib/diagnostics';
 
 export const RIDER_BACKGROUND_LOCATION_TASK = 'NITOSI_RIDER_BACKGROUND_GPS_TASK';
 
@@ -23,7 +24,17 @@ function approxDistanceMeters(lat1: number, lng1: number, lat2: number, lng2: nu
 }
 
 TaskManager.defineTask(RIDER_BACKGROUND_LOCATION_TASK, async ({ data, error }) => {
-  if (error || !data || currentMode === 'OFFLINE') return;
+  if (error || !data || currentMode === 'OFFLINE') {
+    if (error) {
+      logMobileDiagnostic({
+        level: 'error',
+        category: 'GPS',
+        event: 'bg_gps_task_error',
+        message: `Background GPS task error: ${String(error)}`,
+      });
+    }
+    return;
+  }
   const { locations } = data as { locations?: Location.LocationObject[] };
   if (!locations || locations.length === 0) return;
 
@@ -32,7 +43,19 @@ TaskManager.defineTask(RIDER_BACKGROUND_LOCATION_TASK, async ({ data, error }) =
 
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
   if (latitude === 0 && longitude === 0) return;
-  if (accuracy !== null && accuracy > MAX_ACCEPTABLE_ACCURACY_METERS) return;
+  if (accuracy !== null && accuracy > MAX_ACCEPTABLE_ACCURACY_METERS) {
+    recordMobileGpsTelemetry({
+      error: `Background GPS weak (±${Math.round(accuracy)}m > 150m)`,
+    });
+    logMobileDiagnostic({
+      level: 'warn',
+      category: 'GPS',
+      event: 'bg_gps_accuracy_rejected',
+      message: `Skipped background GPS fix due to weak accuracy (±${Math.round(accuracy)}m)`,
+      details: { accuracyMeters: Math.round(accuracy), latitude, longitude },
+    });
+    return;
+  }
 
   const nowMs = Date.now();
   if (lastUploadedCoords) {
@@ -48,6 +71,17 @@ TaskManager.defineTask(RIDER_BACKGROUND_LOCATION_TASK, async ({ data, error }) =
   const fixAgeMs =
     typeof latest.timestamp === 'number' && Number.isFinite(latest.timestamp) ? nowMs - latest.timestamp : 0;
   const effectiveRecordedMs = fixAgeMs >= -30_000 && fixAgeMs <= 60_000 ? latest.timestamp! : nowMs;
+  const effectiveIso = new Date(effectiveRecordedMs).toISOString();
+
+  recordMobileGpsTelemetry({
+    fix: {
+      latitude,
+      longitude,
+      accuracy: accuracy ?? 15,
+      recordedAt: effectiveIso,
+      source: 'background',
+    },
+  });
 
   await riderApi
     .sendLocation({
@@ -56,9 +90,17 @@ TaskManager.defineTask(RIDER_BACKGROUND_LOCATION_TASK, async ({ data, error }) =
       accuracyMeters: accuracy ?? 15,
       headingDegrees: heading !== null && heading >= 0 ? heading : null,
       speedMps: speed !== null && speed >= 0 ? speed : null,
-      recordedAt: new Date(effectiveRecordedMs).toISOString(),
+      recordedAt: effectiveIso,
     })
-    .catch(() => {
+    .then(() => {
+      recordMobileGpsTelemetry({
+        uploadedAt: new Date().toISOString(),
+        error: null,
+      });
+    })
+    .catch((err) => {
+      const msg = err instanceof Error ? err.message : 'Background GPS upload failed';
+      recordMobileGpsTelemetry({ error: msg });
       // Network interruptions are handled cleanly on the next GPS interval
     });
 });

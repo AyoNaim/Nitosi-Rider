@@ -271,6 +271,51 @@ export interface RealtimeServerDiagnostics {
   missingClientTokenVars: string[];
 }
 
+export type TelemetrySource = 'SERVER_DISPATCH' | 'SERVER_HTTP' | 'REALTIME' | 'MOBILE_APP';
+export type TelemetryLevel = 'info' | 'warn' | 'error';
+
+export interface TelemetryLogRecord {
+  id: string;
+  source: TelemetrySource;
+  level: TelemetryLevel;
+  event: string;
+  message: string;
+  riderId: string | null;
+  riderName: string | null;
+  orderId: string | null;
+  route: string | null;
+  statusCode: number | null;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface FlowCheckStep {
+  key: string;
+  label: string;
+  status: 'PASS' | 'WARN' | 'FAIL';
+  detail: string;
+}
+
+export interface RiderDispatchInspectorSnapshot {
+  inspectedAt: string;
+  riderId: string;
+  riderName: string;
+  email: string;
+  verificationStatus: string;
+  availabilityStatus: string;
+  operationalState: string;
+  locationPermissionGranted: boolean;
+  gpsFreshnessSeconds: number | null;
+  latestLocation: RiderLocationRecord | null;
+  dispatchEligibility: DispatchEligibilitySummary | null;
+  pendingOffersCount: number;
+  pendingOffers: DeliveryOfferRecord[];
+  activeDelivery: RiderActiveDeliveryView | null;
+  waitingEscalatedOrdersCount: number;
+  realtimeDiagnostics: RealtimeServerDiagnostics;
+  flowSteps: FlowCheckStep[];
+}
+
 export interface DispatchCycleRecord {
   id: string;
   orderId: string;

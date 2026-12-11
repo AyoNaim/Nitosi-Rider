@@ -122,6 +122,10 @@ function createPgPoolExecutor(connectionString?: string): DbExecutor {
 let dbInstance: DbExecutor | null = null;
 let directDbInstance: DbExecutor | null = null;
 
+export function hasDbInstance(): boolean {
+  return Boolean(dbInstance);
+}
+
 export function getDb(): DbExecutor {
   if (!dbInstance) {
     dbInstance = createPgPoolExecutor();

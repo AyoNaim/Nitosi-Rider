@@ -4,11 +4,12 @@ import { AdminLoginGate } from './client/components/AdminLoginGate';
 import { LiveDispatchMapTab } from './client/components/LiveDispatchMapTab';
 import { RiderVerificationTab } from './client/components/RiderVerificationTab';
 import { DispatchObservabilityTab } from './client/components/DispatchObservabilityTab';
+import { DevToolsInspectorTab } from './client/components/DevToolsInspectorTab';
 import { ArchitectureApkTab } from './client/components/ArchitectureApkTab';
 import { extractApiErrorMessage } from './client/lib/apiError';
 import type { OpsDispatchOverview } from './client/types';
 
-type ConsoleTab = 'MAP' | 'RIDERS' | 'DISPATCH' | 'APK';
+type ConsoleTab = 'MAP' | 'RIDERS' | 'DISPATCH' | 'INSPECTOR' | 'APK';
 
 
 export default function App() {
@@ -254,6 +255,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setTab('INSPECTOR')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'INSPECTOR'
+                  ? 'text-[#22221F] font-semibold border-b-2 border-[#B86B49]'
+                  : 'hover:text-[#22221F]'
+              }`}
+            >
+              DevTools &amp; Logs
+            </button>
+            <button
+              type="button"
               onClick={() => setTab('APK')}
               className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
                 tab === 'APK'
@@ -406,6 +418,25 @@ export default function App() {
                 const res = await fetch(`/api/admin/dispatch/orders/${orderId}/trigger`, {
                   method: 'POST',
                   headers: { 'X-Requested-With': 'fetch' },
+                  credentials: 'include',
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Order not eligible for dispatch.'));
+                return `Dispatch wave triggered for order (${data.cycle?.status ?? 'SEARCHING'}).`;
+              })
+            }
+          />
+        ) : tab === 'INSPECTOR' ? (
+          <DevToolsInspectorTab
+            riders={overview.riders}
+            cycles={overview.cycles}
+            orders={overview.orders}
+            busyAction={busyAction}
+            onTriggerOrderDispatch={(orderId) =>
+              runAction(`trigger-${orderId}`, async () => {
+                const res = await fetch(`/api/admin/dispatch/orders/${orderId}/trigger`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
                   credentials: 'include',
                 });
                 const data = await res.json().catch(() => ({}));

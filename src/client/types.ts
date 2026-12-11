@@ -1,8 +1,21 @@
 import type {
   DispatchEligibilitySummary,
   DispatchRuntimeConfigSummary,
+  FlowCheckStep,
   RealtimeServerDiagnostics,
+  RiderDispatchInspectorSnapshot,
+  TelemetryLevel,
+  TelemetryLogRecord,
+  TelemetrySource,
 } from '../shared/types';
+
+export type {
+  FlowCheckStep,
+  RiderDispatchInspectorSnapshot,
+  TelemetryLevel,
+  TelemetryLogRecord,
+  TelemetrySource,
+};
 
 export interface OpsRiderLocation {
   riderId: string;

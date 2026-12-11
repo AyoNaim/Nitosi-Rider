@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import * as SecureStore from 'expo-secure-store';
 import { API_BASE_URL, clearStoredRiderToken, getStoredRiderToken, setStoredRiderToken } from './authClient';
+import { logMobileDiagnostic } from './diagnostics';
 import type {
   ActiveDelivery,
   DeliveryOffer,
@@ -186,10 +187,15 @@ export async function riderFetch<T>(
   options: RequestInit & { retries?: number; skipAuth?: boolean } = {},
 ): Promise<T> {
   const maxRetries = options.retries ?? (options.method === 'GET' || !options.method ? 2 : 0);
+  const method = (options.method || 'GET').toUpperCase();
+  const isTelemetryPath = path.includes('/telemetry');
+  const isRoutinePollGet =
+    method === 'GET' && (path === '/api/rider/me' || path === '/api/rider/jobs' || path === '/api/rider/offers');
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const startedAt = Date.now();
     try {
       const token = options.skipAuth ? null : await getStoredRiderToken();
       const headers = new Headers(options.headers || {});
@@ -210,6 +216,7 @@ export async function riderFetch<T>(
       clearTimeout(timer);
       timer = undefined;
 
+      const durationMs = Date.now() - startedAt;
       const rawText = await res.text().catch(() => '');
       let payload: unknown = {};
       if (rawText) {
@@ -231,11 +238,43 @@ export async function riderFetch<T>(
           `Request failed with status ${res.status}`,
           rawText,
         );
+        if (!isTelemetryPath) {
+          logMobileDiagnostic({
+            level: res.status === 409 ? 'warn' : 'error',
+            category: path.includes('/location') ? 'GPS' : 'HTTP',
+            event: 'mobile_http_error',
+            message: `${method} ${path} -> ${res.status} (${parsedErr.code}): ${parsedErr.message}`,
+            route: path,
+            statusCode: res.status,
+            durationMs,
+            details: {
+              method,
+              attempt: attempt + 1,
+              code: parsedErr.code,
+              requestId: parsedErr.requestId,
+            },
+          });
+        }
         throw new ApiRequestError(res.status, parsedErr.code, parsedErr.message, parsedErr.requestId);
+      }
+
+      if (!isTelemetryPath) {
+        logMobileDiagnostic({
+          level: 'info',
+          category: path.includes('/location') ? 'GPS' : 'HTTP',
+          event: path.includes('/location') ? 'mobile_gps_uploaded' : 'mobile_http_ok',
+          message: `${method} ${path} -> ${res.status} (${durationMs}ms)`,
+          route: path,
+          statusCode: res.status,
+          durationMs,
+          skipRemote: isRoutinePollGet || path.includes('/location'),
+          details: { method, attempt: attempt + 1 },
+        });
       }
       return payload as T;
     } catch (err) {
       if (timer) clearTimeout(timer);
+      const durationMs = Date.now() - startedAt;
       let normalized: unknown = err;
       if (!(err instanceof ApiRequestError)) {
         if (err instanceof Error && err.name === 'AbortError') {
@@ -250,6 +289,19 @@ export async function riderFetch<T>(
             'NETWORK_ERROR',
             'Network connection failed. Check your mobile data or Wi-Fi connection and try again.',
           );
+        }
+        if (!isTelemetryPath) {
+          const apiErr = normalized as ApiRequestError;
+          logMobileDiagnostic({
+            level: 'error',
+            category: path.includes('/location') ? 'GPS' : 'HTTP',
+            event: 'mobile_network_failure',
+            message: `${method} ${path} failed (${apiErr.code}): ${apiErr.message}`,
+            route: path,
+            statusCode: apiErr.status,
+            durationMs,
+            details: { method, attempt: attempt + 1, code: apiErr.code },
+          });
         }
       }
       lastError = normalized;

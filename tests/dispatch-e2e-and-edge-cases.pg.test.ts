@@ -872,4 +872,100 @@ describe('Nítòsí End-to-End Delivery Dispatch & 12 Edge-Case Verification Sui
     expect(ovRes.data.realtimeDiagnostics).toBeDefined();
     expect(typeof ovRes.data.realtimeDiagnostics?.supabaseClientTokenConfigured).toBe('boolean');
   });
+
+  it('Diagnostics DevTools API: ingests sanitized mobile logs, inspects 7-step rider dispatch flow, and clears logs', async () => {
+    const db = getDb();
+
+    // 1. Rider submits mobile telemetry batch including sensitive keys that must be redacted
+    const telemetryRes = await api<{ accepted: number }>('/api/rider/telemetry', {
+      method: 'POST',
+      token: primaryRider.token,
+      body: {
+        entries: [
+          {
+            level: 'warn',
+            event: 'fg_gps_accuracy_rejected',
+            message: 'GPS accuracy weak (±190m)',
+            route: '/api/rider/location',
+            statusCode: 422,
+            details: {
+              accuracyMeters: 190,
+              token: 'super-secret-bearer-token',
+              authorization: 'Bearer secret123',
+            },
+          },
+          {
+            level: 'info',
+            event: 'mobile_http_ok',
+            message: 'POST /api/rider/availability/online -> 200',
+            route: '/api/rider/availability/online',
+            statusCode: 200,
+          },
+        ],
+      },
+    });
+    expect(telemetryRes.status).toBe(201);
+    expect(telemetryRes.data.accepted).toBe(2);
+
+    // 2. Admin queries filtered mobile logs and verifies secret redaction
+    const logsRes = await api<{
+      logs: Array<{
+        id: string;
+        source: string;
+        level: string;
+        event: string;
+        riderId: string | null;
+        statusCode: number | null;
+        details: Record<string, unknown>;
+      }>;
+    }>(`/api/admin/dispatch/logs?source=MOBILE_APP&level=warn&riderId=${encodeURIComponent(primaryRider.riderId)}`, {
+      token: adminToken,
+    });
+    expect(logsRes.status).toBe(200);
+    expect(logsRes.data.logs.length).toBe(1);
+    expect(logsRes.data.logs[0].source).toBe('MOBILE_APP');
+    expect(logsRes.data.logs[0].statusCode).toBe(422);
+    expect(logsRes.data.logs[0].details.token).toBe('[REDACTED]');
+    expect(logsRes.data.logs[0].details.authorization).toBe('[REDACTED]');
+
+    // 3. Rider goes online with fresh GPS -> flow inspector reports PASS on GPS & eligibility
+    await api('/api/rider/availability/online', {
+      method: 'POST',
+      token: primaryRider.token,
+      body: { locationPermissionGranted: true, ...OSOGBO_COORDS },
+    });
+
+    const freshInspect = await api<{
+      riderId: string;
+      pendingOffersCount: number;
+      flowSteps: Array<{ key: string; status: string; detail: string }>;
+    }>(`/api/admin/dispatch/riders/${primaryRider.riderId}/inspect`, { token: adminToken });
+    expect(freshInspect.status).toBe(200);
+    expect(freshInspect.data.flowSteps.find((s) => s.key === 'gps_freshness')?.status).toBe('PASS');
+    expect(freshInspect.data.flowSteps.find((s) => s.key === 'dispatch_eligibility')?.status).toBe('PASS');
+
+    // Backdate GPS > 6m -> flow inspector immediately flags gps_freshness & dispatch_eligibility as FAIL
+    await db.execute(
+      `UPDATE rider_latest_location SET received_at = NOW() - INTERVAL '6 minutes' WHERE rider_id = $1`,
+      [primaryRider.riderId],
+    );
+    const staleInspect = await api<{
+      flowSteps: Array<{ key: string; status: string; detail: string }>;
+    }>(`/api/admin/dispatch/riders/${primaryRider.riderId}/inspect`, { token: adminToken });
+    expect(staleInspect.status).toBe(200);
+    expect(staleInspect.data.flowSteps.find((s) => s.key === 'gps_freshness')?.status).toBe('FAIL');
+    expect(staleInspect.data.flowSteps.find((s) => s.key === 'dispatch_eligibility')?.status).toBe('FAIL');
+
+    // 4. Admin clears diagnostic logs cleanly
+    const clearRes = await api<{ deletedCount: number }>('/api/admin/dispatch/logs', {
+      method: 'DELETE',
+      token: adminToken,
+    });
+    expect(clearRes.status).toBe(200);
+    expect(clearRes.data.deletedCount).toBeGreaterThanOrEqual(2);
+
+    const emptyLogs = await api<{ logs: unknown[] }>('/api/admin/dispatch/logs', { token: adminToken });
+    expect(emptyLogs.status).toBe(200);
+    expect(emptyLogs.data.logs.length).toBe(0);
+  });
 });

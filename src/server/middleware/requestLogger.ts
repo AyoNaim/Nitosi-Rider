@@ -41,17 +41,30 @@ export function sanitizeLogValue(value: unknown, depth = 0): unknown {
 
 export type LogLevel = 'info' | 'warn' | 'error';
 
+type DiagnosticLogSink = (
+  level: LogLevel,
+  event: string,
+  entryFields: Record<string, unknown>,
+) => void;
+
+let diagnosticLogSink: DiagnosticLogSink | null = null;
+
+export function registerDiagnosticLogSink(sink: DiagnosticLogSink): void {
+  diagnosticLogSink = sink;
+}
+
 export function emitStructuredLog(
   level: LogLevel,
   event: string,
   fields: Record<string, unknown>,
 ): void {
+  const sanitizedFields = (sanitizeLogValue(fields) as Record<string, unknown>) || {};
   const entry = {
     level,
     event,
     timestamp: new Date().toISOString(),
     environment: getAppEnvironment(),
-    ...((sanitizeLogValue(fields) as Record<string, unknown>) || {}),
+    ...sanitizedFields,
   };
   const serialized = JSON.stringify(entry);
   if (level === 'error') {
@@ -60,6 +73,14 @@ export function emitStructuredLog(
     console.warn(serialized);
   } else if (process.env.NODE_ENV !== 'test' || process.env.NITOSI_LOG_IN_TEST === 'true') {
     console.log(serialized);
+  }
+
+  if (diagnosticLogSink) {
+    try {
+      diagnosticLogSink(level, event, sanitizedFields);
+    } catch {
+      // Telemetry sink must never interrupt primary logging
+    }
   }
 }
 

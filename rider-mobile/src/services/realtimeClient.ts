@@ -1,5 +1,6 @@
 import { riderApi } from '../lib/api';
 import { API_BASE_URL, getStoredRiderToken } from '../lib/authClient';
+import { logMobileDiagnostic, recordMobileRealtimeStatus } from '../lib/diagnostics';
 import type { RiderRealtimeTokenResponse } from '../types';
 
 export interface RealtimeMessage {
@@ -105,8 +106,16 @@ export class RiderRealtimeClient {
 
       let tokenInfo: RiderRealtimeTokenResponse;
       try {
+        recordMobileRealtimeStatus('negotiating', 'fetching_token');
         tokenInfo = await riderApi.getRealtimeToken();
-      } catch {
+      } catch (err) {
+        recordMobileRealtimeStatus('unknown', 'token_error');
+        logMobileDiagnostic({
+          level: 'warn',
+          category: 'REALTIME',
+          event: 'realtime_token_failed',
+          message: err instanceof Error ? `Realtime token fetch failed: ${err.message}` : 'Realtime token fetch failed.',
+        });
         this.setConnected(false);
         this.scheduleReconnect();
         return;
@@ -120,6 +129,14 @@ export class RiderRealtimeClient {
         tokenInfo.supabaseAnonKey &&
         tokenInfo.accessToken
       ) {
+        recordMobileRealtimeStatus('supabase', 'connecting');
+        logMobileDiagnostic({
+          level: 'info',
+          category: 'REALTIME',
+          event: 'realtime_connecting_supabase',
+          message: `Connecting to Supabase Realtime channel ${tokenInfo.channel}`,
+          skipRemote: true,
+        });
         this.connectSupabasePhoenix(tokenInfo);
         return;
       }
@@ -128,9 +145,18 @@ export class RiderRealtimeClient {
       const localWsUrl = deriveLocalWsUrl();
       if (!localWsUrl) {
         // Serverless deployment without Supabase Realtime credentials -> fast polling handles updates cleanly
+        recordMobileRealtimeStatus('polling', 'polling_fallback');
+        logMobileDiagnostic({
+          level: 'warn',
+          category: 'REALTIME',
+          event: 'realtime_polling_fallback',
+          message: `Realtime token mode=${tokenInfo.mode} — WebSocket disabled, using 6s HTTP polling`,
+          details: { mode: tokenInfo.mode },
+        });
         this.setConnected(false);
         return;
       }
+      recordMobileRealtimeStatus('local_ws', 'connecting');
       this.connectLocalWebSocket(localWsUrl, authToken);
     } finally {
       this.connecting = false;
@@ -220,9 +246,24 @@ export class RiderRealtimeClient {
           if (status === 'ok') {
             this.reconnectAttempt = 0;
             this.setConnected(true);
+            recordMobileRealtimeStatus('supabase', 'connected');
+            logMobileDiagnostic({
+              level: 'info',
+              category: 'REALTIME',
+              event: 'realtime_supabase_joined',
+              message: `Joined private Supabase channel ${phoenixTopic}`,
+            });
             // Mandatory reconciliation fetch on subscribe / reconnect so missed offers are never lost
             this.onSubscribedOrReconnected?.();
           } else {
+            recordMobileRealtimeStatus('supabase', 'join_rejected');
+            logMobileDiagnostic({
+              level: 'error',
+              category: 'REALTIME',
+              event: 'realtime_join_rejected',
+              message: `Supabase Realtime channel join rejected: ${JSON.stringify(frame.payload ?? {})}`,
+              details: { phoenixTopic, payload: frame.payload },
+            });
             this.setConnected(false);
             socket.close();
           }
@@ -238,8 +279,21 @@ export class RiderRealtimeClient {
             'event' in nestedPayload &&
             'data' in nestedPayload
           ) {
-            this.onEvent(nestedPayload as RealtimeMessage);
+            const msg = nestedPayload as RealtimeMessage;
+            logMobileDiagnostic({
+              level: 'info',
+              category: 'REALTIME',
+              event: `realtime_rx_${msg.event}`,
+              message: `Received realtime broadcast: ${msg.event}`,
+            });
+            this.onEvent(msg);
           } else if (typeof outerPayload.event === 'string') {
+            logMobileDiagnostic({
+              level: 'info',
+              category: 'REALTIME',
+              event: `realtime_rx_${outerPayload.event}`,
+              message: `Received realtime broadcast: ${outerPayload.event}`,
+            });
             this.onEvent({
               channel: tokenInfo.channel,
               event: outerPayload.event,
@@ -256,13 +310,27 @@ export class RiderRealtimeClient {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (evt) => {
       this.clearSocketTimers();
       this.setConnected(false);
+      recordMobileRealtimeStatus('supabase', 'disconnected');
+      logMobileDiagnostic({
+        level: 'warn',
+        category: 'REALTIME',
+        event: 'realtime_socket_closed',
+        message: `Supabase WebSocket closed (code ${evt?.code ?? '?'})`,
+      });
       this.scheduleReconnect();
     };
 
     socket.onerror = () => {
+      recordMobileRealtimeStatus('supabase', 'socket_error');
+      logMobileDiagnostic({
+        level: 'error',
+        category: 'REALTIME',
+        event: 'realtime_socket_error',
+        message: 'Supabase WebSocket connection error — falling back to polling & reconnecting',
+      });
       try {
         socket.close();
       } catch {

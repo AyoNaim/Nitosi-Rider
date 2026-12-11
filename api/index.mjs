@@ -40,13 +40,17 @@ function sanitizeLogValue(value, depth = 0) {
   }
   return String(value);
 }
+function registerDiagnosticLogSink(sink) {
+  diagnosticLogSink = sink;
+}
 function emitStructuredLog(level, event, fields) {
+  const sanitizedFields = sanitizeLogValue(fields) || {};
   const entry = {
     level,
     event,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     environment: getAppEnvironment(),
-    ...sanitizeLogValue(fields) || {}
+    ...sanitizedFields
   };
   const serialized = JSON.stringify(entry);
   if (level === "error") {
@@ -55,6 +59,12 @@ function emitStructuredLog(level, event, fields) {
     console.warn(serialized);
   } else if (process.env.NODE_ENV !== "test" || process.env.NITOSI_LOG_IN_TEST === "true") {
     console.log(serialized);
+  }
+  if (diagnosticLogSink) {
+    try {
+      diagnosticLogSink(level, event, sanitizedFields);
+    } catch {
+    }
   }
 }
 function deriveErrorCategory(statusCode, code) {
@@ -108,11 +118,12 @@ function requestLogger(req, res, next) {
   });
   next();
 }
-var SENSITIVE_KEY_PATTERN;
+var SENSITIVE_KEY_PATTERN, diagnosticLogSink;
 var init_requestLogger = __esm({
   "src/server/middleware/requestLogger.ts"() {
     init_env();
     SENSITIVE_KEY_PATTERN = /^(password|passwordhash|password_hash|token|session|secret|code|code_verifier|codeverifier|authorization|cookie|set-cookie|flw_secret_key|paystack_secret_key|google_client_secret|database_url|direct_database_url|apikey|api_key)$/i;
+    diagnosticLogSink = null;
   }
 });
 
@@ -1094,6 +1105,9 @@ function createPgPoolExecutor(connectionString) {
       await pool.end();
     }
   };
+}
+function hasDbInstance() {
+  return Boolean(dbInstance);
 }
 function getDb() {
   if (!dbInstance) {
@@ -11369,7 +11383,7 @@ init_errorHandler();
 init_requestLogger();
 init_verificationService();
 import express4 from "express";
-import crypto27 from "node:crypto";
+import crypto28 from "node:crypto";
 import fs from "node:fs";
 import path3 from "node:path";
 
@@ -14396,6 +14410,714 @@ init_jobScheduler();
 init_env();
 init_riderService();
 init_dispatchService();
+
+// src/server/services/diagnosticsService.ts
+init_client();
+init_demoConfig();
+init_requestLogger();
+init_errorHandler();
+init_dispatchService();
+import crypto24 from "node:crypto";
+
+// src/server/services/deliveryLifecycleService.ts
+init_client();
+init_errorHandler();
+init_jobScheduler();
+init_realtimeService();
+init_requestLogger();
+init_routingService();
+init_stateMachines();
+import crypto23 from "node:crypto";
+var PICKUP_PROXIMITY_METERS = 350;
+async function getRiderActiveDelivery(riderId) {
+  const db = getDb();
+  const row = await db.queryOne(
+    `SELECT dr.id AS delivery_id, dr.order_id, dr.status AS delivery_status,
+            dr.estimated_minutes, dr.estimated_earnings_kobo, dr.is_approaching_destination,
+            dr.arrived_pickup_at, dr.picked_up_at, dr.arrived_dropoff_at, dr.completed_at,
+            o.order_number, o.order_category, o.status AS order_status,
+            b.id AS business_id, b.name AS business_name, b.phone AS business_phone,
+            b.area AS business_area, b.address AS business_address,
+            b.latitude AS pickup_lat, b.longitude AS pickup_lng,
+            u.full_name AS customer_name, u.phone AS customer_phone,
+            o.delivery_area, o.delivery_address, o.delivery_instructions,
+            o.requires_pharmacist_confirmation, o.requires_prescription_validation, o.prescription_verified
+     FROM delivery_requests dr
+     JOIN orders o ON o.id = dr.order_id
+     JOIN businesses b ON b.id = o.business_id
+     JOIN users u ON u.id = o.customer_id
+     WHERE dr.rider_id = $1 AND dr.status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+     ORDER BY dr.updated_at DESC
+     LIMIT 1`,
+    [riderId]
+  );
+  if (!row) return null;
+  const itemsRes = await db.query(
+    "SELECT id, item_name, quantity FROM order_items WHERE order_id = $1",
+    [row.order_id]
+  );
+  const dropoff = resolveOsogboAreaCoordinates(row.delivery_area);
+  const pickupLat = toNum(row.pickup_lat);
+  const pickupLng = toNum(row.pickup_lng);
+  let stage = "TO_PICKUP";
+  if (row.delivery_status === "PICKED_UP" || row.delivery_status === "IN_TRANSIT") {
+    stage = "TO_CUSTOMER";
+  } else if (row.arrived_pickup_at) {
+    stage = "AT_PICKUP";
+  }
+  const riderLoc = await db.queryOne(
+    "SELECT latitude, longitude FROM rider_latest_location WHERE rider_id = $1 LIMIT 1",
+    [riderId]
+  );
+  const fromLat = riderLoc ? toNum(riderLoc.latitude) : pickupLat;
+  const fromLng = riderLoc ? toNum(riderLoc.longitude) : pickupLng;
+  const targetLat = stage === "TO_CUSTOMER" ? dropoff.lat : pickupLat;
+  const targetLng = stage === "TO_CUSTOMER" ? dropoff.lng : pickupLng;
+  const routeToActiveTarget = await estimateMotorcycleRoute(fromLat, fromLng, targetLat, targetLng);
+  return {
+    deliveryId: row.delivery_id,
+    orderId: row.order_id,
+    orderNumber: row.order_number,
+    orderCategory: row.order_category,
+    orderStatus: row.order_status,
+    deliveryStatus: row.delivery_status,
+    stage,
+    businessId: row.business_id,
+    businessName: row.business_name,
+    businessPhone: row.business_phone,
+    businessArea: row.business_area,
+    businessAddress: row.business_address,
+    pickupLat,
+    pickupLng,
+    customerName: row.customer_name,
+    customerPhone: row.customer_phone,
+    deliveryArea: row.delivery_area,
+    deliveryAddress: row.delivery_address,
+    deliveryInstructions: row.delivery_instructions,
+    dropoffLat: dropoff.lat,
+    dropoffLng: dropoff.lng,
+    requiresPharmacistConfirmation: toBool(row.requires_pharmacist_confirmation),
+    requiresPrescriptionValidation: toBool(row.requires_prescription_validation),
+    prescriptionVerified: toBool(row.prescription_verified),
+    estimatedMinutes: toInt(row.estimated_minutes),
+    estimatedEarningsKobo: toInt(row.estimated_earnings_kobo, 6e4),
+    isApproachingDestination: toBool(row.is_approaching_destination),
+    arrivedPickupAt: row.arrived_pickup_at,
+    pickedUpAt: row.picked_up_at,
+    arrivedDropoffAt: row.arrived_dropoff_at,
+    completedAt: row.completed_at,
+    items: itemsRes.rows.map((i) => ({
+      id: i.id,
+      itemName: i.item_name,
+      quantity: toInt(i.quantity)
+    })),
+    routeToActiveTarget
+  };
+}
+async function confirmArrivedAtPickup(riderId, deliveryId, coords) {
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const res = await withTransaction(async (tx) => {
+    const row = await tx.queryOne(
+      `SELECT dr.id, dr.order_id, dr.rider_id, dr.status, b.latitude AS pickup_lat, b.longitude AS pickup_lng
+       FROM delivery_requests dr
+       JOIN orders o ON o.id = dr.order_id
+       JOIN businesses b ON b.id = o.business_id
+       WHERE dr.id = $1 FOR UPDATE`,
+      [deliveryId]
+    );
+    if (!row) throw new NotFoundError("Delivery not found.");
+    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
+    if (row.status !== "ASSIGNED") {
+      throw new ConflictError(`Cannot mark pickup arrival when delivery is ${row.status}.`);
+    }
+    const proximityMeters = coords?.latitude !== void 0 && coords?.longitude !== void 0 ? Math.round(
+      haversineDistanceMeters(
+        coords.latitude,
+        coords.longitude,
+        toNum(row.pickup_lat),
+        toNum(row.pickup_lng)
+      )
+    ) : null;
+    await tx.execute(
+      `UPDATE delivery_requests SET arrived_pickup_at = COALESCE(arrived_pickup_at, $1), updated_at = $1 WHERE id = $2`,
+      [nowIso, deliveryId]
+    );
+    await tx.execute(
+      `UPDATE rider_profiles SET operational_state = 'AT_PICKUP', updated_at = $1 WHERE id = $2`,
+      [nowIso, riderId]
+    );
+    return { orderId: row.order_id, proximityMeters };
+  });
+  publishRealtimeEvent(`order:${res.orderId}`, "delivery:arrived_pickup", {
+    deliveryId,
+    orderId: res.orderId,
+    proximityMeters: res.proximityMeters,
+    withinGeofence: res.proximityMeters !== null ? res.proximityMeters <= PICKUP_PROXIMITY_METERS : null
+  });
+  return { arrivedPickupAt: nowIso, proximityMeters: res.proximityMeters };
+}
+async function confirmOrderPickedUp(riderId, deliveryId, proofNote) {
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const out = await withTransaction(async (tx) => {
+    const row = await tx.queryOne(
+      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, o.order_category,
+              o.status AS order_status, o.requires_prescription_validation, o.prescription_verified,
+              dr.rider_id, rp.full_name AS rider_name, dr.status AS delivery_status, dr.emergency_status
+       FROM delivery_requests dr
+       JOIN orders o ON o.id = dr.order_id
+       JOIN rider_profiles rp ON rp.id = dr.rider_id
+       WHERE dr.id = $1 FOR UPDATE`,
+      [deliveryId]
+    );
+    if (!row) throw new NotFoundError("Delivery not found.");
+    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
+    if (row.delivery_status !== "ASSIGNED") {
+      throw new ConflictError(`Cannot confirm pickup when delivery is ${row.delivery_status}.`);
+    }
+    const rescueHandoverAllowed = Boolean(row.emergency_status) && row.order_status === "OUT_FOR_DELIVERY";
+    if (!rescueHandoverAllowed && row.order_status !== "READY" && row.order_status !== "READY_FOR_DISPATCH") {
+      throw new ConflictError(
+        `Merchant has not released this order for collection yet (order status: ${row.order_status}).`
+      );
+    }
+    if (row.order_category === "PHARMACY" && toBool(row.requires_prescription_validation) && !toBool(row.prescription_verified)) {
+      throw new ForbiddenError("Cannot pick up pharmacy order without verified pharmacist prescription sign-off.");
+    }
+    await tx.execute(
+      `UPDATE delivery_requests
+       SET status = 'IN_TRANSIT',
+           arrived_pickup_at = COALESCE(arrived_pickup_at, $1),
+           picked_up_at = $1,
+           proof_note = COALESCE($2, proof_note),
+           updated_at = $1
+       WHERE id = $3`,
+      [nowIso, proofNote ?? null, deliveryId]
+    );
+    await tx.execute(
+      `UPDATE orders SET status = 'OUT_FOR_DELIVERY', updated_at = $1 WHERE id = $2`,
+      [nowIso, row.order_id]
+    );
+    await tx.execute(
+      `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
+       VALUES ($1, $2, 'OUT_FOR_DELIVERY', $3, $4, $5)`,
+      [
+        crypto23.randomUUID(),
+        row.order_id,
+        proofNote ? `Picked up by rider (${proofNote})` : "Picked up by rider and en route to customer.",
+        row.rider_name,
+        nowIso
+      ]
+    );
+    await tx.execute(
+      `UPDATE rider_profiles SET operational_state = 'TRAVELLING_TO_CUSTOMER', updated_at = $1 WHERE id = $2`,
+      [nowIso, riderId]
+    );
+    return {
+      orderId: row.order_id,
+      orderNumber: row.order_number,
+      customerId: row.customer_id
+    };
+  });
+  await createNotificationSafe({
+    userId: out.customerId,
+    title: `Out for Delivery \xB7 ${out.orderNumber}`,
+    message: "Your rider has picked up your order and is now on the way to you.",
+    category: "ORDER"
+  });
+  publishRealtimeEvent(`order:${out.orderId}`, "delivery:picked_up", {
+    deliveryId,
+    orderId: out.orderId,
+    status: "OUT_FOR_DELIVERY"
+  });
+  publishRealtimeEvent("ops:dispatch", "delivery:picked_up", {
+    deliveryId,
+    orderId: out.orderId,
+    riderId
+  });
+  return { orderId: out.orderId, orderNumber: out.orderNumber };
+}
+async function confirmArrivedAtDropoff(riderId, deliveryId) {
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const out = await withTransaction(async (tx) => {
+    const row = await tx.queryOne(
+      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, dr.rider_id, dr.status
+       FROM delivery_requests dr
+       JOIN orders o ON o.id = dr.order_id
+       WHERE dr.id = $1 FOR UPDATE`,
+      [deliveryId]
+    );
+    if (!row) throw new NotFoundError("Delivery not found.");
+    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
+    if (row.status !== "PICKED_UP" && row.status !== "IN_TRANSIT") {
+      throw new ConflictError(`Cannot mark drop-off arrival when delivery is ${row.status}.`);
+    }
+    await tx.execute(
+      `UPDATE delivery_requests
+       SET status = 'IN_TRANSIT',
+           is_approaching_destination = TRUE,
+           estimated_minutes = 2,
+           arrived_dropoff_at = COALESCE(arrived_dropoff_at, $1),
+           updated_at = $1
+       WHERE id = $2`,
+      [nowIso, deliveryId]
+    );
+    return {
+      orderId: row.order_id,
+      orderNumber: row.order_number,
+      customerId: row.customer_id
+    };
+  });
+  await createNotificationSafe({
+    userId: out.customerId,
+    title: `W\xE0 N\xEDt\xF2s\xED! Rider Arriving \xB7 ${out.orderNumber}`,
+    message: "Your N\xEDt\xF2s\xED rider has arrived at your drop-off location.",
+    category: "ORDER"
+  });
+  publishRealtimeEvent(`order:${out.orderId}`, "delivery:arrived_dropoff", {
+    deliveryId,
+    orderId: out.orderId
+  });
+}
+async function completeDelivery(riderId, deliveryId, proofNote) {
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const out = await withTransaction(async (tx) => {
+    const row = await tx.queryOne(
+      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, dr.rider_id,
+              rp.full_name AS rider_name, dr.status AS delivery_status,
+              o.status AS order_status, dr.estimated_earnings_kobo
+       FROM delivery_requests dr
+       JOIN orders o ON o.id = dr.order_id
+       JOIN rider_profiles rp ON rp.id = dr.rider_id
+       WHERE dr.id = $1 FOR UPDATE`,
+      [deliveryId]
+    );
+    if (!row) throw new NotFoundError("Delivery not found.");
+    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
+    if (row.delivery_status !== "PICKED_UP" && row.delivery_status !== "IN_TRANSIT") {
+      throw new ConflictError(
+        `Delivery must be picked up / in transit before completion (current status: ${row.delivery_status}).`
+      );
+    }
+    await tx.execute(
+      `UPDATE delivery_requests
+       SET status = 'DELIVERED',
+           is_approaching_destination = FALSE,
+           completed_at = $1,
+           proof_note = COALESCE($2, proof_note),
+           updated_at = $1
+       WHERE id = $3`,
+      [nowIso, proofNote ?? "Delivered to customer", deliveryId]
+    );
+    await tx.execute(
+      `UPDATE orders SET status = 'DELIVERED', updated_at = $1 WHERE id = $2`,
+      [nowIso, row.order_id]
+    );
+    await tx.execute(
+      `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
+       VALUES ($1, $2, 'DELIVERED', $3, $4, $5)`,
+      [
+        crypto23.randomUUID(),
+        row.order_id,
+        proofNote || "Delivered to customer and confirmed by rider.",
+        row.rider_name,
+        nowIso
+      ]
+    );
+    await tx.execute(
+      `UPDATE rider_profiles
+       SET availability_status = 'ONLINE',
+           operational_state = 'ONLINE_AVAILABLE',
+           idle_since_at = $1,
+           completed_deliveries_count = completed_deliveries_count + 1,
+           last_active_at = $1,
+           updated_at = $1
+       WHERE id = $2`,
+      [nowIso, riderId]
+    );
+    await tx.execute(
+      `UPDATE rider_latest_location SET active_delivery_id = NULL WHERE rider_id = $1`,
+      [riderId]
+    );
+    return {
+      orderId: row.order_id,
+      orderNumber: row.order_number,
+      customerId: row.customer_id,
+      earningsKobo: toInt(row.estimated_earnings_kobo, 6e4)
+    };
+  });
+  await createNotificationSafe({
+    userId: out.customerId,
+    title: `Delivered \xB7 ${out.orderNumber}`,
+    message: "Your N\xEDt\xF2s\xED order has been delivered. Thank you for ordering locally in Osogbo.",
+    category: "ORDER"
+  });
+  emitStructuredLog("info", "dispatch_delivery_completed", {
+    tag: "[DISPATCH]",
+    message: `[DISPATCH] Delivery completed \u2014 rider returned to ONLINE_AVAILABLE`,
+    deliveryId,
+    orderId: out.orderId,
+    orderNumber: out.orderNumber,
+    riderId,
+    deliveryStatus: "DELIVERED"
+  });
+  await Promise.allSettled([
+    publishRealtimeEvent(`rider:${riderId}`, "delivery:updated", {
+      deliveryId,
+      orderId: out.orderId,
+      status: "DELIVERED"
+    }),
+    publishRealtimeEvent(`order:${out.orderId}`, "delivery:completed", {
+      deliveryId,
+      orderId: out.orderId,
+      status: "DELIVERED"
+    }),
+    publishRealtimeEvent("ops:dispatch", "delivery:completed", {
+      deliveryId,
+      orderId: out.orderId,
+      riderId
+    })
+  ]);
+  await flushRealtimeBroadcasts();
+  return {
+    orderId: out.orderId,
+    orderNumber: out.orderNumber,
+    earningsKobo: out.earningsKobo
+  };
+}
+async function reportDeliveryIssue(riderId, deliveryId, issueType, details) {
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const out = await withTransaction(async (tx) => {
+    const row = await tx.queryOne(
+      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, dr.rider_id
+       FROM delivery_requests dr
+       JOIN orders o ON o.id = dr.order_id
+       WHERE dr.id = $1 FOR UPDATE`,
+      [deliveryId]
+    );
+    if (!row) throw new NotFoundError("Delivery not found.");
+    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
+    await tx.execute(
+      `UPDATE delivery_requests
+       SET status = 'ISSUE_REPORTED',
+           issue_report = $1,
+           updated_at = $2
+       WHERE id = $3`,
+      [`[${issueType}] ${details}`, nowIso, deliveryId]
+    );
+    return {
+      orderId: row.order_id,
+      orderNumber: row.order_number,
+      customerId: row.customer_id
+    };
+  });
+  await createNotificationSafe({
+    userId: out.customerId,
+    title: `Delivery Update \xB7 ${out.orderNumber}`,
+    message: `Your rider flagged a delivery issue (${issueType.toLowerCase().replace(/_/g, " ")}): ${details}`,
+    category: "ORDER"
+  });
+  publishRealtimeEvent("ops:dispatch", "delivery:issue_reported", {
+    deliveryId,
+    orderId: out.orderId,
+    riderId,
+    issueType,
+    details
+  });
+}
+
+// src/server/services/diagnosticsService.ts
+init_locationService();
+init_realtimeService();
+var MAX_RETAINED_DIAGNOSTIC_LOGS = 500;
+var inFlightTelemetryWrites = /* @__PURE__ */ new Set();
+function eventNameForSource(source) {
+  switch (source) {
+    case "MOBILE_APP":
+      return "diag:mobile";
+    case "SERVER_HTTP":
+      return "diag:http";
+    case "REALTIME":
+      return "diag:realtime";
+    default:
+      return "diag:dispatch";
+  }
+}
+async function recordDiagnosticEvents(entries) {
+  if (entries.length === 0) return 0;
+  const db = getDb();
+  let inserted = 0;
+  for (const item of entries.slice(0, 25)) {
+    const cleanDetails = sanitizeLogValue(item.details ?? {});
+    const payload = {
+      source: item.source,
+      level: item.level,
+      event: String(item.event || "log").slice(0, 120),
+      message: String(item.message || item.event || "").slice(0, 500),
+      riderId: item.riderId ?? null,
+      riderName: item.riderName ?? null,
+      orderId: item.orderId ?? null,
+      route: item.route ?? null,
+      statusCode: typeof item.statusCode === "number" ? item.statusCode : null,
+      details: cleanDetails
+    };
+    await db.execute(
+      `INSERT INTO analytics_events (id, event_name, actor_role, metadata_json, created_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5)`,
+      [
+        crypto24.randomUUID(),
+        eventNameForSource(item.source),
+        item.source === "MOBILE_APP" ? "RIDER" : "SERVER",
+        JSON.stringify(payload),
+        item.createdAt && !Number.isNaN(Date.parse(item.createdAt)) ? new Date(item.createdAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+      ]
+    );
+    inserted += 1;
+  }
+  if (Math.random() < 0.15) {
+    await db.execute(
+      `DELETE FROM analytics_events
+         WHERE event_name LIKE 'diag:%'
+           AND id NOT IN (
+             SELECT id FROM analytics_events
+             WHERE event_name LIKE 'diag:%'
+             ORDER BY created_at DESC
+             LIMIT $1
+           )`,
+      [MAX_RETAINED_DIAGNOSTIC_LOGS]
+    ).catch(() => {
+    });
+  }
+  return inserted;
+}
+function enqueueDiagnosticLogFromLogger(level, event, fields) {
+  if (process.env.NODE_ENV === "test" && process.env.NITOSI_PERSIST_DIAGNOSTICS !== "true") {
+    return;
+  }
+  if (!hasDbInstance()) {
+    return;
+  }
+  const route = typeof fields.route === "string" ? fields.route : null;
+  const statusCode = typeof fields.statusCode === "number" ? fields.statusCode : null;
+  const tag = typeof fields.tag === "string" ? fields.tag : null;
+  if (route && (route.includes("/dispatch/logs") || route.includes("/telemetry"))) {
+    return;
+  }
+  if (event === "http_request" && statusCode && statusCode < 400) {
+    if (!route || !route.startsWith("/api/rider/")) {
+      return;
+    }
+    if (route === "/api/rider/me" || route === "/api/rider/jobs" || route === "/api/rider/offers") {
+      return;
+    }
+  }
+  const shouldPersist = level === "error" || level === "warn" || tag === "[DISPATCH]" || event.startsWith("dispatch_") || event.startsWith("rider_") || event.startsWith("offer:") || event === "http_request" && ((statusCode ?? 0) >= 400 || Boolean(route?.startsWith("/api/rider/")));
+  if (!shouldPersist) {
+    return;
+  }
+  const source = event === "http_request" ? "SERVER_HTTP" : event.includes("realtime") || event.startsWith("offer:") ? "REALTIME" : "SERVER_DISPATCH";
+  const message = typeof fields.message === "string" && fields.message.trim() ? fields.message.trim() : event === "http_request" ? `${String(fields.method || "HTTP")} ${route || ""} -> ${statusCode ?? "?"}` : event;
+  const p = recordDiagnosticEvents([
+    {
+      source,
+      level,
+      event,
+      message,
+      riderId: typeof fields.riderId === "string" ? fields.riderId : null,
+      riderName: typeof fields.riderName === "string" ? fields.riderName : null,
+      orderId: typeof fields.orderId === "string" ? fields.orderId : null,
+      route,
+      statusCode,
+      details: fields
+    }
+  ]).then(() => void 0).catch(() => void 0);
+  inFlightTelemetryWrites.add(p);
+  p.finally(() => {
+    inFlightTelemetryWrites.delete(p);
+  });
+}
+async function listDiagnosticLogs(filters) {
+  const db = getDb();
+  const limit = Math.min(250, Math.max(10, filters?.limit ?? 120));
+  const res = await db.query(
+    `SELECT id, event_name, metadata_json, created_at
+     FROM analytics_events
+     WHERE event_name LIKE 'diag:%'
+     ORDER BY created_at DESC
+     LIMIT 350`
+  );
+  const searchLower = filters?.search?.trim().toLowerCase() || "";
+  const sourceFilter = filters?.source?.trim().toUpperCase() || "";
+  const levelFilter = filters?.level?.trim().toLowerCase() || "";
+  const riderIdFilter = filters?.riderId?.trim() || "";
+  const mapped = [];
+  for (const row of res.rows) {
+    const meta = parseJsonColumn(row.metadata_json, {});
+    const source = typeof meta.source === "string" ? meta.source : row.event_name === "diag:mobile" ? "MOBILE_APP" : row.event_name === "diag:http" ? "SERVER_HTTP" : row.event_name === "diag:realtime" ? "REALTIME" : "SERVER_DISPATCH";
+    const level = meta.level === "error" || meta.level === "warn" ? meta.level : "info";
+    const event = typeof meta.event === "string" ? meta.event : row.event_name;
+    const message = typeof meta.message === "string" ? meta.message : event;
+    const riderId = typeof meta.riderId === "string" ? meta.riderId : null;
+    const riderName = typeof meta.riderName === "string" ? meta.riderName : null;
+    const orderId = typeof meta.orderId === "string" ? meta.orderId : null;
+    const route = typeof meta.route === "string" ? meta.route : null;
+    const statusCode = typeof meta.statusCode === "number" ? meta.statusCode : null;
+    const details = meta.details && typeof meta.details === "object" ? meta.details : {};
+    if (sourceFilter && sourceFilter !== "ALL" && source !== sourceFilter) continue;
+    if (levelFilter && levelFilter !== "all" && level !== levelFilter) continue;
+    if (riderIdFilter && riderId !== riderIdFilter) continue;
+    if (searchLower) {
+      const haystack = `${event} ${message} ${riderName ?? ""} ${route ?? ""} ${orderId ?? ""} ${JSON.stringify(details)}`.toLowerCase();
+      if (!haystack.includes(searchLower)) continue;
+    }
+    mapped.push({
+      id: String(row.id),
+      source,
+      level,
+      event,
+      message,
+      riderId,
+      riderName,
+      orderId,
+      route,
+      statusCode,
+      details,
+      createdAt: String(row.created_at)
+    });
+    if (mapped.length >= limit) break;
+  }
+  return mapped;
+}
+async function clearDiagnosticLogs() {
+  const res = await getDb().execute(`DELETE FROM analytics_events WHERE event_name LIKE 'diag:%'`);
+  return res.rowCount;
+}
+async function inspectRiderDispatchFlow(riderId) {
+  const db = getDb();
+  const riderRow = await db.queryOne(
+    `SELECT rp.id, rp.full_name, u.email, rp.verification_status, rp.availability_status,
+            rp.operational_state, rp.location_permission_granted, rp.is_demo,
+            rll.latitude AS loc_lat, rll.longitude AS loc_lng,
+            rll.accuracy_meters AS loc_acc, rll.heading_degrees AS loc_heading,
+            rll.speed_mps AS loc_speed, rll.recorded_at AS loc_recorded_at,
+            rll.received_at AS loc_received_at, rll.active_delivery_id AS loc_delivery_id
+     FROM rider_profiles rp
+     JOIN users u ON u.id = rp.user_id
+     LEFT JOIN rider_latest_location rll ON rll.rider_id = rp.id
+     WHERE rp.id = $1
+     LIMIT 1`,
+    [riderId]
+  );
+  if (!riderRow) {
+    throw new NotFoundError("Rider profile not found.");
+  }
+  const [fleetEligibility, pendingOffers, activeDelivery, waitingRes] = await Promise.all([
+    evaluateFleetDispatchEligibility(),
+    riderRow.verification_status === "APPROVED" ? listRiderPendingOffers(riderId) : Promise.resolve([]),
+    riderRow.verification_status === "APPROVED" ? getRiderActiveDelivery(riderId) : Promise.resolve(null),
+    db.queryOne(
+      `SELECT COUNT(*)::int AS c
+       FROM dispatch_cycles dc
+       JOIN orders o ON o.id = dc.order_id
+       WHERE dc.status = 'ESCALATED_TO_OPS'
+         AND o.fulfilment_method = 'DELIVERY'
+         AND o.payment_status = 'PAID'
+         AND o.status IN ('READY', 'READY_FOR_DISPATCH')
+         AND o.is_demo = $1
+         ${isDemoDataEnabled() ? "" : "AND o.is_demo = FALSE"}`,
+      [toBool(riderRow.is_demo)]
+    )
+  ]);
+  const eligibility = fleetEligibility.eligibilityByRiderId.get(riderId) ?? null;
+  const realtimeDiagnostics = getRealtimeServerDiagnostics();
+  const nowMs = Date.now();
+  const hasLoc = riderRow.loc_lat !== null && riderRow.loc_lng !== null && Boolean(riderRow.loc_received_at);
+  const gpsFreshnessSeconds = hasLoc ? Math.max(0, Math.round((nowMs - Date.parse(String(riderRow.loc_received_at))) / 1e3)) : null;
+  const isStale = hasLoc ? nowMs - Date.parse(String(riderRow.loc_received_at)) > RIDER_LOCATION_STALE_THRESHOLD_MS : true;
+  const latestLocation = hasLoc ? {
+    riderId,
+    latitude: toNum(riderRow.loc_lat),
+    longitude: toNum(riderRow.loc_lng),
+    accuracyMeters: toNum(riderRow.loc_acc, 15),
+    headingDegrees: riderRow.loc_heading !== null ? toNum(riderRow.loc_heading) : null,
+    speedMps: riderRow.loc_speed !== null ? toNum(riderRow.loc_speed) : null,
+    recordedAt: String(riderRow.loc_recorded_at),
+    receivedAt: String(riderRow.loc_received_at),
+    activeDeliveryId: riderRow.loc_delivery_id ? String(riderRow.loc_delivery_id) : null,
+    isStale
+  } : null;
+  const waitingEscalatedOrdersCount = Number(waitingRes?.c ?? 0);
+  const flowSteps = [
+    {
+      key: "rider_account",
+      label: "1. Rider Account Approved",
+      status: riderRow.verification_status === "APPROVED" ? "PASS" : "FAIL",
+      detail: riderRow.verification_status === "APPROVED" ? "Verification status is APPROVED." : `Blocked: verificationStatus is ${riderRow.verification_status}.`
+    },
+    {
+      key: "availability",
+      label: "2. Shift Availability Online",
+      status: riderRow.availability_status === "ONLINE" || riderRow.availability_status === "ON_DELIVERY" ? "PASS" : "FAIL",
+      detail: riderRow.availability_status === "ONLINE" ? "Rider is ONLINE and ready for offers." : riderRow.availability_status === "ON_DELIVERY" ? "Rider is currently ON_DELIVERY (excluded from new offers)." : "Rider is OFFLINE."
+    },
+    {
+      key: "location_permission",
+      label: "3. Background GPS Permission",
+      status: toBool(riderRow.location_permission_granted) ? "PASS" : "FAIL",
+      detail: toBool(riderRow.location_permission_granted) ? "Location permissions recorded as granted." : "Blocked: locationPermissionGranted is false."
+    },
+    {
+      key: "gps_freshness",
+      label: "4. Live GPS Freshness (< 5m) & Accuracy (<= 150m)",
+      status: !latestLocation ? "FAIL" : isStale || latestLocation.accuracyMeters > 150 ? "FAIL" : "PASS",
+      detail: !latestLocation ? "Blocked: No GPS ping stored in rider_latest_location yet." : isStale ? `Blocked: Last GPS ping was ${Math.floor((gpsFreshnessSeconds ?? 0) / 60)}m ago (>5m threshold).` : latestLocation.accuracyMeters > 150 ? `Blocked: GPS accuracy \xB1${Math.round(latestLocation.accuracyMeters)}m exceeds 150m limit.` : `Fresh GPS (${gpsFreshnessSeconds}s ago, \xB1${Math.round(latestLocation.accuracyMeters)}m) at ${latestLocation.latitude.toFixed(4)}, ${latestLocation.longitude.toFixed(4)}.`
+    },
+    {
+      key: "dispatch_eligibility",
+      label: "5. Dispatch Engine Eligibility Check",
+      status: eligibility?.eligible ? "PASS" : "FAIL",
+      detail: eligibility?.eligible ? eligibility.testingModeApplied ? "Eligible (Out-of-Town Testing Mode active)." : "Eligible inside active dispatch corridor." : `Excluded: ${eligibility?.primaryReason || "Not eligible for dispatch."}`
+    },
+    {
+      key: "offers_and_orders",
+      label: "6. Pending Offers Served by /api/rider/me & /jobs",
+      status: pendingOffers.length > 0 || activeDelivery ? "PASS" : waitingEscalatedOrdersCount > 0 ? "WARN" : "PASS",
+      detail: pendingOffers.length > 0 ? `${pendingOffers.length} pending offer(s) ready for rider (${pendingOffers.map((o) => o.orderNumber).join(", ")}).` : activeDelivery ? `Active delivery in progress: ${activeDelivery.orderNumber}.` : waitingEscalatedOrdersCount > 0 ? `${waitingEscalatedOrdersCount} escalated order(s) waiting \u2014 rider was excluded on earlier waves; refreshing GPS or triggering wave will assign if eligible.` : "No pending offers or waiting escalated orders right now."
+    },
+    {
+      key: "realtime_transport",
+      label: "7. Push & Polling Delivery Channel",
+      status: realtimeDiagnostics.supabaseClientTokenConfigured && realtimeDiagnostics.supabaseBroadcastConfigured ? "PASS" : "WARN",
+      detail: realtimeDiagnostics.supabaseClientTokenConfigured && realtimeDiagnostics.supabaseBroadcastConfigured ? "Supabase Realtime push active (+ 15s polling backup)." : `Polling Mode (6s) active because ${Array.from(
+        /* @__PURE__ */ new Set([
+          ...realtimeDiagnostics.missingClientTokenVars,
+          ...realtimeDiagnostics.missingBroadcastVars
+        ])
+      ).join(", ")} not set.`
+    }
+  ];
+  return {
+    inspectedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    riderId,
+    riderName: riderRow.full_name,
+    email: riderRow.email,
+    verificationStatus: riderRow.verification_status,
+    availabilityStatus: riderRow.availability_status,
+    operationalState: riderRow.operational_state,
+    locationPermissionGranted: toBool(riderRow.location_permission_granted),
+    gpsFreshnessSeconds,
+    latestLocation,
+    dispatchEligibility: eligibility,
+    pendingOffersCount: pendingOffers.length,
+    pendingOffers,
+    activeDelivery,
+    waitingEscalatedOrdersCount,
+    realtimeDiagnostics,
+    flowSteps
+  };
+}
+registerDiagnosticLogSink(enqueueDiagnosticLogFromLogger);
+
+// src/server/routes/adminRoutes.ts
 var adminRouter = Router7();
 adminRouter.use(requireRole("ADMIN"));
 adminRouter.get(
@@ -14411,6 +15133,36 @@ adminRouter.get(
       await runPendingBackgroundJobsThrottled(4e3);
     }
     res.json(await getAdminDispatchOverview());
+  })
+);
+adminRouter.get(
+  "/dispatch/logs",
+  asyncHandler(async (req, res) => {
+    const logs = await listDiagnosticLogs({
+      source: typeof req.query.source === "string" ? req.query.source : void 0,
+      level: typeof req.query.level === "string" ? req.query.level : void 0,
+      riderId: typeof req.query.riderId === "string" ? req.query.riderId : void 0,
+      search: typeof req.query.search === "string" ? req.query.search : void 0,
+      limit: typeof req.query.limit === "string" ? Number(req.query.limit) : void 0
+    });
+    res.json({ logs });
+  })
+);
+adminRouter.delete(
+  "/dispatch/logs",
+  asyncHandler(async (_req, res) => {
+    const deletedCount = await clearDiagnosticLogs();
+    res.json({ deletedCount });
+  })
+);
+adminRouter.get(
+  "/dispatch/riders/:riderId/inspect",
+  asyncHandler(async (req, res) => {
+    if (isServerlessRuntime()) {
+      await runPendingBackgroundJobsThrottled(4e3);
+    }
+    const snapshot = await inspectRiderDispatchFlow(String(req.params.riderId));
+    res.json(snapshot);
   })
 );
 adminRouter.get(
@@ -14646,7 +15398,7 @@ init_stateMachines();
 init_errorHandler();
 init_searchService();
 init_orderService();
-import crypto23 from "node:crypto";
+import crypto25 from "node:crypto";
 var INTENT_TTL_MS = 30 * 60 * 1e3;
 async function createPurchaseIntent(input, authUser) {
   const db = getDb();
@@ -14672,7 +15424,7 @@ async function createPurchaseIntent(input, authUser) {
     items: input.items,
     enquiry: input.enquiry
   };
-  const id = crypto23.randomUUID();
+  const id = crypto25.randomUUID();
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + INTENT_TTL_MS).toISOString();
@@ -15045,7 +15797,7 @@ import express2, { Router as Router10 } from "express";
 
 // src/server/services/ussd/africasTalkingAdapter.ts
 init_errorHandler();
-import crypto24 from "node:crypto";
+import crypto26 from "node:crypto";
 function normalizeNigerianPhone(raw) {
   const digits = raw.replace(/[^\d]/g, "");
   if (!digits || digits.length < 10 || digits.length > 15) {
@@ -15070,7 +15822,7 @@ function timingSafeMatch(expected, actual) {
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(actual, "utf8");
   if (a.length !== b.length) return false;
-  return crypto24.timingSafeEqual(a, b);
+  return crypto26.timingSafeEqual(a, b);
 }
 function verifyAfricasTalkingRequest(req, serviceCode) {
   const allowedServiceCode = process.env.USSD_SERVICE_CODE?.trim();
@@ -15140,7 +15892,7 @@ init_env();
 
 // src/server/services/ussd/ussdSessionManager.ts
 init_client();
-import crypto25 from "node:crypto";
+import crypto27 from "node:crypto";
 var USSD_SESSION_TTL_MS = 5 * 60 * 1e3;
 function parseSessionContext(rawJson) {
   const parsed = parseJsonColumn(rawJson, {});
@@ -15162,7 +15914,7 @@ async function recordUssdCallbackResponse(db, provider, providerSessionId, input
     ) VALUES ($1, $2, $3, $4, $5, $6, $7)
     ON CONFLICT (provider, provider_session_id, input_seq, raw_text) DO NOTHING`,
     [
-      crypto25.randomUUID(),
+      crypto27.randomUUID(),
       provider,
       providerSessionId,
       inputSeq,
@@ -15182,7 +15934,7 @@ async function createUssdSession(db, params) {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const expiresAtIso = new Date(now + USSD_SESSION_TTL_MS).toISOString();
-  const id = crypto25.randomUUID();
+  const id = crypto27.randomUUID();
   await db.execute(
     `INSERT INTO ussd_sessions (
       id, provider, provider_session_id, phone_number, service_code,
@@ -15287,7 +16039,7 @@ async function findOrCreateUssdCustomer(db, normalizedPhone, preferredArea = "Ok
     }
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const userId = crypto25.randomUUID();
+  const userId = crypto27.randomUUID();
   const displayName = `USSD Customer ${normalizedPhone.slice(-4)}`;
   await db.execute(
     `INSERT INTO users (
@@ -16342,414 +17094,6 @@ init_client();
 init_riderService();
 init_dispatchService();
 init_locationService();
-
-// src/server/services/deliveryLifecycleService.ts
-init_client();
-init_errorHandler();
-init_jobScheduler();
-init_realtimeService();
-init_requestLogger();
-init_routingService();
-init_stateMachines();
-import crypto26 from "node:crypto";
-var PICKUP_PROXIMITY_METERS = 350;
-async function getRiderActiveDelivery(riderId) {
-  const db = getDb();
-  const row = await db.queryOne(
-    `SELECT dr.id AS delivery_id, dr.order_id, dr.status AS delivery_status,
-            dr.estimated_minutes, dr.estimated_earnings_kobo, dr.is_approaching_destination,
-            dr.arrived_pickup_at, dr.picked_up_at, dr.arrived_dropoff_at, dr.completed_at,
-            o.order_number, o.order_category, o.status AS order_status,
-            b.id AS business_id, b.name AS business_name, b.phone AS business_phone,
-            b.area AS business_area, b.address AS business_address,
-            b.latitude AS pickup_lat, b.longitude AS pickup_lng,
-            u.full_name AS customer_name, u.phone AS customer_phone,
-            o.delivery_area, o.delivery_address, o.delivery_instructions,
-            o.requires_pharmacist_confirmation, o.requires_prescription_validation, o.prescription_verified
-     FROM delivery_requests dr
-     JOIN orders o ON o.id = dr.order_id
-     JOIN businesses b ON b.id = o.business_id
-     JOIN users u ON u.id = o.customer_id
-     WHERE dr.rider_id = $1 AND dr.status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
-     ORDER BY dr.updated_at DESC
-     LIMIT 1`,
-    [riderId]
-  );
-  if (!row) return null;
-  const itemsRes = await db.query(
-    "SELECT id, item_name, quantity FROM order_items WHERE order_id = $1",
-    [row.order_id]
-  );
-  const dropoff = resolveOsogboAreaCoordinates(row.delivery_area);
-  const pickupLat = toNum(row.pickup_lat);
-  const pickupLng = toNum(row.pickup_lng);
-  let stage = "TO_PICKUP";
-  if (row.delivery_status === "PICKED_UP" || row.delivery_status === "IN_TRANSIT") {
-    stage = "TO_CUSTOMER";
-  } else if (row.arrived_pickup_at) {
-    stage = "AT_PICKUP";
-  }
-  const riderLoc = await db.queryOne(
-    "SELECT latitude, longitude FROM rider_latest_location WHERE rider_id = $1 LIMIT 1",
-    [riderId]
-  );
-  const fromLat = riderLoc ? toNum(riderLoc.latitude) : pickupLat;
-  const fromLng = riderLoc ? toNum(riderLoc.longitude) : pickupLng;
-  const targetLat = stage === "TO_CUSTOMER" ? dropoff.lat : pickupLat;
-  const targetLng = stage === "TO_CUSTOMER" ? dropoff.lng : pickupLng;
-  const routeToActiveTarget = await estimateMotorcycleRoute(fromLat, fromLng, targetLat, targetLng);
-  return {
-    deliveryId: row.delivery_id,
-    orderId: row.order_id,
-    orderNumber: row.order_number,
-    orderCategory: row.order_category,
-    orderStatus: row.order_status,
-    deliveryStatus: row.delivery_status,
-    stage,
-    businessId: row.business_id,
-    businessName: row.business_name,
-    businessPhone: row.business_phone,
-    businessArea: row.business_area,
-    businessAddress: row.business_address,
-    pickupLat,
-    pickupLng,
-    customerName: row.customer_name,
-    customerPhone: row.customer_phone,
-    deliveryArea: row.delivery_area,
-    deliveryAddress: row.delivery_address,
-    deliveryInstructions: row.delivery_instructions,
-    dropoffLat: dropoff.lat,
-    dropoffLng: dropoff.lng,
-    requiresPharmacistConfirmation: toBool(row.requires_pharmacist_confirmation),
-    requiresPrescriptionValidation: toBool(row.requires_prescription_validation),
-    prescriptionVerified: toBool(row.prescription_verified),
-    estimatedMinutes: toInt(row.estimated_minutes),
-    estimatedEarningsKobo: toInt(row.estimated_earnings_kobo, 6e4),
-    isApproachingDestination: toBool(row.is_approaching_destination),
-    arrivedPickupAt: row.arrived_pickup_at,
-    pickedUpAt: row.picked_up_at,
-    arrivedDropoffAt: row.arrived_dropoff_at,
-    completedAt: row.completed_at,
-    items: itemsRes.rows.map((i) => ({
-      id: i.id,
-      itemName: i.item_name,
-      quantity: toInt(i.quantity)
-    })),
-    routeToActiveTarget
-  };
-}
-async function confirmArrivedAtPickup(riderId, deliveryId, coords) {
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const res = await withTransaction(async (tx) => {
-    const row = await tx.queryOne(
-      `SELECT dr.id, dr.order_id, dr.rider_id, dr.status, b.latitude AS pickup_lat, b.longitude AS pickup_lng
-       FROM delivery_requests dr
-       JOIN orders o ON o.id = dr.order_id
-       JOIN businesses b ON b.id = o.business_id
-       WHERE dr.id = $1 FOR UPDATE`,
-      [deliveryId]
-    );
-    if (!row) throw new NotFoundError("Delivery not found.");
-    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
-    if (row.status !== "ASSIGNED") {
-      throw new ConflictError(`Cannot mark pickup arrival when delivery is ${row.status}.`);
-    }
-    const proximityMeters = coords?.latitude !== void 0 && coords?.longitude !== void 0 ? Math.round(
-      haversineDistanceMeters(
-        coords.latitude,
-        coords.longitude,
-        toNum(row.pickup_lat),
-        toNum(row.pickup_lng)
-      )
-    ) : null;
-    await tx.execute(
-      `UPDATE delivery_requests SET arrived_pickup_at = COALESCE(arrived_pickup_at, $1), updated_at = $1 WHERE id = $2`,
-      [nowIso, deliveryId]
-    );
-    await tx.execute(
-      `UPDATE rider_profiles SET operational_state = 'AT_PICKUP', updated_at = $1 WHERE id = $2`,
-      [nowIso, riderId]
-    );
-    return { orderId: row.order_id, proximityMeters };
-  });
-  publishRealtimeEvent(`order:${res.orderId}`, "delivery:arrived_pickup", {
-    deliveryId,
-    orderId: res.orderId,
-    proximityMeters: res.proximityMeters,
-    withinGeofence: res.proximityMeters !== null ? res.proximityMeters <= PICKUP_PROXIMITY_METERS : null
-  });
-  return { arrivedPickupAt: nowIso, proximityMeters: res.proximityMeters };
-}
-async function confirmOrderPickedUp(riderId, deliveryId, proofNote) {
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const out = await withTransaction(async (tx) => {
-    const row = await tx.queryOne(
-      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, o.order_category,
-              o.status AS order_status, o.requires_prescription_validation, o.prescription_verified,
-              dr.rider_id, rp.full_name AS rider_name, dr.status AS delivery_status, dr.emergency_status
-       FROM delivery_requests dr
-       JOIN orders o ON o.id = dr.order_id
-       JOIN rider_profiles rp ON rp.id = dr.rider_id
-       WHERE dr.id = $1 FOR UPDATE`,
-      [deliveryId]
-    );
-    if (!row) throw new NotFoundError("Delivery not found.");
-    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
-    if (row.delivery_status !== "ASSIGNED") {
-      throw new ConflictError(`Cannot confirm pickup when delivery is ${row.delivery_status}.`);
-    }
-    const rescueHandoverAllowed = Boolean(row.emergency_status) && row.order_status === "OUT_FOR_DELIVERY";
-    if (!rescueHandoverAllowed && row.order_status !== "READY" && row.order_status !== "READY_FOR_DISPATCH") {
-      throw new ConflictError(
-        `Merchant has not released this order for collection yet (order status: ${row.order_status}).`
-      );
-    }
-    if (row.order_category === "PHARMACY" && toBool(row.requires_prescription_validation) && !toBool(row.prescription_verified)) {
-      throw new ForbiddenError("Cannot pick up pharmacy order without verified pharmacist prescription sign-off.");
-    }
-    await tx.execute(
-      `UPDATE delivery_requests
-       SET status = 'IN_TRANSIT',
-           arrived_pickup_at = COALESCE(arrived_pickup_at, $1),
-           picked_up_at = $1,
-           proof_note = COALESCE($2, proof_note),
-           updated_at = $1
-       WHERE id = $3`,
-      [nowIso, proofNote ?? null, deliveryId]
-    );
-    await tx.execute(
-      `UPDATE orders SET status = 'OUT_FOR_DELIVERY', updated_at = $1 WHERE id = $2`,
-      [nowIso, row.order_id]
-    );
-    await tx.execute(
-      `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
-       VALUES ($1, $2, 'OUT_FOR_DELIVERY', $3, $4, $5)`,
-      [
-        crypto26.randomUUID(),
-        row.order_id,
-        proofNote ? `Picked up by rider (${proofNote})` : "Picked up by rider and en route to customer.",
-        row.rider_name,
-        nowIso
-      ]
-    );
-    await tx.execute(
-      `UPDATE rider_profiles SET operational_state = 'TRAVELLING_TO_CUSTOMER', updated_at = $1 WHERE id = $2`,
-      [nowIso, riderId]
-    );
-    return {
-      orderId: row.order_id,
-      orderNumber: row.order_number,
-      customerId: row.customer_id
-    };
-  });
-  await createNotificationSafe({
-    userId: out.customerId,
-    title: `Out for Delivery \xB7 ${out.orderNumber}`,
-    message: "Your rider has picked up your order and is now on the way to you.",
-    category: "ORDER"
-  });
-  publishRealtimeEvent(`order:${out.orderId}`, "delivery:picked_up", {
-    deliveryId,
-    orderId: out.orderId,
-    status: "OUT_FOR_DELIVERY"
-  });
-  publishRealtimeEvent("ops:dispatch", "delivery:picked_up", {
-    deliveryId,
-    orderId: out.orderId,
-    riderId
-  });
-  return { orderId: out.orderId, orderNumber: out.orderNumber };
-}
-async function confirmArrivedAtDropoff(riderId, deliveryId) {
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const out = await withTransaction(async (tx) => {
-    const row = await tx.queryOne(
-      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, dr.rider_id, dr.status
-       FROM delivery_requests dr
-       JOIN orders o ON o.id = dr.order_id
-       WHERE dr.id = $1 FOR UPDATE`,
-      [deliveryId]
-    );
-    if (!row) throw new NotFoundError("Delivery not found.");
-    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
-    if (row.status !== "PICKED_UP" && row.status !== "IN_TRANSIT") {
-      throw new ConflictError(`Cannot mark drop-off arrival when delivery is ${row.status}.`);
-    }
-    await tx.execute(
-      `UPDATE delivery_requests
-       SET status = 'IN_TRANSIT',
-           is_approaching_destination = TRUE,
-           estimated_minutes = 2,
-           arrived_dropoff_at = COALESCE(arrived_dropoff_at, $1),
-           updated_at = $1
-       WHERE id = $2`,
-      [nowIso, deliveryId]
-    );
-    return {
-      orderId: row.order_id,
-      orderNumber: row.order_number,
-      customerId: row.customer_id
-    };
-  });
-  await createNotificationSafe({
-    userId: out.customerId,
-    title: `W\xE0 N\xEDt\xF2s\xED! Rider Arriving \xB7 ${out.orderNumber}`,
-    message: "Your N\xEDt\xF2s\xED rider has arrived at your drop-off location.",
-    category: "ORDER"
-  });
-  publishRealtimeEvent(`order:${out.orderId}`, "delivery:arrived_dropoff", {
-    deliveryId,
-    orderId: out.orderId
-  });
-}
-async function completeDelivery(riderId, deliveryId, proofNote) {
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const out = await withTransaction(async (tx) => {
-    const row = await tx.queryOne(
-      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, dr.rider_id,
-              rp.full_name AS rider_name, dr.status AS delivery_status,
-              o.status AS order_status, dr.estimated_earnings_kobo
-       FROM delivery_requests dr
-       JOIN orders o ON o.id = dr.order_id
-       JOIN rider_profiles rp ON rp.id = dr.rider_id
-       WHERE dr.id = $1 FOR UPDATE`,
-      [deliveryId]
-    );
-    if (!row) throw new NotFoundError("Delivery not found.");
-    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
-    if (row.delivery_status !== "PICKED_UP" && row.delivery_status !== "IN_TRANSIT") {
-      throw new ConflictError(
-        `Delivery must be picked up / in transit before completion (current status: ${row.delivery_status}).`
-      );
-    }
-    await tx.execute(
-      `UPDATE delivery_requests
-       SET status = 'DELIVERED',
-           is_approaching_destination = FALSE,
-           completed_at = $1,
-           proof_note = COALESCE($2, proof_note),
-           updated_at = $1
-       WHERE id = $3`,
-      [nowIso, proofNote ?? "Delivered to customer", deliveryId]
-    );
-    await tx.execute(
-      `UPDATE orders SET status = 'DELIVERED', updated_at = $1 WHERE id = $2`,
-      [nowIso, row.order_id]
-    );
-    await tx.execute(
-      `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
-       VALUES ($1, $2, 'DELIVERED', $3, $4, $5)`,
-      [
-        crypto26.randomUUID(),
-        row.order_id,
-        proofNote || "Delivered to customer and confirmed by rider.",
-        row.rider_name,
-        nowIso
-      ]
-    );
-    await tx.execute(
-      `UPDATE rider_profiles
-       SET availability_status = 'ONLINE',
-           operational_state = 'ONLINE_AVAILABLE',
-           idle_since_at = $1,
-           completed_deliveries_count = completed_deliveries_count + 1,
-           last_active_at = $1,
-           updated_at = $1
-       WHERE id = $2`,
-      [nowIso, riderId]
-    );
-    await tx.execute(
-      `UPDATE rider_latest_location SET active_delivery_id = NULL WHERE rider_id = $1`,
-      [riderId]
-    );
-    return {
-      orderId: row.order_id,
-      orderNumber: row.order_number,
-      customerId: row.customer_id,
-      earningsKobo: toInt(row.estimated_earnings_kobo, 6e4)
-    };
-  });
-  await createNotificationSafe({
-    userId: out.customerId,
-    title: `Delivered \xB7 ${out.orderNumber}`,
-    message: "Your N\xEDt\xF2s\xED order has been delivered. Thank you for ordering locally in Osogbo.",
-    category: "ORDER"
-  });
-  emitStructuredLog("info", "dispatch_delivery_completed", {
-    tag: "[DISPATCH]",
-    message: `[DISPATCH] Delivery completed \u2014 rider returned to ONLINE_AVAILABLE`,
-    deliveryId,
-    orderId: out.orderId,
-    orderNumber: out.orderNumber,
-    riderId,
-    deliveryStatus: "DELIVERED"
-  });
-  await Promise.allSettled([
-    publishRealtimeEvent(`rider:${riderId}`, "delivery:updated", {
-      deliveryId,
-      orderId: out.orderId,
-      status: "DELIVERED"
-    }),
-    publishRealtimeEvent(`order:${out.orderId}`, "delivery:completed", {
-      deliveryId,
-      orderId: out.orderId,
-      status: "DELIVERED"
-    }),
-    publishRealtimeEvent("ops:dispatch", "delivery:completed", {
-      deliveryId,
-      orderId: out.orderId,
-      riderId
-    })
-  ]);
-  await flushRealtimeBroadcasts();
-  return {
-    orderId: out.orderId,
-    orderNumber: out.orderNumber,
-    earningsKobo: out.earningsKobo
-  };
-}
-async function reportDeliveryIssue(riderId, deliveryId, issueType, details) {
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const out = await withTransaction(async (tx) => {
-    const row = await tx.queryOne(
-      `SELECT dr.id, dr.order_id, o.order_number, o.customer_id, dr.rider_id
-       FROM delivery_requests dr
-       JOIN orders o ON o.id = dr.order_id
-       WHERE dr.id = $1 FOR UPDATE`,
-      [deliveryId]
-    );
-    if (!row) throw new NotFoundError("Delivery not found.");
-    if (row.rider_id !== riderId) throw new ForbiddenError("Not authorized for this delivery.");
-    await tx.execute(
-      `UPDATE delivery_requests
-       SET status = 'ISSUE_REPORTED',
-           issue_report = $1,
-           updated_at = $2
-       WHERE id = $3`,
-      [`[${issueType}] ${details}`, nowIso, deliveryId]
-    );
-    return {
-      orderId: row.order_id,
-      orderNumber: row.order_number,
-      customerId: row.customer_id
-    };
-  });
-  await createNotificationSafe({
-    userId: out.customerId,
-    title: `Delivery Update \xB7 ${out.orderNumber}`,
-    message: `Your rider flagged a delivery issue (${issueType.toLowerCase().replace(/_/g, " ")}): ${details}`,
-    category: "ORDER"
-  });
-  publishRealtimeEvent("ops:dispatch", "delivery:issue_reported", {
-    deliveryId,
-    orderId: out.orderId,
-    riderId,
-    issueType,
-    details
-  });
-}
-
-// src/server/routes/riderRoutes.ts
 init_routingService();
 init_storageService();
 init_adminService();
@@ -16859,6 +17203,45 @@ riderRouter.post(
       missingBroadcastVars: diagnostics.missingBroadcastVars
     });
     res.json(sessionInfo);
+  })
+);
+var mobileTelemetrySchema = z6.object({
+  entries: z6.array(
+    z6.object({
+      level: z6.enum(["info", "warn", "error"]),
+      event: z6.string().trim().min(1).max(120),
+      message: z6.string().trim().min(1).max(500),
+      route: z6.string().trim().max(200).nullable().optional(),
+      statusCode: z6.number().int().min(0).max(999).nullable().optional(),
+      orderId: z6.string().trim().max(100).nullable().optional(),
+      details: z6.record(z6.string(), z6.unknown()).optional(),
+      createdAt: z6.string().trim().max(64).optional()
+    })
+  ).min(1).max(25)
+});
+riderRouter.post(
+  "/telemetry",
+  riderWriteLimiter,
+  asyncHandler(async (req, res) => {
+    const ctx = await requireRiderIdentity(req);
+    const parsed = mobileTelemetrySchema.parse(req.body);
+    const workspace = await getRiderWorkspaceByUserId(ctx.user.id).catch(() => null);
+    const inserted = await recordDiagnosticEvents(
+      parsed.entries.map((entry) => ({
+        source: "MOBILE_APP",
+        level: entry.level,
+        event: entry.event,
+        message: entry.message,
+        riderId: ctx.riderId,
+        riderName: workspace?.rider.fullName ?? ctx.user.fullName,
+        orderId: entry.orderId ?? null,
+        route: entry.route ?? null,
+        statusCode: entry.statusCode ?? null,
+        details: entry.details,
+        createdAt: entry.createdAt
+      }))
+    );
+    res.status(201).json({ accepted: inserted });
   })
 );
 var base64PhotoSchema = z6.object({
@@ -17339,7 +17722,7 @@ function createApiApp() {
       if (cronSecret && bearerToken) {
         const expected = Buffer.from(cronSecret, "utf8");
         const provided = Buffer.from(bearerToken, "utf8");
-        hasValidCronSecret = expected.length === provided.length && crypto27.timingSafeEqual(expected, provided);
+        hasValidCronSecret = expected.length === provided.length && crypto28.timingSafeEqual(expected, provided);
       }
       if (!hasValidCronSecret) {
         if (req.authUser) {

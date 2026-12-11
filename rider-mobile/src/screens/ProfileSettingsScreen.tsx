@@ -18,6 +18,7 @@ interface ProfileSettingsScreenProps {
   onBack: () => void;
   onUpdated: () => Promise<void>;
   onUpdatePhoto: () => void;
+  onOpenDevTools: () => void;
   onLogout: () => Promise<void>;
 }
 
@@ -26,6 +27,7 @@ export function ProfileSettingsScreen({
   onBack,
   onUpdated,
   onUpdatePhoto,
+  onOpenDevTools,
   onLogout,
 }: ProfileSettingsScreenProps) {
   const notify = useNotify();
@@ -140,6 +142,10 @@ export function ProfileSettingsScreen({
 
         <TouchableOpacity style={styles.secondaryBtn} onPress={onUpdatePhoto}>
           <Text style={styles.secondaryBtnText}>Replace Motorcycle Ownership Photo (Triggers Reapproval)</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.secondaryBtn} onPress={onOpenDevTools}>
+          <Text style={styles.secondaryBtnText}>Open Rider DevTools (Logs, GPS &amp; Flow Check)</Text>
         </TouchableOpacity>
       </View>
 

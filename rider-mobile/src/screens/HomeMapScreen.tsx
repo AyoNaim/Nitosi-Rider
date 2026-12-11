@@ -9,9 +9,10 @@ import {
 } from 'react-native';
 import MapLibreGL from '@maplibre/maplibre-react-native';
 import * as Location from 'expo-location';
-import { AlertTriangle, WifiOff, Navigation2, Clock, RefreshCw, User } from 'lucide-react-native';
+import { AlertTriangle, WifiOff, Navigation2, Clock, RefreshCw, User, Terminal } from 'lucide-react-native';
 import { MAPLIBRE_STYLE_URL, NITOSI_COLORS, OSOGBO_DEFAULT_CENTER } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { logMobileDiagnostic, recordMobileGpsTelemetry } from '../lib/diagnostics';
 import { useNotify } from '../notifications';
 import type { DeliveryOffer, RiderProfile } from '../types';
 
@@ -36,6 +37,7 @@ interface HomeMapScreenProps {
   onSyncGpsAndJobs: () => Promise<void>;
   onOpenOffer: (offer: DeliveryOffer) => void;
   onOpenSos: () => void;
+  onOpenDevTools: () => void;
   onOpenHistory: () => void;
   onOpenProfile: () => void;
 }
@@ -55,6 +57,7 @@ export function HomeMapScreen({
   onSyncGpsAndJobs,
   onOpenOffer,
   onOpenSos,
+  onOpenDevTools,
   onOpenHistory,
   onOpenProfile,
 }: HomeMapScreenProps) {
@@ -159,6 +162,17 @@ export function HomeMapScreen({
         }
 
         // Never fall back to hardcoded OSOGBO_DEFAULT_CENTER coordinates when genuine GPS is absent
+        if (lat !== undefined && lng !== undefined) {
+          recordMobileGpsTelemetry({
+            fix: {
+              latitude: lat,
+              longitude: lng,
+              accuracy: acc,
+              recordedAt: new Date().toISOString(),
+              source: 'go_online',
+            },
+          });
+        }
         await riderApi.goOnline(
           lat !== undefined && lng !== undefined
             ? {
@@ -171,6 +185,16 @@ export function HomeMapScreen({
                 locationPermissionGranted: true,
               },
         );
+        logMobileDiagnostic({
+          level: lat !== undefined && lng !== undefined ? 'info' : 'warn',
+          category: 'FLOW',
+          event: 'rider_toggled_online',
+          message:
+            lat !== undefined && lng !== undefined
+              ? `Rider went ONLINE with GPS ±${Math.round(acc)}m`
+              : 'Rider went ONLINE without initial GPS fix',
+          details: { hasGpsFix: lat !== undefined && lng !== undefined, accuracyMeters: Math.round(acc) },
+        });
         await onRefresh();
         notify.success('You are now online.', { dedupeKey: 'availability', haptic: true });
       }
@@ -242,10 +266,20 @@ export function HomeMapScreen({
                 </Text>
               ) : null}
             </View>
-            <TouchableOpacity style={styles.sosBtn} onPress={onOpenSos} accessibilityLabel="Emergency SOS Beacon">
-              <AlertTriangle size={18} color={NITOSI_COLORS.white} />
-              <Text style={styles.sosBtnText}>SOS</Text>
-            </TouchableOpacity>
+            <View style={styles.headerActionsCol}>
+              <TouchableOpacity style={styles.sosBtn} onPress={onOpenSos} accessibilityLabel="Emergency SOS Beacon">
+                <AlertTriangle size={18} color={NITOSI_COLORS.white} />
+                <Text style={styles.sosBtnText}>SOS</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.logsBtn}
+                onPress={onOpenDevTools}
+                accessibilityLabel="Open Rider DevTools Logs"
+              >
+                <Terminal size={13} color={NITOSI_COLORS.obsidian} />
+                <Text style={styles.logsBtnText}>DevTools</Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           {(!networkConnected || !gpsAvailable || Boolean(gpsWarning) || queuedActionCount > 0) && (
@@ -395,16 +429,29 @@ const styles = StyleSheet.create({
   stateTitle: { fontSize: 18, fontWeight: '700', color: NITOSI_COLORS.obsidian, marginTop: 2 },
   metaText: { fontSize: 12, color: NITOSI_COLORS.charcoal, marginTop: 2 },
   gpsSyncText: { fontSize: 11, color: NITOSI_COLORS.sageDark, fontWeight: '600', marginTop: 3 },
+  headerActionsCol: { gap: 6, alignItems: 'flex-end' },
   sosBtn: {
     backgroundColor: NITOSI_COLORS.red,
     borderRadius: 8,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 9,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
   sosBtnText: { color: NITOSI_COLORS.white, fontWeight: '800', fontSize: 13 },
+  logsBtn: {
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.border,
+    borderRadius: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  logsBtnText: { color: NITOSI_COLORS.obsidian, fontWeight: '700', fontSize: 11 },
   alertStrip: {
     marginTop: 10,
     backgroundColor: NITOSI_COLORS.redBg,

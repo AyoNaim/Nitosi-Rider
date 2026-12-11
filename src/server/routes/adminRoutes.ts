@@ -29,6 +29,11 @@ import {
   simulateReadyOrderDispatch,
   triggerEmergencyRescueDrill,
 } from '../services/adminDispatchOverviewService';
+import {
+  clearDiagnosticLogs,
+  inspectRiderDispatchFlow,
+  listDiagnosticLogs,
+} from '../services/diagnosticsService';
 
 export const adminRouter = Router();
 
@@ -48,6 +53,39 @@ adminRouter.get(
       await runPendingBackgroundJobsThrottled(4_000);
     }
     res.json(await getAdminDispatchOverview());
+  }),
+);
+
+adminRouter.get(
+  '/dispatch/logs',
+  asyncHandler(async (req, res) => {
+    const logs = await listDiagnosticLogs({
+      source: typeof req.query.source === 'string' ? req.query.source : undefined,
+      level: typeof req.query.level === 'string' ? req.query.level : undefined,
+      riderId: typeof req.query.riderId === 'string' ? req.query.riderId : undefined,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      limit: typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined,
+    });
+    res.json({ logs });
+  }),
+);
+
+adminRouter.delete(
+  '/dispatch/logs',
+  asyncHandler(async (_req, res) => {
+    const deletedCount = await clearDiagnosticLogs();
+    res.json({ deletedCount });
+  }),
+);
+
+adminRouter.get(
+  '/dispatch/riders/:riderId/inspect',
+  asyncHandler(async (req, res) => {
+    if (isServerlessRuntime()) {
+      await runPendingBackgroundJobsThrottled(4_000);
+    }
+    const snapshot = await inspectRiderDispatchFlow(String(req.params.riderId));
+    res.json(snapshot);
   }),
 );
 

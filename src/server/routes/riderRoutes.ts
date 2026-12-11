@@ -53,6 +53,7 @@ import { estimateMotorcycleRoute } from '../services/routingService';
 import { MAX_VERIFICATION_IMAGE_BYTES } from '../services/storageService';
 import { recordAuditLogSafe } from '../services/adminService';
 import { getRealtimeServerDiagnostics, issueRiderSupabaseRealtimeToken } from '../services/realtimeService';
+import { recordDiagnosticEvents } from '../services/diagnosticsService';
 import { isServerlessRuntime } from '../config/env';
 import { runPendingBackgroundJobsThrottled } from '../services/jobScheduler';
 
@@ -177,6 +178,50 @@ riderRouter.post(
       missingBroadcastVars: diagnostics.missingBroadcastVars,
     });
     res.json(sessionInfo);
+  }),
+);
+
+const mobileTelemetrySchema = z.object({
+  entries: z
+    .array(
+      z.object({
+        level: z.enum(['info', 'warn', 'error']),
+        event: z.string().trim().min(1).max(120),
+        message: z.string().trim().min(1).max(500),
+        route: z.string().trim().max(200).nullable().optional(),
+        statusCode: z.number().int().min(0).max(999).nullable().optional(),
+        orderId: z.string().trim().max(100).nullable().optional(),
+        details: z.record(z.string(), z.unknown()).optional(),
+        createdAt: z.string().trim().max(64).optional(),
+      }),
+    )
+    .min(1)
+    .max(25),
+});
+
+riderRouter.post(
+  '/telemetry',
+  riderWriteLimiter,
+  asyncHandler(async (req, res) => {
+    const ctx = await requireRiderIdentity(req);
+    const parsed = mobileTelemetrySchema.parse(req.body);
+    const workspace = await getRiderWorkspaceByUserId(ctx.user.id).catch(() => null);
+    const inserted = await recordDiagnosticEvents(
+      parsed.entries.map((entry) => ({
+        source: 'MOBILE_APP' as const,
+        level: entry.level,
+        event: entry.event,
+        message: entry.message,
+        riderId: ctx.riderId,
+        riderName: workspace?.rider.fullName ?? ctx.user.fullName,
+        orderId: entry.orderId ?? null,
+        route: entry.route ?? null,
+        statusCode: entry.statusCode ?? null,
+        details: entry.details,
+        createdAt: entry.createdAt,
+      })),
+    );
+    res.status(201).json({ accepted: inserted });
   }),
 );
 
