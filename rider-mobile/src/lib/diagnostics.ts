@@ -22,6 +22,7 @@ export interface MobileDiagnosticEntry {
   message: string;
   route?: string | null;
   statusCode?: number | null;
+  orderId?: string | null;
   durationMs?: number | null;
   details?: Record<string, unknown>;
   createdAt: string;
@@ -71,6 +72,7 @@ const remoteQueue: Array<{
   message: string;
   route?: string | null;
   statusCode?: number | null;
+  orderId?: string | null;
   details?: Record<string, unknown>;
   createdAt: string;
 }> = [];
@@ -224,6 +226,7 @@ export function logMobileDiagnostic(input: {
   message: string;
   route?: string | null;
   statusCode?: number | null;
+  orderId?: string | null;
   durationMs?: number | null;
   details?: Record<string, unknown>;
   skipRemote?: boolean;
@@ -242,6 +245,7 @@ export function logMobileDiagnostic(input: {
     message: input.message,
     route: input.route ?? null,
     statusCode: input.statusCode ?? null,
+    orderId: input.orderId ?? null,
     durationMs: input.durationMs ?? null,
     details: cleanDetails,
     createdAt,
@@ -263,6 +267,7 @@ export function logMobileDiagnostic(input: {
       message: input.message,
       route: input.route ?? null,
       statusCode: input.statusCode ?? null,
+      orderId: input.orderId ?? null,
       details: cleanDetails
         ? {
             category: input.category,
