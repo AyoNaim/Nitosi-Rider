@@ -7,10 +7,16 @@ on:
         description: OTA update summary shown in Expo dashboard
         required: false
         default: Rider mobile JS/UI update
+      allow_native_override:
+        description: Allow publishing JS OTA even if native config files changed in commit
+        required: false
+        type: boolean
+        default: false
   push:
     paths:
       - 'rider-mobile/src/**'
       - 'rider-mobile/App.tsx'
+      - 'rider-mobile/tsconfig.json'
       - 'rider-mobile/assets/**'
 
 concurrency:
@@ -27,38 +33,68 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-      - name: Check EXPO_TOKEN configuration
-        id: token_check
+      - name: Verify EXPO_TOKEN is configured (fail explicitly if missing)
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN || vars.EXPO_TOKEN }}
         run: |
           if [ -z "$EXPO_TOKEN" ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "EXPO_TOKEN secret is not set; skipping OTA publish. Add EXPO_TOKEN in GitHub Repository Secrets to enable automatic OTA pushes."
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "::error::EXPO_TOKEN secret is not set. EAS OTA publish CANNOT succeed without EXPO_TOKEN."
+            exit 1
+          fi
+          echo "EXPO_TOKEN verified."
+
+      - name: Check native compatibility & OTA/APK separation
+        id: native_guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_OVERRIDE: ${{ github.event.inputs.allow_native_override || 'false' }}
+        run: |
+          PROJECT_ID=$(node -e "console.log(require('./app.json').expo.extra.eas.projectId)")
+          RUNTIME_VER=$(node -e "console.log(require('./app.json').expo.runtimeVersion)")
+          MANIFEST_CHANNEL=$(node -e "console.log(require('./app.json').expo.updates?.requestHeaders?.['expo-channel-name'] || '')")
+          echo "project_id=$PROJECT_ID" >> "$GITHUB_OUTPUT"
+          echo "runtime_version=$RUNTIME_VER" >> "$GITHUB_OUTPUT"
+          echo "channel=$MANIFEST_CHANNEL" >> "$GITHUB_OUTPUT"
+
+          if [ "$MANIFEST_CHANNEL" != "production" ]; then
+            echo "::error::rider-mobile/app.json expo-channel-name is '$MANIFEST_CHANNEL' (expected 'production')."
+            exit 1
           fi
 
+          if [ "$EVENT_NAME" = "push" ] && git rev-parse HEAD~1 >/dev/null 2>&1; then
+            CHANGED_NATIVE=$(git diff --name-only HEAD~1 HEAD -- app.json eas.json package.json package-lock.json plugins android || true)
+            if [ -n "$CHANGED_NATIVE" ]; then
+              echo "::warning::Native-affecting files changed alongside JS update ($CHANGED_NATIVE). Build Nitosi Rider Release APK will handle native APK changes."
+              if git diff HEAD~1 HEAD -- app.json | grep -q '"runtimeVersion"'; then
+                echo "::error::runtimeVersion in rider-mobile/app.json changed in this push; rebuild the APK first or trigger workflow_dispatch intentionally."
+                exit 1
+              fi
+            fi
+          fi
+
+          echo "EAS Project ID: $PROJECT_ID"
+          echo "Target Channel: $MANIFEST_CHANNEL"
+          echo "Target Branch: production"
+          echo "Runtime Version: $RUNTIME_VER"
+
       - name: Setup Node.js 20
-        if: steps.token_check.outputs.enabled == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
       - name: Install mobile dependencies
-        if: steps.token_check.outputs.enabled == 'true'
         run: npm ci --legacy-peer-deps --no-audit --no-fund
 
       - name: Typecheck mobile app
-        if: steps.token_check.outputs.enabled == 'true'
         run: npx tsc --noEmit
 
       - name: Write rider-mobile .env
-        if: steps.token_check.outputs.enabled == 'true'
         env:
           EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL || 'https://nitosi-rider.vercel.app' }}
-          EXPO_PUBLIC_WS_URL: ${{ vars.EXPO_PUBLIC_WS_URL || secrets.EXPO_PUBLIC_WS_URL || 'wss://nitosi-rider.vercel.app/ws/realtime' }}
+          EXPO_PUBLIC_WS_URL: ${{ vars.EXPO_PUBLIC_WS_URL || secrets.EXPO_PUBLIC_WS_URL || '' }}
           EXPO_PUBLIC_MAPLIBRE_STYLE_URL: ${{ vars.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || secrets.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || 'https://tiles.openfreemap.org/styles/liberty' }}
         run: |
           cat <<EOF > .env
@@ -67,9 +103,83 @@ jobs:
           EXPO_PUBLIC_MAPLIBRE_STYLE_URL=$EXPO_PUBLIC_MAPLIBRE_STYLE_URL
           EOF
 
-      - name: Publish OTA update to production channel
-        if: steps.token_check.outputs.enabled == 'true'
+      - name: Ensure EAS channel 'production' exists and points to branch 'production'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN || vars.EXPO_TOKEN }}
+        run: |
+          CHANNEL_JSON=$(npx --yes eas-cli@latest channel:view production --json --non-interactive 2>/dev/null || true)
+          if [ -z "$CHANNEL_JSON" ]; then
+            echo "EAS channel 'production' not found. Creating channel 'production'..."
+            npx --yes eas-cli@latest channel:create production --non-interactive
+            npx --yes eas-cli@latest channel:edit production --branch production --non-interactive
+          else
+            LINKED_BRANCH=$(echo "$CHANNEL_JSON" | node -e "
+              const fs = require('fs');
+              try {
+                const d = JSON.parse(fs.readFileSync(0, 'utf8'));
+                const branches = Array.isArray(d.branchMapping?.data) ? d.branchMapping.data : [];
+                const match = branches.find((b) => b.branchId || b.branchName);
+                const name = d.branch?.name || (d.branches && d.branches[0]?.name) || match?.branchName || '';
+                console.log(name);
+              } catch { console.log(''); }
+            ")
+            echo "Current channel 'production' mapped branch: ${LINKED_BRANCH:-unknown}"
+            if [ "$LINKED_BRANCH" != "production" ]; then
+              echo "Pointing EAS channel 'production' -> branch 'production'..."
+              npx --yes eas-cli@latest channel:edit production --branch production --non-interactive
+            fi
+          fi
+          npx --yes eas-cli@latest channel:view production --non-interactive
+
+      - name: Publish OTA update to branch 'production' (serving channel 'production')
+        id: eas_publish
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN || vars.EXPO_TOKEN }}
           UPDATE_MSG: ${{ github.event.inputs.message || github.event.head_commit.message || 'Nitosi Rider OTA update' }}
-        run: npx --yes eas-cli update --branch production --platform android --non-interactive --message "$UPDATE_MSG"
+        run: |
+          set -o pipefail
+          npx --yes eas-cli@latest update \
+            --branch production \
+            --platform android \
+            --non-interactive \
+            --json \
+            --message "$UPDATE_MSG" | tee /tmp/eas-update-result.json
+
+          node -e "
+            const fs = require('fs');
+            const raw = fs.readFileSync('/tmp/eas-update-result.json', 'utf8');
+            const parsed = JSON.parse(raw);
+            const list = Array.isArray(parsed) ? parsed : [parsed];
+            const androidUpdate = list.find((u) => u && u.platform === 'android') || list[0];
+            if (!androidUpdate || !androidUpdate.id || !androidUpdate.group) {
+              console.error('EAS update did not return a valid Android update ID / group ID:', raw);
+              process.exit(1);
+            }
+            console.log('Published Android OTA Update:');
+            console.log('  Update ID:     ', androidUpdate.id);
+            console.log('  Group ID:      ', androidUpdate.group);
+            console.log('  Branch:        ', androidUpdate.branch || 'production');
+            console.log('  RuntimeVersion:', androidUpdate.runtimeVersion);
+            console.log('  Platform:      ', androidUpdate.platform);
+            const out = process.env.GITHUB_OUTPUT;
+            if (out) {
+              fs.appendFileSync(out, 'update_id=' + androidUpdate.id + '\n');
+              fs.appendFileSync(out, 'group_id=' + androidUpdate.group + '\n');
+              fs.appendFileSync(out, 'published_runtime=' + androidUpdate.runtimeVersion + '\n');
+            }
+          "
+
+      - name: Write OTA deployment summary
+        if: always()
+        run: |
+          {
+            echo "### Nítòsí Rider OTA Update Summary"
+            echo "- **Project ID**: \`${{ steps.native_guard.outputs.project_id }}\`"
+            echo "- **Channel**: \`${{ steps.native_guard.outputs.channel }}\`"
+            echo "- **Branch**: \`production\`"
+            echo "- **Platform**: \`android\`"
+            echo "- **Runtime Version**: \`${{ steps.eas_publish.outputs.published_runtime || steps.native_guard.outputs.runtime_version }}\`"
+            echo "- **Update Group ID**: \`${{ steps.eas_publish.outputs.group_id || 'N/A' }}\`"
+            echo "- **Android Update ID**: \`${{ steps.eas_publish.outputs.update_id || 'N/A' }}\`"
+            echo "- **Commit**: \`${{ github.sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

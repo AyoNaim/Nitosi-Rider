@@ -28,6 +28,16 @@ export interface RiderRealtimeTokenResponse {
   accessToken?: string;
 }
 
+export const REALTIME_RLS_REMEDIATION_SQL = `-- Run in Supabase Dashboard -> SQL Editor (as postgres / project owner)
+DROP POLICY IF EXISTS "nitosi_rider_private_realtime_read" ON realtime.messages;
+CREATE POLICY "nitosi_rider_private_realtime_read"
+  ON realtime.messages
+  FOR SELECT
+  TO authenticated
+  USING (
+    realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+  );`;
+
 export function getRealtimeServerDiagnostics(): RealtimeServerDiagnostics {
   const supabaseUrl = process.env.SUPABASE_URL?.trim();
   const supabaseAnonKey = process.env.SUPABASE_ANON_KEY?.trim();
@@ -48,6 +58,120 @@ export function getRealtimeServerDiagnostics(): RealtimeServerDiagnostics {
     supabaseClientTokenConfigured: missingClientTokenVars.length === 0,
     missingBroadcastVars,
     missingClientTokenVars,
+  };
+}
+
+export async function inspectSupabaseRealtimeRls(
+  executor?: Pick<ReturnType<typeof getDb>, 'query' | 'queryOne'>,
+): Promise<Pick<
+  RealtimeServerDiagnostics,
+  | 'realtimeMessagesTableExists'
+  | 'realtimeMessagesRlsEnabled'
+  | 'realtimeSelectPolicyPresent'
+  | 'realtimePolicyNames'
+  | 'rlsStatus'
+  | 'remediationSql'
+>> {
+  try {
+    const db = executor ?? getDb();
+    const tbl = await db.queryOne<{ relrowsecurity: boolean }>(
+      `SELECT c.relrowsecurity
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'realtime'
+         AND c.relname = 'messages'
+       LIMIT 1`,
+    );
+
+    if (!tbl) {
+      return {
+        realtimeMessagesTableExists: false,
+        realtimeMessagesRlsEnabled: null,
+        realtimeSelectPolicyPresent: false,
+        realtimePolicyNames: [],
+        rlsStatus: 'NOT_APPLICABLE',
+        remediationSql: null,
+      };
+    }
+
+    const rlsEnabled = Boolean(tbl.relrowsecurity);
+    const policiesRes = await db.query<{
+      policyname: string;
+      cmd: string;
+      roles: string[] | string;
+    }>(
+      `SELECT policyname, cmd, roles
+       FROM pg_policies
+       WHERE schemaname = 'realtime'
+         AND tablename = 'messages'`,
+    );
+
+    const matchingPolicies = policiesRes.rows.filter((p) => {
+      const cmd = String(p.cmd || '').toUpperCase();
+      if (cmd !== 'SELECT' && cmd !== 'ALL') return false;
+      const rolesList = Array.isArray(p.roles)
+        ? p.roles.map((r) => String(r).toLowerCase())
+        : String(p.roles || '')
+            .replace(/^\{|\}$/g, '')
+            .split(',')
+            .map((r) => r.trim().toLowerCase())
+            .filter(Boolean);
+      return rolesList.includes('authenticated') || rolesList.includes('public');
+    });
+
+    const policyNames = matchingPolicies.map((p) => String(p.policyname));
+    const selectPolicyPresent = policyNames.length > 0;
+
+    if (!rlsEnabled) {
+      return {
+        realtimeMessagesTableExists: true,
+        realtimeMessagesRlsEnabled: false,
+        realtimeSelectPolicyPresent: selectPolicyPresent,
+        realtimePolicyNames: policyNames,
+        rlsStatus: 'RLS_DISABLED',
+        remediationSql: `ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;\n${REALTIME_RLS_REMEDIATION_SQL}`,
+      };
+    }
+
+    if (!selectPolicyPresent) {
+      return {
+        realtimeMessagesTableExists: true,
+        realtimeMessagesRlsEnabled: true,
+        realtimeSelectPolicyPresent: false,
+        realtimePolicyNames: [],
+        rlsStatus: 'POLICY_MISSING',
+        remediationSql: REALTIME_RLS_REMEDIATION_SQL,
+      };
+    }
+
+    return {
+      realtimeMessagesTableExists: true,
+      realtimeMessagesRlsEnabled: true,
+      realtimeSelectPolicyPresent: true,
+      realtimePolicyNames: policyNames,
+      rlsStatus: 'READY',
+      remediationSql: null,
+    };
+  } catch {
+    return {
+      realtimeMessagesTableExists: false,
+      realtimeMessagesRlsEnabled: null,
+      realtimeSelectPolicyPresent: false,
+      realtimePolicyNames: [],
+      rlsStatus: 'UNVERIFIED',
+      remediationSql: null,
+    };
+  }
+}
+
+export async function getRealtimeServerDiagnosticsWithRls(
+  executor?: Pick<ReturnType<typeof getDb>, 'query' | 'queryOne'>,
+): Promise<RealtimeServerDiagnostics> {
+  const base = getRealtimeServerDiagnostics();
+  const rls = await inspectSupabaseRealtimeRls(executor);
+  return {
+    ...base,
+    ...rls,
   };
 }
 
@@ -327,8 +451,53 @@ export function publishRealtimeEvent(
 
 export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocketServer {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws/realtime' });
+  const heartbeatInterval = setInterval(() => {
+    for (const socket of wss.clients) {
+      const tracked = socket as WebSocket & { __nitosiIsAlive?: boolean };
+      if (tracked.__nitosiIsAlive === false) {
+        emitStructuredLog('warn', 'ws_client_heartbeat_timeout', {
+          tag: '[WS]',
+          message: '[WS] Terminating unresponsive WebSocket client (missed pong)',
+        });
+        socket.terminate();
+        continue;
+      }
+      tracked.__nitosiIsAlive = false;
+      try {
+        socket.ping();
+      } catch {
+        // ignore ping write race
+      }
+    }
+  }, 25_000);
+
+  const maybeUnref = (heartbeatInterval as unknown as { unref?: () => void }).unref;
+  if (typeof maybeUnref === 'function') {
+    maybeUnref.call(heartbeatInterval);
+  }
+
+  wss.on('close', () => {
+    clearInterval(heartbeatInterval);
+  });
 
   wss.on('connection', async (ws, req) => {
+    const connectedAtMs = Date.now();
+    const connectionId = crypto.randomUUID().slice(0, 8);
+    const trackedWs = ws as WebSocket & { __nitosiIsAlive?: boolean };
+    trackedWs.__nitosiIsAlive = true;
+
+    ws.on('pong', () => {
+      trackedWs.__nitosiIsAlive = true;
+    });
+
+    ws.on('error', (err) => {
+      emitStructuredLog('warn', 'ws_socket_error', {
+        tag: '[WS]',
+        message: `[WS] Socket error on connection ${connectionId}: ${err.message}`,
+        connectionId,
+      });
+    });
+
     try {
       const url = new URL(req.url || '/ws/realtime', 'http://localhost');
       const token =
@@ -337,19 +506,45 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocket
           ? req.headers.authorization.slice('Bearer '.length).trim()
           : '');
 
+      emitStructuredLog('info', 'ws_connection_attempt', {
+        tag: '[WS]',
+        message: `[WS] Incoming /ws/realtime handshake ${connectionId}`,
+        connectionId,
+        hasToken: Boolean(token),
+      });
+
       if (!token) {
+        emitStructuredLog('warn', 'ws_auth_missing_token', {
+          tag: '[WS]',
+          message: `[WS] Rejected connection ${connectionId}: missing auth token (4401)`,
+          connectionId,
+          closeCode: 4401,
+        });
         ws.close(4401, 'Authentication token required');
         return;
       }
 
       const payload = await verifyAuthToken(token);
       if (!payload) {
+        emitStructuredLog('warn', 'ws_auth_invalid_token', {
+          tag: '[WS]',
+          message: `[WS] Rejected connection ${connectionId}: invalid or expired session token (4401)`,
+          connectionId,
+          closeCode: 4401,
+        });
         ws.close(4401, 'Invalid or expired session token');
         return;
       }
 
       const user = await loadAuthUserById(payload.sub);
       if (!user) {
+        emitStructuredLog('warn', 'ws_auth_user_unavailable', {
+          tag: '[WS]',
+          message: `[WS] Rejected connection ${connectionId}: user unavailable (4403)`,
+          connectionId,
+          userId: payload.sub,
+          closeCode: 4403,
+        });
         ws.close(4403, 'User account unavailable');
         return;
       }
@@ -361,6 +556,7 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocket
       };
 
       // Auto-subscribe to authorized default channel
+      let riderId: string | null = null;
       if (user.role === 'ADMIN') {
         client.channels.add('ops:dispatch');
       } else if (user.role === 'RIDER') {
@@ -370,11 +566,21 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocket
           [user.id],
         );
         if (rider) {
+          riderId = rider.id;
           client.channels.add(`rider:${rider.id}`);
         }
       }
 
       wsClients.add(client);
+      emitStructuredLog('info', 'ws_client_connected', {
+        tag: '[WS]',
+        message: `[WS] Authenticated ${user.role} socket ${connectionId}`,
+        connectionId,
+        userId: user.id,
+        riderId,
+        subscribedChannels: Array.from(client.channels),
+      });
+
       ws.send(
         JSON.stringify({
           channel: 'system',
@@ -387,10 +593,28 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocket
       ws.on('message', async (raw) => {
         try {
           const msg = JSON.parse(raw.toString('utf8')) as { action?: string; channel?: string };
+          if (msg.action === 'ping') {
+            ws.send(
+              JSON.stringify({
+                channel: 'system',
+                event: 'pong',
+                data: {},
+                timestamp: new Date().toISOString(),
+              }),
+            );
+            return;
+          }
           if (msg.action === 'subscribe' && typeof msg.channel === 'string') {
             const allowed = await canSubscribeToChannel(user, msg.channel);
             if (allowed) {
               client.channels.add(msg.channel as RealtimeChannel);
+              emitStructuredLog('info', 'ws_channel_subscribed', {
+                tag: '[WS]',
+                message: `[WS] Subscribed ${connectionId} to ${msg.channel}`,
+                connectionId,
+                userId: user.id,
+                channel: msg.channel,
+              });
               ws.send(
                 JSON.stringify({
                   channel: msg.channel,
@@ -400,6 +624,13 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocket
                 }),
               );
             } else {
+              emitStructuredLog('warn', 'ws_channel_denied', {
+                tag: '[WS]',
+                message: `[WS] Denied ${connectionId} subscription to ${msg.channel}`,
+                connectionId,
+                userId: user.id,
+                channel: msg.channel,
+              });
               ws.send(
                 JSON.stringify({
                   channel: msg.channel,
@@ -415,10 +646,26 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocket
         }
       });
 
-      ws.on('close', () => {
+      ws.on('close', (code, reasonBuf) => {
         wsClients.delete(client);
+        const reason = reasonBuf ? reasonBuf.toString('utf8') : '';
+        emitStructuredLog('info', 'ws_client_closed', {
+          tag: '[WS]',
+          message: `[WS] Closed connection ${connectionId} (code=${code})`,
+          connectionId,
+          userId: user.id,
+          riderId,
+          closeCode: code,
+          closeReason: reason || undefined,
+          durationMs: Date.now() - connectedAtMs,
+        });
       });
-    } catch {
+    } catch (err) {
+      emitStructuredLog('error', 'ws_initialization_error', {
+        tag: '[WS]',
+        message: `[WS] Realtime initialization error on ${connectionId}: ${err instanceof Error ? err.message : String(err)}`,
+        connectionId,
+      });
       ws.close(1011, 'Realtime initialization error');
     }
   });

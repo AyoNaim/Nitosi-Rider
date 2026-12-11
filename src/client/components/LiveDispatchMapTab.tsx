@@ -293,6 +293,26 @@ export function LiveDispatchMapTab({
           </div>
         )}
 
+      {overview.realtimeDiagnostics &&
+        overview.realtimeDiagnostics.supabaseClientTokenConfigured &&
+        overview.realtimeDiagnostics.supabaseBroadcastConfigured &&
+        (overview.realtimeDiagnostics.rlsStatus === 'POLICY_MISSING' ||
+          overview.realtimeDiagnostics.rlsStatus === 'RLS_DISABLED') && (
+          <div className="bg-[#FBE8E6] border border-[#B8332A]/40 rounded-lg px-4 py-3 text-xs text-[#45443F] space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-[#B8332A]">
+                Supabase Realtime Channel RLS Policy Missing ({overview.realtimeDiagnostics.rlsStatus})
+              </strong>
+              <span className="font-mono text-[#B8332A] font-semibold">WS JOIN BLOCKED · 6S POLLING</span>
+            </div>
+            <p>
+              Private rider WebSockets are being rejected (<code className="font-mono">Unauthorized</code>) because{' '}
+              <code className="font-mono">realtime.messages</code> lacks an authenticated{' '}
+              <code className="font-mono">SELECT</code> policy. Open Rider DevTools to copy the Supabase SQL remediation.
+            </p>
+          </div>
+        )}
+
       {/* Active Emergency SOS Command Surface */}
       {activeEmergencies.length > 0 && (
         <section className="space-y-3" aria-label="Active emergency incidents">

@@ -2,7 +2,17 @@ import * as Updates from 'expo-updates';
 import { API_BASE_URL, getStoredRiderToken } from './authClient';
 
 export type MobileDiagnosticLevel = 'info' | 'warn' | 'error';
-export type MobileDiagnosticCategory = 'HTTP' | 'GPS' | 'REALTIME' | 'FLOW' | 'ERROR';
+export type MobileDiagnosticCategory = 'HTTP' | 'GPS' | 'REALTIME' | 'OTA' | 'FLOW' | 'ERROR';
+
+export type OtaCheckStatus =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'up_to_date'
+  | 'update_ready'
+  | 'reloading'
+  | 'error'
+  | 'disabled';
 
 export interface MobileDiagnosticEntry {
   id: string;
@@ -19,8 +29,20 @@ export interface MobileDiagnosticEntry {
 
 export interface MobileRuntimeSnapshot {
   apiBaseUrl: string;
-  updateId: string;
-  updateChannel: string;
+  otaEnabled: boolean;
+  isEmbeddedLaunch: boolean | null;
+  isEmergencyLaunch: boolean;
+  emergencyLaunchReason: string | null;
+  updateId: string | null;
+  updateChannel: string | null;
+  runtimeVersion: string | null;
+  checkAutomatically: string | null;
+  updateCreatedAt: string | null;
+  otaCheckStatus: OtaCheckStatus;
+  otaLastCheckAt: string | null;
+  otaLastOutcome: string | null;
+  otaLastError: string | null;
+  otaPendingUpdateId: string | null;
   lastGpsFix: {
     latitude: number;
     longitude: number;
@@ -32,6 +54,7 @@ export interface MobileRuntimeSnapshot {
   lastGpsError: string | null;
   realtimeMode: string;
   realtimeStatus: string;
+  realtimeDetail: string | null;
   lastPollAt: string | null;
   lastPollOfferCount: number;
   lastError: string | null;
@@ -39,7 +62,7 @@ export interface MobileRuntimeSnapshot {
 
 const MAX_RING_BUFFER = 80;
 const MAX_REMOTE_QUEUE = 40;
-const SENSITIVE_KEY_RE = /^(password|token|authorization|cookie|secret|code|apikey|api_key)$/i;
+const SENSITIVE_KEY_RE = /^(password|token|authorization|cookie|secret|code|apikey|api_key|access_token)$/i;
 
 const entriesBuffer: MobileDiagnosticEntry[] = [];
 const remoteQueue: Array<{
@@ -57,27 +80,58 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let flushing = false;
 let entryCounter = 0;
 
+function readInitialUpdatesState() {
+  try {
+    return {
+      otaEnabled: Boolean(Updates.isEnabled),
+      isEmbeddedLaunch: typeof Updates.isEmbeddedLaunch === 'boolean' ? Updates.isEmbeddedLaunch : null,
+      isEmergencyLaunch: Boolean(Updates.isEmergencyLaunch),
+      emergencyLaunchReason: Updates.emergencyLaunchReason ?? null,
+      updateId: Updates.updateId ?? null,
+      updateChannel: Updates.channel ?? null,
+      runtimeVersion: Updates.runtimeVersion ?? null,
+      checkAutomatically: Updates.checkAutomatically ? String(Updates.checkAutomatically) : null,
+      updateCreatedAt: Updates.createdAt instanceof Date ? Updates.createdAt.toISOString() : null,
+    };
+  } catch {
+    return {
+      otaEnabled: false,
+      isEmbeddedLaunch: null,
+      isEmergencyLaunch: false,
+      emergencyLaunchReason: null,
+      updateId: null,
+      updateChannel: null,
+      runtimeVersion: null,
+      checkAutomatically: null,
+      updateCreatedAt: null,
+    };
+  }
+}
+
+const initialUpdates = readInitialUpdatesState();
+
 const runtimeSnapshot: MobileRuntimeSnapshot = {
   apiBaseUrl: API_BASE_URL,
-  updateId: (() => {
-    try {
-      return Updates.updateId || 'embedded-bundle';
-    } catch {
-      return 'embedded-bundle';
-    }
-  })(),
-  updateChannel: (() => {
-    try {
-      return Updates.channel || (__DEV__ ? 'development' : 'production');
-    } catch {
-      return __DEV__ ? 'development' : 'production';
-    }
-  })(),
+  otaEnabled: initialUpdates.otaEnabled,
+  isEmbeddedLaunch: initialUpdates.isEmbeddedLaunch,
+  isEmergencyLaunch: initialUpdates.isEmergencyLaunch,
+  emergencyLaunchReason: initialUpdates.emergencyLaunchReason,
+  updateId: initialUpdates.updateId,
+  updateChannel: initialUpdates.updateChannel,
+  runtimeVersion: initialUpdates.runtimeVersion,
+  checkAutomatically: initialUpdates.checkAutomatically,
+  updateCreatedAt: initialUpdates.updateCreatedAt,
+  otaCheckStatus: initialUpdates.otaEnabled ? 'idle' : 'disabled',
+  otaLastCheckAt: null,
+  otaLastOutcome: null,
+  otaLastError: null,
+  otaPendingUpdateId: null,
   lastGpsFix: null,
   lastGpsUploadAt: null,
   lastGpsError: null,
   realtimeMode: 'unknown',
-  realtimeStatus: 'idle',
+  realtimeStatus: 'DISCONNECTED',
+  realtimeDetail: null,
   lastPollAt: null,
   lastPollOfferCount: 0,
   lastError: null,
@@ -144,7 +198,6 @@ export async function flushMobileTelemetryNow(): Promise<number> {
     clearTimeout(timer);
 
     if (!res.ok) {
-      // Drop 4xx to avoid endless retries; re-queue 5xx gently up to cap
       if (res.status >= 500 && remoteQueue.length < MAX_REMOTE_QUEUE) {
         remoteQueue.unshift(...batch.slice(-10));
       }
@@ -214,13 +267,17 @@ export function logMobileDiagnostic(input: {
         ? {
             category: input.category,
             durationMs: input.durationMs ?? undefined,
-            updateId: runtimeSnapshot.updateId,
+            updateId: runtimeSnapshot.updateId ?? 'embedded',
+            updateChannel: runtimeSnapshot.updateChannel,
+            isEmbeddedLaunch: runtimeSnapshot.isEmbeddedLaunch,
             ...cleanDetails,
           }
         : {
             category: input.category,
             durationMs: input.durationMs ?? undefined,
-            updateId: runtimeSnapshot.updateId,
+            updateId: runtimeSnapshot.updateId ?? 'embedded',
+            updateChannel: runtimeSnapshot.updateChannel,
+            isEmbeddedLaunch: runtimeSnapshot.isEmbeddedLaunch,
           },
       createdAt,
     });
@@ -250,9 +307,31 @@ export function recordMobileGpsTelemetry(patch: {
   notifyListeners();
 }
 
-export function recordMobileRealtimeStatus(mode: string, status: string): void {
+export function recordMobileRealtimeStatus(mode: string, status: string, detail?: string | null): void {
   runtimeSnapshot.realtimeMode = mode;
   runtimeSnapshot.realtimeStatus = status;
+  if (detail !== undefined) {
+    runtimeSnapshot.realtimeDetail = detail;
+  }
+  notifyListeners();
+}
+
+export function recordMobileOtaState(patch: {
+  otaEnabled?: boolean;
+  isEmbeddedLaunch?: boolean | null;
+  isEmergencyLaunch?: boolean;
+  emergencyLaunchReason?: string | null;
+  updateId?: string | null;
+  updateChannel?: string | null;
+  runtimeVersion?: string | null;
+  updateCreatedAt?: string | null;
+  otaCheckStatus?: OtaCheckStatus;
+  otaLastCheckAt?: string | null;
+  otaLastOutcome?: string | null;
+  otaLastError?: string | null;
+  otaPendingUpdateId?: string | null;
+}): void {
+  Object.assign(runtimeSnapshot, patch);
   notifyListeners();
 }
 

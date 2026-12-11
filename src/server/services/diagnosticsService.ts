@@ -6,7 +6,7 @@ import { NotFoundError } from '../middleware/errorHandler';
 import { evaluateFleetDispatchEligibility, listRiderPendingOffers } from './dispatchService';
 import { getRiderActiveDelivery } from './deliveryLifecycleService';
 import { RIDER_LOCATION_STALE_THRESHOLD_MS } from './locationService';
-import { getRealtimeServerDiagnostics } from './realtimeService';
+import { getRealtimeServerDiagnosticsWithRls } from './realtimeService';
 import type {
   FlowCheckStep,
   RiderDispatchInspectorSnapshot,
@@ -312,10 +312,11 @@ export async function inspectRiderDispatchFlow(riderId: string): Promise<RiderDi
     throw new NotFoundError('Rider profile not found.');
   }
 
-  const [fleetEligibility, pendingOffers, activeDelivery, waitingRes] = await Promise.all([
+  const [fleetEligibility, pendingOffers, activeDelivery, realtimeDiagnostics, waitingRes] = await Promise.all([
     evaluateFleetDispatchEligibility(),
-    riderRow.verification_status === 'APPROVED' ? listRiderPendingOffers(riderId) : Promise.resolve([]),
-    riderRow.verification_status === 'APPROVED' ? getRiderActiveDelivery(riderId) : Promise.resolve(null),
+    listRiderPendingOffers(riderId),
+    getRiderActiveDelivery(riderId),
+    getRealtimeServerDiagnosticsWithRls(db),
     db.queryOne<{ c: number | string }>(
       `SELECT COUNT(*)::int AS c
        FROM dispatch_cycles dc
@@ -331,7 +332,6 @@ export async function inspectRiderDispatchFlow(riderId: string): Promise<RiderDi
   ]);
 
   const eligibility = fleetEligibility.eligibilityByRiderId.get(riderId) ?? null;
-  const realtimeDiagnostics = getRealtimeServerDiagnostics();
   const nowMs = Date.now();
   const hasLoc = riderRow.loc_lat !== null && riderRow.loc_lng !== null && Boolean(riderRow.loc_received_at);
   const gpsFreshnessSeconds = hasLoc
@@ -438,18 +438,24 @@ export async function inspectRiderDispatchFlow(riderId: string): Promise<RiderDi
       key: 'realtime_transport',
       label: '7. Push & Polling Delivery Channel',
       status:
-        realtimeDiagnostics.supabaseClientTokenConfigured && realtimeDiagnostics.supabaseBroadcastConfigured
-          ? 'PASS'
-          : 'WARN',
+        !realtimeDiagnostics.supabaseClientTokenConfigured || !realtimeDiagnostics.supabaseBroadcastConfigured
+          ? 'WARN'
+          : realtimeDiagnostics.rlsStatus === 'POLICY_MISSING' || realtimeDiagnostics.rlsStatus === 'RLS_DISABLED'
+            ? 'FAIL'
+            : 'PASS',
       detail:
-        realtimeDiagnostics.supabaseClientTokenConfigured && realtimeDiagnostics.supabaseBroadcastConfigured
-          ? 'Supabase Realtime push active (+ 15s polling backup).'
-          : `Polling Mode (6s) active because ${Array.from(
+        !realtimeDiagnostics.supabaseClientTokenConfigured || !realtimeDiagnostics.supabaseBroadcastConfigured
+          ? `Polling Mode (6s) active because ${Array.from(
               new Set([
                 ...realtimeDiagnostics.missingClientTokenVars,
                 ...realtimeDiagnostics.missingBroadcastVars,
               ]),
-            ).join(', ')} not set.`,
+            ).join(', ')} not set.`
+          : realtimeDiagnostics.rlsStatus === 'POLICY_MISSING'
+            ? 'Blocked: Supabase realtime.messages has RLS enabled with no authenticated SELECT policy (nitosi_rider_private_realtime_read missing) — rider phx_join fails Unauthorized. Apply SQL remediation in Supabase SQL Editor; 6s HTTP polling active meanwhile.'
+            : realtimeDiagnostics.rlsStatus === 'RLS_DISABLED'
+              ? 'Blocked: realtime.messages RLS is disabled — enable RLS and apply nitosi_rider_private_realtime_read policy in Supabase SQL Editor.'
+              : 'Supabase Realtime push active (+ 15s polling backup).',
     },
   ];
 

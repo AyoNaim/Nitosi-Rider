@@ -11,6 +11,7 @@ import {
 import { NITOSI_COLORS, OSOGBO_AREAS } from '../theme/tokens';
 import { riderApi } from '../lib/api';
 import { useNotify } from '../notifications';
+import { getMobileRuntimeSnapshot } from '../lib/diagnostics';
 import type { RiderProfile } from '../types';
 
 interface ProfileSettingsScreenProps {
@@ -19,6 +20,7 @@ interface ProfileSettingsScreenProps {
   onUpdated: () => Promise<void>;
   onUpdatePhoto: () => void;
   onOpenDevTools: () => void;
+  onCheckOtaUpdate?: () => Promise<{ status: string; message: string }>;
   onLogout: () => Promise<void>;
 }
 
@@ -28,9 +30,12 @@ export function ProfileSettingsScreen({
   onUpdated,
   onUpdatePhoto,
   onOpenDevTools,
+  onCheckOtaUpdate,
   onLogout,
 }: ProfileSettingsScreenProps) {
   const notify = useNotify();
+  const runtime = getMobileRuntimeSnapshot();
+  const [checkingOta, setCheckingOta] = useState(false);
   const [phone, setPhone] = useState(rider.phone);
   const [operatingArea, setOperatingArea] = useState(rider.operatingArea);
   const [plateNumber, setPlateNumber] = useState(rider.plateNumber);
@@ -143,6 +148,25 @@ export function ProfileSettingsScreen({
         <TouchableOpacity style={styles.secondaryBtn} onPress={onUpdatePhoto}>
           <Text style={styles.secondaryBtnText}>Replace Motorcycle Ownership Photo (Triggers Reapproval)</Text>
         </TouchableOpacity>
+
+        {onCheckOtaUpdate ? (
+          <TouchableOpacity
+            style={styles.secondaryBtn}
+            disabled={checkingOta}
+            onPress={() => {
+              setCheckingOta(true);
+              onCheckOtaUpdate()
+                .catch(() => {})
+                .finally(() => setCheckingOta(false));
+            }}
+          >
+            <Text style={styles.secondaryBtnText}>
+              {checkingOta
+                ? 'Checking for App Updates…'
+                : `Check for App Updates (${runtime.updateChannel ?? 'local'} · ${runtime.isEmbeddedLaunch === false ? 'OTA' : 'APK'})`}
+            </Text>
+          </TouchableOpacity>
+        ) : null}
 
         <TouchableOpacity style={styles.secondaryBtn} onPress={onOpenDevTools}>
           <Text style={styles.secondaryBtnText}>Open Rider DevTools (Logs, GPS &amp; Flow Check)</Text>

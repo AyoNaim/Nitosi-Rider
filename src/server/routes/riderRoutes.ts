@@ -52,7 +52,10 @@ import { reportRiderEmergency } from '../services/emergencyService';
 import { estimateMotorcycleRoute } from '../services/routingService';
 import { MAX_VERIFICATION_IMAGE_BYTES } from '../services/storageService';
 import { recordAuditLogSafe } from '../services/adminService';
-import { getRealtimeServerDiagnostics, issueRiderSupabaseRealtimeToken } from '../services/realtimeService';
+import {
+  getRealtimeServerDiagnosticsWithRls,
+  issueRiderSupabaseRealtimeToken,
+} from '../services/realtimeService';
 import { recordDiagnosticEvents } from '../services/diagnosticsService';
 import { isServerlessRuntime } from '../config/env';
 import { runPendingBackgroundJobsThrottled } from '../services/jobScheduler';
@@ -167,17 +170,29 @@ riderRouter.post(
   asyncHandler(async (req, res) => {
     const ctx = await requireApprovedRider(req);
     const sessionInfo = issueRiderSupabaseRealtimeToken(ctx.user.id, ctx.riderId);
-    const diagnostics = getRealtimeServerDiagnostics();
-    emitStructuredLog(sessionInfo.mode === 'supabase' ? 'info' : 'warn', 'rider_realtime_token_issued', {
-      tag: '[DISPATCH]',
-      message: `[DISPATCH] Rider realtime token mode=${sessionInfo.mode}`,
-      riderId: ctx.riderId,
-      userId: ctx.user.id,
-      mode: sessionInfo.mode,
-      missingClientTokenVars: diagnostics.missingClientTokenVars,
-      missingBroadcastVars: diagnostics.missingBroadcastVars,
+    const diagnostics = await getRealtimeServerDiagnosticsWithRls();
+    const rlsBlocked =
+      diagnostics.rlsStatus === 'POLICY_MISSING' || diagnostics.rlsStatus === 'RLS_DISABLED';
+    emitStructuredLog(
+      sessionInfo.mode === 'supabase' && !rlsBlocked ? 'info' : 'warn',
+      'rider_realtime_token_issued',
+      {
+        tag: rlsBlocked ? '[WS]' : '[DISPATCH]',
+        message: rlsBlocked
+          ? `[WS] Rider realtime token issued (mode=${sessionInfo.mode}), BUT realtime.messages RLS status=${diagnostics.rlsStatus}`
+          : `[DISPATCH] Rider realtime token mode=${sessionInfo.mode}`,
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        mode: sessionInfo.mode,
+        rlsStatus: diagnostics.rlsStatus,
+        missingClientTokenVars: diagnostics.missingClientTokenVars,
+        missingBroadcastVars: diagnostics.missingBroadcastVars,
+      },
+    );
+    res.json({
+      ...sessionInfo,
+      rlsStatus: diagnostics.rlsStatus,
     });
-    res.json(sessionInfo);
   }),
 );
 

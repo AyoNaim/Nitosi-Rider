@@ -28,6 +28,7 @@ import { RiderDevToolsModal } from './src/screens/RiderDevToolsModal';
 import {
   logMobileDiagnostic,
   recordMobileGpsTelemetry,
+  recordMobileOtaState,
   recordMobilePollOutcome,
 } from './src/lib/diagnostics';
 import type { ActiveDelivery, DeliveryOffer, RiderDocument, RiderProfile } from './src/types';
@@ -65,31 +66,245 @@ export default function App() {
   const networkInitializedRef = useRef(false);
   const wasConnectedRef = useRef(true);
   const lastOtaCheckRef = useRef(0);
+  const otaCheckInFlightRef = useRef(false);
+  const lastLoggedNativeOtaErrorRef = useRef<string | null>(null);
   const activeDeliveryRef = useRef<ActiveDelivery | null>(null);
   activeDeliveryRef.current = activeDelivery;
+  const activeOfferModalRef = useRef<DeliveryOffer | null>(null);
+  activeOfferModalRef.current = activeOfferModal;
   const riderRef = useRef<RiderProfile | null>(null);
   riderRef.current = rider;
   const minimizedOfferIdsRef = useRef<Set<string>>(new Set());
   const gpsHeartbeatInFlightRef = useRef(false);
 
-  const checkForOtaUpdate = useCallback(async (force = false) => {
-    if (__DEV__ || !Updates.isEnabled) return;
-    const now = Date.now();
-    if (!force && now - lastOtaCheckRef.current < 5 * 60_000) return;
-    lastOtaCheckRef.current = now;
-    try {
-      const update = await Updates.checkForUpdateAsync();
-      if (update.isAvailable) {
-        const fetched = await Updates.fetchUpdateAsync();
-        // Apply immediately only when rider is not mid-delivery; otherwise applies on next app restart
-        if (fetched.isNew && !activeDeliveryRef.current) {
-          await Updates.reloadAsync();
-        }
+  const updatesState = Updates.useUpdates();
+
+  useEffect(() => {
+    const running = updatesState.currentlyRunning;
+    recordMobileOtaState({
+      otaEnabled: Boolean(Updates.isEnabled),
+      isEmbeddedLaunch: running.isEmbeddedLaunch,
+      isEmergencyLaunch: running.isEmergencyLaunch,
+      emergencyLaunchReason: running.emergencyLaunchReason ?? null,
+      updateId: running.updateId ?? Updates.updateId ?? null,
+      updateChannel: running.channel ?? Updates.channel ?? null,
+      runtimeVersion: running.runtimeVersion ?? Updates.runtimeVersion ?? null,
+      updateCreatedAt: running.createdAt instanceof Date ? running.createdAt.toISOString() : null,
+      otaPendingUpdateId:
+        updatesState.isUpdatePending && updatesState.downloadedUpdate && 'updateId' in updatesState.downloadedUpdate
+          ? updatesState.downloadedUpdate.updateId ?? null
+          : undefined,
+    });
+
+    const nativeErr = updatesState.checkError || updatesState.downloadError;
+    if (nativeErr) {
+      const msg = nativeErr.message || String(nativeErr);
+      recordMobileOtaState({
+        otaCheckStatus: 'error',
+        otaLastError: msg,
+        otaLastOutcome: 'native_ota_error',
+      });
+      if (lastLoggedNativeOtaErrorRef.current !== msg) {
+        lastLoggedNativeOtaErrorRef.current = msg;
+        logMobileDiagnostic({
+          level: 'error',
+          category: 'OTA',
+          event: updatesState.downloadError ? 'ota_native_download_error' : 'ota_native_check_error',
+          message: `[OTA] ${msg}`,
+          details: {
+            channel: running.channel ?? Updates.channel ?? null,
+            runtimeVersion: running.runtimeVersion ?? Updates.runtimeVersion ?? null,
+            isEmbeddedLaunch: running.isEmbeddedLaunch,
+          },
+        });
       }
-    } catch {
-      // Non-fatal: app continues cleanly with embedded/cached JS bundle
     }
+  }, [
+    updatesState.currentlyRunning,
+    updatesState.isUpdatePending,
+    updatesState.downloadedUpdate,
+    updatesState.checkError,
+    updatesState.downloadError,
+  ]);
+
+  const applyPendingOtaIfSafe = useCallback(async () => {
+    if (__DEV__ || !Updates.isEnabled) return false;
+    if (activeDeliveryRef.current || activeOfferModalRef.current) {
+      recordMobileOtaState({
+        otaCheckStatus: 'update_ready',
+        otaLastOutcome: 'update_deferred_until_idle',
+      });
+      return false;
+    }
+    recordMobileOtaState({
+      otaCheckStatus: 'reloading',
+      otaLastOutcome: 'reloading_to_apply_ota',
+    });
+    logMobileDiagnostic({
+      level: 'info',
+      category: 'OTA',
+      event: 'ota_reload_triggered',
+      message: '[OTA] Applying downloaded update and restarting JS bundle cleanly',
+    });
+    await Updates.reloadAsync();
+    return true;
   }, []);
+
+  useEffect(() => {
+    if (updatesState.isUpdatePending && !activeDelivery && !activeOfferModal) {
+      applyPendingOtaIfSafe().catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        recordMobileOtaState({ otaCheckStatus: 'error', otaLastError: msg });
+        logMobileDiagnostic({
+          level: 'error',
+          category: 'OTA',
+          event: 'ota_reload_failed',
+          message: `[OTA] Failed to apply pending update: ${msg}`,
+        });
+      });
+    }
+  }, [updatesState.isUpdatePending, activeDelivery, activeOfferModal, applyPendingOtaIfSafe]);
+
+  const checkForOtaUpdate = useCallback(
+    async (force = false): Promise<{ status: string; message: string }> => {
+      if (__DEV__ || !Updates.isEnabled) {
+        const msg = __DEV__
+          ? 'OTA checks are disabled in local __DEV__ mode.'
+          : 'expo-updates is disabled in this APK build.';
+        recordMobileOtaState({
+          otaEnabled: false,
+          otaCheckStatus: 'disabled',
+          otaLastOutcome: 'disabled',
+        });
+        if (force) {
+          notify.info(msg, { dedupeKey: 'ota-status', duration: 3500 });
+        }
+        return { status: 'disabled', message: msg };
+      }
+
+      if (otaCheckInFlightRef.current) {
+        return { status: 'busy', message: 'An OTA update check is already running.' };
+      }
+
+      const now = Date.now();
+      if (!force && now - lastOtaCheckRef.current < 3 * 60_000) {
+        return { status: 'throttled', message: 'Checked recently.' };
+      }
+
+      otaCheckInFlightRef.current = true;
+      lastOtaCheckRef.current = now;
+      const checkedAtIso = new Date(now).toISOString();
+      recordMobileOtaState({
+        otaCheckStatus: 'checking',
+        otaLastCheckAt: checkedAtIso,
+        otaLastError: null,
+      });
+
+      try {
+        const update = await Updates.checkForUpdateAsync();
+        if (!update.isAvailable) {
+          const reason = update.isRollBackToEmbedded
+            ? 'rollback_to_embedded'
+            : update.reason ?? 'no_update_available';
+          recordMobileOtaState({
+            otaCheckStatus: 'up_to_date',
+            otaLastOutcome: String(reason),
+          });
+          logMobileDiagnostic({
+            level: 'info',
+            category: 'OTA',
+            event: 'ota_up_to_date',
+            message: `[OTA] App bundle is up to date (${reason})`,
+            details: {
+              channel: Updates.channel ?? null,
+              runtimeVersion: Updates.runtimeVersion ?? null,
+              updateId: Updates.updateId ?? null,
+              isEmbeddedLaunch: Updates.isEmbeddedLaunch,
+            },
+            skipRemote: !force,
+          });
+          if (force) {
+            notify.info('Nítòsí Rider is already on the latest OTA update.', {
+              dedupeKey: 'ota-status',
+              duration: 3200,
+            });
+          }
+          return { status: 'up_to_date', message: `Up to date (${reason}).` };
+        }
+
+        recordMobileOtaState({
+          otaCheckStatus: 'downloading',
+          otaLastOutcome: 'downloading_update',
+        });
+        const fetched = await Updates.fetchUpdateAsync();
+        if (fetched.isNew) {
+          const nextId =
+            fetched.manifest && 'id' in fetched.manifest ? String(fetched.manifest.id) : null;
+          recordMobileOtaState({
+            otaCheckStatus: 'update_ready',
+            otaPendingUpdateId: nextId,
+            otaLastOutcome: 'downloaded_new_update',
+          });
+          logMobileDiagnostic({
+            level: 'info',
+            category: 'OTA',
+            event: 'ota_update_downloaded',
+            message: `[OTA] Downloaded new update ${nextId ?? ''}`,
+            details: {
+              nextUpdateId: nextId,
+              channel: Updates.channel ?? null,
+              runtimeVersion: Updates.runtimeVersion ?? null,
+            },
+          });
+
+          if (!activeDeliveryRef.current && !activeOfferModalRef.current) {
+            await applyPendingOtaIfSafe();
+            return { status: 'reloading', message: 'Downloaded update and reloading app…' };
+          }
+          notify.success('App update downloaded and will apply as soon as you finish this delivery.', {
+            dedupeKey: 'ota-status',
+            duration: 4800,
+          });
+          return { status: 'update_ready', message: 'Update downloaded (deferred until delivery finishes).' };
+        }
+
+        recordMobileOtaState({
+          otaCheckStatus: 'up_to_date',
+          otaLastOutcome: fetched.isRollBackToEmbedded ? 'rollback_to_embedded' : 'no_new_bundle',
+        });
+        return { status: 'up_to_date', message: 'Already running latest bundle.' };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        recordMobileOtaState({
+          otaCheckStatus: 'error',
+          otaLastError: msg,
+          otaLastOutcome: 'check_failed',
+        });
+        logMobileDiagnostic({
+          level: 'error',
+          category: 'OTA',
+          event: 'ota_check_failed',
+          message: `[OTA] Update check failed: ${msg}`,
+          details: {
+            channel: Updates.channel ?? null,
+            runtimeVersion: Updates.runtimeVersion ?? null,
+            isEmbeddedLaunch: Updates.isEmbeddedLaunch,
+          },
+        });
+        if (force) {
+          notify.error(`OTA check failed: ${msg}`, {
+            title: 'Update check error',
+            dedupeKey: 'ota-status',
+            duration: 5000,
+          });
+        }
+        return { status: 'error', message: msg };
+      } finally {
+        otaCheckInFlightRef.current = false;
+      }
+    },
+    [applyPendingOtaIfSafe],
+  );
 
   const checkLocationPermissions = useCallback(async () => {
     const fg = await Location.getForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
@@ -242,9 +457,12 @@ export default function App() {
     setupAndroidNotificationChannels().catch(() => {});
     checkLocationPermissions().catch(() => {});
     refreshWorkspace().catch(() => {});
-    checkForOtaUpdate(true).catch(() => {});
+    const otaStartupTimer = setTimeout(() => {
+      checkForOtaUpdate(false).catch(() => {});
+    }, 4_500);
 
     return () => {
+      clearTimeout(otaStartupTimer);
       if (prevHandler && errorUtils?.setGlobalHandler) {
         errorUtils.setGlobalHandler(prevHandler);
       }
@@ -638,6 +856,7 @@ export default function App() {
                   onUpdated={refreshWorkspace}
                   onUpdatePhoto={() => setSubScreen('UPDATE_PHOTO')}
                   onOpenDevTools={() => setDevToolsOpen(true)}
+                  onCheckOtaUpdate={() => checkForOtaUpdate(true)}
                   onLogout={handleLogout}
                 />
               ) : activeDelivery ? (
@@ -717,9 +936,11 @@ export default function App() {
                 lastGpsSyncAt={lastGpsSyncAt}
                 syncedGpsCoords={syncedGpsCoords}
                 onRunSyncTest={async () => {
+                  realtimeRef.current?.reconnectIfNeeded({ manual: true });
                   await pushLiveGpsHeartbeat('manual');
                   await refreshWorkspace();
                 }}
+                onCheckOtaUpdate={() => checkForOtaUpdate(true)}
               />
             </SafeAreaView>
           )}

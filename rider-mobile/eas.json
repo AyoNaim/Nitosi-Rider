@@ -23,6 +23,18 @@
         "EX_DEV_CLIENT_NETWORK_INSPECTOR": "false"
       }
     },
+    "production-apk": {
+      "distribution": "internal",
+      "channel": "production",
+      "android": {
+        "buildType": "apk",
+        "gradleCommand": ":app:assembleRelease -PNITOSI_SPLIT_ABIS=true -PNITOSI_UNIVERSAL_APK=true"
+      },
+      "env": {
+        "NODE_ENV": "production",
+        "EX_DEV_CLIENT_NETWORK_INSPECTOR": "false"
+      }
+    },
     "production": {
       "channel": "production",
       "android": {

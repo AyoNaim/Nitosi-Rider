@@ -1665,7 +1665,7 @@ async function runMigrations(executor) {
     throw err;
   }
 }
-var MigrationExecutionError, SchemaNotReadyError, INITIAL_POSTGRES_MIGRATION_SQL, PAYMENT_INTEGRITY_MIGRATION_SQL, RIDER_DISPATCH_POSTGIS_MIGRATION_SQL, DEMO_ISOLATION_MIGRATION_SQL, SCHEMA_COLUMN_RECONCILIATION_SQL, RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL, MIGRATIONS, postGisSupportChecked, postGisEnabled, MIGRATION_ADVISORY_LOCK_KEY, SCHEMA_MIGRATIONS_BOOTSTRAP_SQL, REQUIRED_SCHEMA_COLUMNS;
+var MigrationExecutionError, SchemaNotReadyError, INITIAL_POSTGRES_MIGRATION_SQL, PAYMENT_INTEGRITY_MIGRATION_SQL, RIDER_DISPATCH_POSTGIS_MIGRATION_SQL, DEMO_ISOLATION_MIGRATION_SQL, SCHEMA_COLUMN_RECONCILIATION_SQL, RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL, REALTIME_RLS_AND_DIAGNOSTICS_SQL, MIGRATIONS, postGisSupportChecked, postGisEnabled, MIGRATION_ADVISORY_LOCK_KEY, SCHEMA_MIGRATIONS_BOOTSTRAP_SQL, REQUIRED_SCHEMA_COLUMNS;
 var init_migrations = __esm({
   "src/server/db/migrations.ts"() {
     init_client();
@@ -3097,6 +3097,53 @@ BEGIN
   END IF;
 END $$;
 `;
+    REALTIME_RLS_AND_DIAGNOSTICS_SQL = `
+DO $$
+DECLARE
+  v_rls_enabled BOOLEAN;
+BEGIN
+  SELECT c.relrowsecurity
+    INTO v_rls_enabled
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'realtime'
+     AND c.relname = 'messages'
+   LIMIT 1;
+
+  IF FOUND AND COALESCE(v_rls_enabled, FALSE) = FALSE THEN
+    BEGIN
+      ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+    EXCEPTION
+      WHEN insufficient_privilege OR undefined_table OR undefined_object THEN
+        RAISE NOTICE 'Skipped ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY due to role privileges.';
+    END;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = 'realtime'
+      AND table_name = 'messages'
+  ) THEN
+    BEGIN
+      DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
+      CREATE POLICY nitosi_rider_private_realtime_read
+        ON realtime.messages
+        FOR SELECT
+        TO authenticated
+        USING (
+          realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+        );
+    EXCEPTION
+      WHEN insufficient_privilege OR undefined_function OR undefined_object THEN
+        RAISE NOTICE 'Could not create realtime.messages SELECT policy from migration role; run CREATE POLICY in Supabase SQL Editor.';
+    END;
+  END IF;
+END $$;
+`;
     MIGRATIONS = [
       {
         id: "001_initial_nitosi_postgres",
@@ -3126,6 +3173,11 @@ END $$;
       {
         id: "006_rider_schema_and_realtime_reconciliation",
         sql: RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL,
+        transactional: true
+      },
+      {
+        id: "007_realtime_rls_and_diagnostics",
+        sql: REALTIME_RLS_AND_DIAGNOSTICS_SQL,
         transactional: true
       }
     ];
@@ -3866,6 +3918,90 @@ function getRealtimeServerDiagnostics() {
     missingClientTokenVars
   };
 }
+async function inspectSupabaseRealtimeRls(executor) {
+  try {
+    const db = executor ?? getDb();
+    const tbl = await db.queryOne(
+      `SELECT c.relrowsecurity
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'realtime'
+         AND c.relname = 'messages'
+       LIMIT 1`
+    );
+    if (!tbl) {
+      return {
+        realtimeMessagesTableExists: false,
+        realtimeMessagesRlsEnabled: null,
+        realtimeSelectPolicyPresent: false,
+        realtimePolicyNames: [],
+        rlsStatus: "NOT_APPLICABLE",
+        remediationSql: null
+      };
+    }
+    const rlsEnabled = Boolean(tbl.relrowsecurity);
+    const policiesRes = await db.query(
+      `SELECT policyname, cmd, roles
+       FROM pg_policies
+       WHERE schemaname = 'realtime'
+         AND tablename = 'messages'`
+    );
+    const matchingPolicies = policiesRes.rows.filter((p) => {
+      const cmd = String(p.cmd || "").toUpperCase();
+      if (cmd !== "SELECT" && cmd !== "ALL") return false;
+      const rolesList = Array.isArray(p.roles) ? p.roles.map((r) => String(r).toLowerCase()) : String(p.roles || "").replace(/^\{|\}$/g, "").split(",").map((r) => r.trim().toLowerCase()).filter(Boolean);
+      return rolesList.includes("authenticated") || rolesList.includes("public");
+    });
+    const policyNames = matchingPolicies.map((p) => String(p.policyname));
+    const selectPolicyPresent = policyNames.length > 0;
+    if (!rlsEnabled) {
+      return {
+        realtimeMessagesTableExists: true,
+        realtimeMessagesRlsEnabled: false,
+        realtimeSelectPolicyPresent: selectPolicyPresent,
+        realtimePolicyNames: policyNames,
+        rlsStatus: "RLS_DISABLED",
+        remediationSql: `ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+${REALTIME_RLS_REMEDIATION_SQL}`
+      };
+    }
+    if (!selectPolicyPresent) {
+      return {
+        realtimeMessagesTableExists: true,
+        realtimeMessagesRlsEnabled: true,
+        realtimeSelectPolicyPresent: false,
+        realtimePolicyNames: [],
+        rlsStatus: "POLICY_MISSING",
+        remediationSql: REALTIME_RLS_REMEDIATION_SQL
+      };
+    }
+    return {
+      realtimeMessagesTableExists: true,
+      realtimeMessagesRlsEnabled: true,
+      realtimeSelectPolicyPresent: true,
+      realtimePolicyNames: policyNames,
+      rlsStatus: "READY",
+      remediationSql: null
+    };
+  } catch {
+    return {
+      realtimeMessagesTableExists: false,
+      realtimeMessagesRlsEnabled: null,
+      realtimeSelectPolicyPresent: false,
+      realtimePolicyNames: [],
+      rlsStatus: "UNVERIFIED",
+      remediationSql: null
+    };
+  }
+}
+async function getRealtimeServerDiagnosticsWithRls(executor) {
+  const base = getRealtimeServerDiagnostics();
+  const rls = await inspectSupabaseRealtimeRls(executor);
+  return {
+    ...base,
+    ...rls
+  };
+}
 function issueRiderSupabaseRealtimeToken(userId, riderId) {
   const channel = `rider:${riderId}`;
   const expiresInSeconds = 3600;
@@ -4072,12 +4208,21 @@ data: ${serialized}
   }
   return Promise.resolve(true);
 }
-var sseClients, wsClients, inFlightBroadcasts;
+var REALTIME_RLS_REMEDIATION_SQL, sseClients, wsClients, inFlightBroadcasts;
 var init_realtimeService = __esm({
   "src/server/services/realtimeService.ts"() {
     init_client();
     init_auth();
     init_requestLogger();
+    REALTIME_RLS_REMEDIATION_SQL = `-- Run in Supabase Dashboard -> SQL Editor (as postgres / project owner)
+DROP POLICY IF EXISTS "nitosi_rider_private_realtime_read" ON realtime.messages;
+CREATE POLICY "nitosi_rider_private_realtime_read"
+  ON realtime.messages
+  FOR SELECT
+  TO authenticated
+  USING (
+    realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+  );`;
     sseClients = /* @__PURE__ */ new Set();
     wsClients = /* @__PURE__ */ new Set();
     inFlightBroadcasts = /* @__PURE__ */ new Set();
@@ -13342,12 +13487,15 @@ async function getAdminDispatchOverview() {
      ORDER BY o.created_at DESC
      LIMIT 25`
   );
-  const emergencies = await listEmergencyIncidents();
+  const [emergencies, realtimeDiagnostics] = await Promise.all([
+    listEmergencyIncidents(),
+    getRealtimeServerDiagnosticsWithRls(db)
+  ]);
   return {
     demoDataEnabled: demoEnabled,
     postGisEnabled: postGisEnabled2,
     dispatchConfig: fleetEligibility.runtimeConfig,
-    realtimeDiagnostics: getRealtimeServerDiagnostics(),
+    realtimeDiagnostics,
     routingProvider: process.env.VALHALLA_URL?.trim() ? "VALHALLA" : process.env.OSRM_URL?.trim() ? "OSRM" : "OSOGBO_FALLBACK",
     riders,
     cycles,
@@ -15010,10 +15158,11 @@ async function inspectRiderDispatchFlow(riderId) {
   if (!riderRow) {
     throw new NotFoundError("Rider profile not found.");
   }
-  const [fleetEligibility, pendingOffers, activeDelivery, waitingRes] = await Promise.all([
+  const [fleetEligibility, pendingOffers, activeDelivery, realtimeDiagnostics, waitingRes] = await Promise.all([
     evaluateFleetDispatchEligibility(),
-    riderRow.verification_status === "APPROVED" ? listRiderPendingOffers(riderId) : Promise.resolve([]),
-    riderRow.verification_status === "APPROVED" ? getRiderActiveDelivery(riderId) : Promise.resolve(null),
+    listRiderPendingOffers(riderId),
+    getRiderActiveDelivery(riderId),
+    getRealtimeServerDiagnosticsWithRls(db),
     db.queryOne(
       `SELECT COUNT(*)::int AS c
        FROM dispatch_cycles dc
@@ -15028,7 +15177,6 @@ async function inspectRiderDispatchFlow(riderId) {
     )
   ]);
   const eligibility = fleetEligibility.eligibilityByRiderId.get(riderId) ?? null;
-  const realtimeDiagnostics = getRealtimeServerDiagnostics();
   const nowMs = Date.now();
   const hasLoc = riderRow.loc_lat !== null && riderRow.loc_lng !== null && Boolean(riderRow.loc_received_at);
   const gpsFreshnessSeconds = hasLoc ? Math.max(0, Math.round((nowMs - Date.parse(String(riderRow.loc_received_at))) / 1e3)) : null;
@@ -15086,13 +15234,13 @@ async function inspectRiderDispatchFlow(riderId) {
     {
       key: "realtime_transport",
       label: "7. Push & Polling Delivery Channel",
-      status: realtimeDiagnostics.supabaseClientTokenConfigured && realtimeDiagnostics.supabaseBroadcastConfigured ? "PASS" : "WARN",
-      detail: realtimeDiagnostics.supabaseClientTokenConfigured && realtimeDiagnostics.supabaseBroadcastConfigured ? "Supabase Realtime push active (+ 15s polling backup)." : `Polling Mode (6s) active because ${Array.from(
+      status: !realtimeDiagnostics.supabaseClientTokenConfigured || !realtimeDiagnostics.supabaseBroadcastConfigured ? "WARN" : realtimeDiagnostics.rlsStatus === "POLICY_MISSING" || realtimeDiagnostics.rlsStatus === "RLS_DISABLED" ? "FAIL" : "PASS",
+      detail: !realtimeDiagnostics.supabaseClientTokenConfigured || !realtimeDiagnostics.supabaseBroadcastConfigured ? `Polling Mode (6s) active because ${Array.from(
         /* @__PURE__ */ new Set([
           ...realtimeDiagnostics.missingClientTokenVars,
           ...realtimeDiagnostics.missingBroadcastVars
         ])
-      ).join(", ")} not set.`
+      ).join(", ")} not set.` : realtimeDiagnostics.rlsStatus === "POLICY_MISSING" ? "Blocked: Supabase realtime.messages has RLS enabled with no authenticated SELECT policy (nitosi_rider_private_realtime_read missing) \u2014 rider phx_join fails Unauthorized. Apply SQL remediation in Supabase SQL Editor; 6s HTTP polling active meanwhile." : realtimeDiagnostics.rlsStatus === "RLS_DISABLED" ? "Blocked: realtime.messages RLS is disabled \u2014 enable RLS and apply nitosi_rider_private_realtime_read policy in Supabase SQL Editor." : "Supabase Realtime push active (+ 15s polling backup)."
     }
   ];
   return {
@@ -17192,17 +17340,26 @@ riderRouter.post(
   asyncHandler(async (req, res) => {
     const ctx = await requireApprovedRider(req);
     const sessionInfo = issueRiderSupabaseRealtimeToken(ctx.user.id, ctx.riderId);
-    const diagnostics = getRealtimeServerDiagnostics();
-    emitStructuredLog(sessionInfo.mode === "supabase" ? "info" : "warn", "rider_realtime_token_issued", {
-      tag: "[DISPATCH]",
-      message: `[DISPATCH] Rider realtime token mode=${sessionInfo.mode}`,
-      riderId: ctx.riderId,
-      userId: ctx.user.id,
-      mode: sessionInfo.mode,
-      missingClientTokenVars: diagnostics.missingClientTokenVars,
-      missingBroadcastVars: diagnostics.missingBroadcastVars
+    const diagnostics = await getRealtimeServerDiagnosticsWithRls();
+    const rlsBlocked = diagnostics.rlsStatus === "POLICY_MISSING" || diagnostics.rlsStatus === "RLS_DISABLED";
+    emitStructuredLog(
+      sessionInfo.mode === "supabase" && !rlsBlocked ? "info" : "warn",
+      "rider_realtime_token_issued",
+      {
+        tag: rlsBlocked ? "[WS]" : "[DISPATCH]",
+        message: rlsBlocked ? `[WS] Rider realtime token issued (mode=${sessionInfo.mode}), BUT realtime.messages RLS status=${diagnostics.rlsStatus}` : `[DISPATCH] Rider realtime token mode=${sessionInfo.mode}`,
+        riderId: ctx.riderId,
+        userId: ctx.user.id,
+        mode: sessionInfo.mode,
+        rlsStatus: diagnostics.rlsStatus,
+        missingClientTokenVars: diagnostics.missingClientTokenVars,
+        missingBroadcastVars: diagnostics.missingBroadcastVars
+      }
+    );
+    res.json({
+      ...sessionInfo,
+      rlsStatus: diagnostics.rlsStatus
     });
-    res.json(sessionInfo);
   })
 );
 var mobileTelemetrySchema = z6.object({

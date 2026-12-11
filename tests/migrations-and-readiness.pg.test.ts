@@ -16,6 +16,10 @@ import {
   verifyDatabaseSchemaReady,
   type PostgresMigration,
 } from '../src/server/db/migrations';
+import {
+  inspectSupabaseRealtimeRls,
+  REALTIME_RLS_REMEDIATION_SQL,
+} from '../src/server/services/realtimeService';
 import vercelHandler, { resetVercelAppCacheForTest } from '../src/server/vercelHandler';
 
 function wrapPGliteExecutor(pglite: PGlite, options?: { onSql?: (sql: string) => void }): DbExecutor {
@@ -168,7 +172,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
     await closeDb();
   });
 
-  it('Test A — Fresh database: applies 001–006 cleanly, verifies tables/columns/indexes, and checks optional PostGIS safely', async () => {
+  it('Test A — Fresh database: applies 001–007 cleanly, verifies tables/columns/indexes, and checks optional PostGIS safely', async () => {
     const { pglite, executor } = await createFreshPg();
     try {
       const result = await runMigrations(executor);
@@ -434,6 +438,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '004_demo_record_isolation',
         '005_schema_column_reconciliation',
         '006_rider_schema_and_realtime_reconciliation',
+        '007_realtime_rls_and_diagnostics',
       ]);
 
       // Confirm pre-existing rows survived intact with backfilled created_at / received_at defaults
@@ -581,6 +586,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '004_demo_record_isolation',
         '005_schema_column_reconciliation',
         '006_rider_schema_and_realtime_reconciliation',
+        '007_realtime_rls_and_diagnostics',
       ]);
       expect(readinessBefore.missingSchemaObjects).toEqual([
         'users.is_demo',
@@ -603,6 +609,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '004_demo_record_isolation',
         '005_schema_column_reconciliation',
         '006_rider_schema_and_realtime_reconciliation',
+        '007_realtime_rls_and_diagnostics',
       ]);
 
       const readinessAfter = await verifyDatabaseSchemaReady(executor);
@@ -761,11 +768,17 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
 
       const readinessBefore = await verifyDatabaseSchemaReady(executor);
       expect(readinessBefore.ready).toBe(false);
-      expect(readinessBefore.pendingMigrations).toEqual(['006_rider_schema_and_realtime_reconciliation']);
+      expect(readinessBefore.pendingMigrations).toEqual([
+        '006_rider_schema_and_realtime_reconciliation',
+        '007_realtime_rls_and_diagnostics',
+      ]);
       expect(readinessBefore.missingSchemaObjects).toContain('rider_verification_documents.created_at');
 
       const result = await runMigrations(executor);
-      expect(result.applied).toEqual(['006_rider_schema_and_realtime_reconciliation']);
+      expect(result.applied).toEqual([
+        '006_rider_schema_and_realtime_reconciliation',
+        '007_realtime_rls_and_diagnostics',
+      ]);
 
       const doc = await executor.queryOne<{ id: string; created_at: string }>(
         "SELECT id, created_at FROM rider_verification_documents WHERE id = 'rdoc-legacy-2'",
@@ -776,6 +789,60 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
       const readinessAfter = await verifyDatabaseSchemaReady(executor);
       expect(readinessAfter.ready).toBe(true);
       expect(readinessAfter.missingSchemaObjects).toEqual([]);
+    } finally {
+      await pglite.close();
+    }
+  });
+
+  it('Test B3 — Realtime RLS diagnostics detect NOT_APPLICABLE, POLICY_MISSING (with SQL remediation), and READY after applying Supabase policy', async () => {
+    const { pglite, executor } = await createFreshPg();
+    try {
+      // 1. Plain Postgres / PGlite without realtime.messages returns NOT_APPLICABLE
+      const plainDiag = await inspectSupabaseRealtimeRls(executor);
+      expect(plainDiag).toEqual({
+        realtimeMessagesTableExists: false,
+        realtimeMessagesRlsEnabled: null,
+        realtimeSelectPolicyPresent: false,
+        realtimePolicyNames: [],
+        rlsStatus: 'NOT_APPLICABLE',
+        remediationSql: null,
+      });
+
+      // 2. Simulate Supabase realtime.messages with RLS enabled and NO SELECT policy -> POLICY_MISSING
+      await pglite.exec(`
+        DO $$ BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+            CREATE ROLE authenticated NOLOGIN;
+          END IF;
+        END $$;
+        CREATE SCHEMA IF NOT EXISTS realtime;
+        CREATE SCHEMA IF NOT EXISTS auth;
+        CREATE OR REPLACE FUNCTION realtime.topic() RETURNS TEXT LANGUAGE SQL STABLE AS $$ SELECT ''::text $$;
+        CREATE OR REPLACE FUNCTION auth.jwt() RETURNS JSONB LANGUAGE SQL STABLE AS $$ SELECT '{}'::jsonb $$;
+        CREATE TABLE realtime.messages (
+          id TEXT PRIMARY KEY,
+          topic TEXT NOT NULL
+        );
+        ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+      `);
+
+      const missingPolicyDiag = await inspectSupabaseRealtimeRls(executor);
+      expect(missingPolicyDiag.realtimeMessagesTableExists).toBe(true);
+      expect(missingPolicyDiag.realtimeMessagesRlsEnabled).toBe(true);
+      expect(missingPolicyDiag.realtimeSelectPolicyPresent).toBe(false);
+      expect(missingPolicyDiag.rlsStatus).toBe('POLICY_MISSING');
+      expect(missingPolicyDiag.remediationSql).toContain('nitosi_rider_private_realtime_read');
+      expect(missingPolicyDiag.remediationSql).toBe(REALTIME_RLS_REMEDIATION_SQL);
+
+      // 3. Running migrations applies 007 which creates nitosi_rider_private_realtime_read -> READY
+      await runMigrations(executor);
+      const readyDiag = await inspectSupabaseRealtimeRls(executor);
+      expect(readyDiag.realtimeMessagesTableExists).toBe(true);
+      expect(readyDiag.realtimeMessagesRlsEnabled).toBe(true);
+      expect(readyDiag.realtimeSelectPolicyPresent).toBe(true);
+      expect(readyDiag.realtimePolicyNames).toContain('nitosi_rider_private_realtime_read');
+      expect(readyDiag.rlsStatus).toBe('READY');
+      expect(readyDiag.remediationSql).toBeNull();
     } finally {
       await pglite.close();
     }

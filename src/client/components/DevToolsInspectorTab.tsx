@@ -274,13 +274,31 @@ export function DevToolsInspectorTab({
                   {snapshot.waitingEscalatedOrdersCount} waiting order(s)
                 </p>
                 <p className="text-xs text-[#45443F] mt-0.5">
-                  {snapshot.realtimeDiagnostics.supabaseBroadcastConfigured &&
-                  snapshot.realtimeDiagnostics.supabaseClientTokenConfigured
-                    ? 'Supabase Realtime Active'
-                    : 'HTTP 6s Polling Fallback'}
+                  {!snapshot.realtimeDiagnostics.supabaseBroadcastConfigured ||
+                  !snapshot.realtimeDiagnostics.supabaseClientTokenConfigured
+                    ? 'HTTP 6s Polling Fallback'
+                    : snapshot.realtimeDiagnostics.rlsStatus === 'POLICY_MISSING' ||
+                        snapshot.realtimeDiagnostics.rlsStatus === 'RLS_DISABLED'
+                      ? 'Supabase RLS Policy Missing (6s Poll)'
+                      : 'Supabase Realtime Active'}
                 </p>
               </div>
             </div>
+
+            {snapshot.realtimeDiagnostics.remediationSql && (
+              <div className="bg-[#FBE8E6] border border-[#B8332A]/35 rounded-md p-3.5 space-y-2">
+                <p className="text-xs font-semibold text-[#B8332A]">
+                  Supabase Realtime Channel Authorization Blocked ({snapshot.realtimeDiagnostics.rlsStatus})
+                </p>
+                <p className="text-xs text-[#45443F]">
+                  Riders will fail channel join with <code className="font-mono">Unauthorized</code> until this SQL is
+                  executed in your Supabase Dashboard SQL Editor:
+                </p>
+                <pre className="bg-[#1B1B19] text-[#EDE9DF] text-[11px] font-mono p-3 rounded overflow-x-auto">
+                  {snapshot.realtimeDiagnostics.remediationSql}
+                </pre>
+              </div>
+            )}
 
             {/* 7-Step Flow Breakdown */}
             <div className="bg-white border border-[#22221F]/10 rounded-md divide-y divide-[#22221F]/10">

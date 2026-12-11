@@ -147,6 +147,14 @@ export interface RiderDeliveryHistoryItem {
   completedAt: string | null;
 }
 
+export type RealtimeConnectionState =
+  | 'DISCONNECTED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'AUTHENTICATION_FAILED'
+  | 'CONNECTION_ERROR';
+
 export interface RiderRealtimeTokenResponse {
   mode: 'supabase' | 'ws';
   channel: string;
@@ -154,5 +162,5 @@ export interface RiderRealtimeTokenResponse {
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   accessToken?: string;
+  rlsStatus?: 'READY' | 'POLICY_MISSING' | 'RLS_DISABLED' | 'NOT_APPLICABLE' | 'UNVERIFIED';
 }
-

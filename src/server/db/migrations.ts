@@ -1473,6 +1473,54 @@ BEGIN
 END $$;
 `;
 
+const REALTIME_RLS_AND_DIAGNOSTICS_SQL = `
+DO $$
+DECLARE
+  v_rls_enabled BOOLEAN;
+BEGIN
+  SELECT c.relrowsecurity
+    INTO v_rls_enabled
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'realtime'
+     AND c.relname = 'messages'
+   LIMIT 1;
+
+  IF FOUND AND COALESCE(v_rls_enabled, FALSE) = FALSE THEN
+    BEGIN
+      ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+    EXCEPTION
+      WHEN insufficient_privilege OR undefined_table OR undefined_object THEN
+        RAISE NOTICE 'Skipped ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY due to role privileges.';
+    END;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = 'realtime'
+      AND table_name = 'messages'
+  ) THEN
+    BEGIN
+      DROP POLICY IF EXISTS nitosi_rider_private_realtime_read ON realtime.messages;
+      CREATE POLICY nitosi_rider_private_realtime_read
+        ON realtime.messages
+        FOR SELECT
+        TO authenticated
+        USING (
+          realtime.topic() = ('rider:' || COALESCE(auth.jwt() ->> 'rider_id', ''))
+        );
+    EXCEPTION
+      WHEN insufficient_privilege OR undefined_function OR undefined_object THEN
+        RAISE NOTICE 'Could not create realtime.messages SELECT policy from migration role; run CREATE POLICY in Supabase SQL Editor.';
+    END;
+  END IF;
+END $$;
+`;
+
 export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '001_initial_nitosi_postgres',
@@ -1502,6 +1550,11 @@ export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '006_rider_schema_and_realtime_reconciliation',
     sql: RIDER_SCHEMA_AND_REALTIME_RECONCILIATION_SQL,
+    transactional: true,
+  },
+  {
+    id: '007_realtime_rls_and_diagnostics',
+    sql: REALTIME_RLS_AND_DIAGNOSTICS_SQL,
     transactional: true,
   },
 ];

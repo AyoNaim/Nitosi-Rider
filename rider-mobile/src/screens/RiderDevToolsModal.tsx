@@ -34,6 +34,7 @@ interface RiderDevToolsModalProps {
   lastGpsSyncAt: string | null;
   syncedGpsCoords: { latitude: number; longitude: number; accuracy: number } | null;
   onRunSyncTest: () => Promise<void>;
+  onCheckOtaUpdate?: () => Promise<{ status: string; message: string }>;
 }
 
 type LogFilter = 'ALL' | 'ERRORS' | MobileDiagnosticCategory;
@@ -51,11 +52,13 @@ export function RiderDevToolsModal({
   lastGpsSyncAt,
   syncedGpsCoords,
   onRunSyncTest,
+  onCheckOtaUpdate,
 }: RiderDevToolsModalProps) {
   const [entries, setEntries] = useState<MobileDiagnosticEntry[]>(() => getMobileDiagnosticEntries());
   const [runtime, setRuntime] = useState(() => getMobileRuntimeSnapshot());
   const [filter, setFilter] = useState<LogFilter>('ALL');
   const [testingSync, setTestingSync] = useState(false);
+  const [checkingOta, setCheckingOta] = useState(false);
   const [shippingLogs, setShippingLogs] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
@@ -166,6 +169,20 @@ export function RiderDevToolsModal({
     }
   };
 
+  const handleCheckOta = async () => {
+    if (!onCheckOtaUpdate) return;
+    setCheckingOta(true);
+    setStatusNotice(null);
+    try {
+      const res = await onCheckOtaUpdate();
+      setStatusNotice(`OTA Check: ${res.message}`);
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? `OTA Check failed: ${err.message}` : 'OTA check failed.');
+    } finally {
+      setCheckingOta(false);
+    }
+  };
+
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <View style={styles.root}>
@@ -192,6 +209,11 @@ export function RiderDevToolsModal({
                 </>
               )}
             </TouchableOpacity>
+            {onCheckOtaUpdate ? (
+              <TouchableOpacity style={styles.secondaryActionBtn} onPress={handleCheckOta} disabled={checkingOta}>
+                <Text style={styles.secondaryActionText}>{checkingOta ? 'Checking…' : 'Check OTA'}</Text>
+              </TouchableOpacity>
+            ) : null}
             <TouchableOpacity style={styles.secondaryActionBtn} onPress={handleShipLogs} disabled={shippingLogs}>
               <UploadCloud size={14} color={NITOSI_COLORS.obsidian} />
               <Text style={styles.secondaryActionText}>{shippingLogs ? 'Sending…' : 'Send Logs'}</Text>
@@ -218,10 +240,26 @@ export function RiderDevToolsModal({
             <Text style={styles.sectionTitle}>App Build &amp; Environment</Text>
             <Text style={styles.monoLine}>API: {runtime.apiBaseUrl}</Text>
             <Text style={styles.monoLine}>
-              OTA Channel: {runtime.updateChannel} · Update: {runtime.updateId.slice(0, 18)}
+              OTA Channel: {runtime.updateChannel ?? 'none'} · Runtime: {runtime.runtimeVersion ?? 'unknown'} ·{' '}
+              {runtime.otaEnabled ? 'ENABLED' : 'DISABLED'}
+            </Text>
+            <Text style={styles.monoLine}>
+              Bundle Source:{' '}
+              {runtime.isEmbeddedLaunch === true
+                ? 'EMBEDDED (APK)'
+                : runtime.isEmbeddedLaunch === false
+                  ? 'OTA DOWNLOADED'
+                  : 'DEV / UNKNOWN'}{' '}
+              · ID: {runtime.updateId ? runtime.updateId.slice(0, 18) : 'none'}
+            </Text>
+            <Text style={styles.monoLine}>
+              OTA Status: {runtime.otaCheckStatus}
+              {runtime.otaLastOutcome ? ` · ${runtime.otaLastOutcome}` : ''}
+              {runtime.otaLastError ? ` (${runtime.otaLastError})` : ''}
             </Text>
             <Text style={styles.monoLine}>
               Realtime: {runtime.realtimeMode} ({runtime.realtimeStatus})
+              {runtime.realtimeDetail ? ` — ${runtime.realtimeDetail}` : ''}
             </Text>
           </View>
 
@@ -263,7 +301,7 @@ export function RiderDevToolsModal({
 
           {/* Filter Bar */}
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
-            {(['ALL', 'ERRORS', 'HTTP', 'GPS', 'REALTIME', 'FLOW'] as LogFilter[]).map((item) => (
+            {(['ALL', 'ERRORS', 'HTTP', 'GPS', 'REALTIME', 'OTA', 'FLOW'] as LogFilter[]).map((item) => (
               <TouchableOpacity
                 key={item}
                 style={[styles.filterBtn, filter === item && styles.filterBtnActive]}

@@ -269,6 +269,12 @@ export interface RealtimeServerDiagnostics {
   supabaseClientTokenConfigured: boolean;
   missingBroadcastVars: string[];
   missingClientTokenVars: string[];
+  realtimeMessagesTableExists?: boolean;
+  realtimeMessagesRlsEnabled?: boolean | null;
+  realtimeSelectPolicyPresent?: boolean;
+  realtimePolicyNames?: string[];
+  rlsStatus?: 'READY' | 'POLICY_MISSING' | 'RLS_DISABLED' | 'NOT_APPLICABLE' | 'UNVERIFIED';
+  remediationSql?: string | null;
 }
 
 export type TelemetrySource = 'SERVER_DISPATCH' | 'SERVER_HTTP' | 'REALTIME' | 'MOBILE_APP';
