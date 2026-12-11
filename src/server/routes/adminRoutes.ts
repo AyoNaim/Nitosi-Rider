@@ -22,7 +22,7 @@ import { runPendingBackgroundJobs, runPendingBackgroundJobsThrottled } from '../
 import { isServerlessRuntime } from '../config/env';
 import { adminReviewRiderSchema } from '../../shared/validation';
 import { getAuthorizedRiderDocumentBlob, reviewRiderVerification } from '../services/riderService';
-import { dispatchOrderWave } from '../services/dispatchService';
+import { dispatchOrderWaveDetailed, manualDispatchOrderToRider } from '../services/dispatchService';
 import { acknowledgeEmergencyIncident, resolveEmergencyIncident } from '../services/emergencyService';
 import {
   getAdminDispatchOverview,
@@ -118,8 +118,35 @@ adminRouter.post(
 adminRouter.post(
   '/dispatch/orders/:orderId/trigger',
   asyncHandler(async (req, res) => {
-    const cycle = await dispatchOrderWave(String(req.params.orderId));
-    res.json({ cycle });
+    const result = await dispatchOrderWaveDetailed(String(req.params.orderId), {
+      dispatchSource: 'RECOVERY_RETRY',
+      dispatchedByAdminId: req.authUser!.id,
+    });
+    res.json(result);
+  }),
+);
+
+adminRouter.post(
+  '/dispatch/orders/:orderId/dispatch-rider',
+  asyncHandler(async (req, res) => {
+    const input = z
+      .object({
+        riderId: z.string().trim().min(1),
+        replacePendingOffers: z.boolean().optional(),
+        allowDeclineOverride: z.boolean().optional(),
+        expirySeconds: z.number().int().min(30).max(300).optional(),
+      })
+      .parse(req.body ?? {});
+
+    const result = await manualDispatchOrderToRider({
+      orderId: String(req.params.orderId),
+      riderId: input.riderId,
+      adminActor: req.authUser!,
+      replacePendingOffers: input.replacePendingOffers,
+      allowDeclineOverride: input.allowDeclineOverride,
+      expirySeconds: input.expirySeconds,
+    });
+    res.status(201).json(result);
   }),
 );
 
@@ -133,6 +160,7 @@ adminRouter.post(
       .object({
         category: z.enum(['RESTAURANT', 'PHARMACY']).default('RESTAURANT'),
         deliveryArea: z.string().trim().min(2).max(60).default('Ring Road / Lameco'),
+        targetPool: z.enum(['DEMO', 'LIVE']).default('DEMO'),
       })
       .parse(req.body ?? {});
     const result = await simulateReadyOrderDispatch(input);

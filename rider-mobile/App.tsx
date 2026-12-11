@@ -718,10 +718,28 @@ export default function App() {
       (msg) => {
         if (msg.event === 'offer:received' && msg.data?.offer) {
           const offer = msg.data.offer as DeliveryOffer;
+          minimizedOfferIdsRef.current.delete(offer.id);
+          logMobileDiagnostic({
+            level: 'info',
+            category: 'REALTIME',
+            event: 'realtime_rx_offer_received',
+            message: `[DISPATCH] Received WS offer ${offer.orderNumber} (${offer.id})`,
+            orderId: offer.orderId,
+            details: {
+              offerId: offer.id,
+              dispatchSource: offer.dispatchSource ?? 'AUTO_WAVE',
+            },
+          });
           setPendingOffers((prev) => [offer, ...prev.filter((o) => o.id !== offer.id)]);
-          setActiveOfferModal(offer);
+          if (!activeDeliveryRef.current) {
+            setActiveOfferModal(offer);
+          }
           notify.info(`${offer.pickupBusinessName} → ${offer.dropoffArea}`, {
-            title: offer.isEmergencyRescue ? 'Urgent rescue offer' : 'New delivery offer',
+            title: offer.isEmergencyRescue
+              ? 'Urgent rescue offer'
+              : offer.dispatchSource === 'MANUAL_ADMIN'
+                ? 'Assigned delivery offer'
+                : 'New delivery offer',
             dedupeKey: `offer-${offer.id}`,
             duration: 4200,
             haptic: true,
@@ -737,7 +755,29 @@ export default function App() {
             pickupMinutes: Math.max(1, Math.round(offer.estimatedPickupSeconds / 60)),
             isEmergencyRescue: offer.isEmergencyRescue,
           }).catch(() => {});
+          refreshWorkspace().catch(() => {});
         } else if (msg.event === 'offer:cancelled' || msg.event === 'offer:expired') {
+          const cancelledOfferId =
+            typeof msg.data?.offerId === 'string' ? msg.data.offerId : null;
+          const cancelledOrderId =
+            typeof msg.data?.orderId === 'string' ? msg.data.orderId : null;
+          if (cancelledOfferId) {
+            minimizedOfferIdsRef.current.delete(cancelledOfferId);
+          }
+          setPendingOffers((prev) =>
+            prev.filter((o) => {
+              if (cancelledOfferId && o.id === cancelledOfferId) return false;
+              if (cancelledOrderId && o.orderId === cancelledOrderId) return false;
+              return true;
+            }),
+          );
+          setActiveOfferModal((prev) => {
+            if (!prev) return null;
+            if (cancelledOfferId && prev.id === cancelledOfferId) return null;
+            if (cancelledOrderId && prev.orderId === cancelledOrderId) return null;
+            if (!cancelledOfferId && !cancelledOrderId) return null;
+            return prev;
+          });
           notify.info('A delivery offer is no longer available.', {
             dedupeKey: 'offer-unavailable',
             duration: 3200,

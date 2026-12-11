@@ -439,6 +439,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '005_schema_column_reconciliation',
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
+        '008_dispatch_source_and_audit',
       ]);
 
       // Confirm pre-existing rows survived intact with backfilled created_at / received_at defaults
@@ -587,6 +588,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '005_schema_column_reconciliation',
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
+        '008_dispatch_source_and_audit',
       ]);
       expect(readinessBefore.missingSchemaObjects).toEqual([
         'users.is_demo',
@@ -599,6 +601,8 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         'delivery_requests.rider_id',
         'dispatch_cycles',
         'delivery_offers.status',
+        'delivery_offers.dispatch_source',
+        'delivery_offers.dispatched_by_admin_id',
         'dispatch_audit_events',
         'emergency_incidents',
       ]);
@@ -610,6 +614,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '005_schema_column_reconciliation',
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
+        '008_dispatch_source_and_audit',
       ]);
 
       const readinessAfter = await verifyDatabaseSchemaReady(executor);
@@ -771,6 +776,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
       expect(readinessBefore.pendingMigrations).toEqual([
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
+        '008_dispatch_source_and_audit',
       ]);
       expect(readinessBefore.missingSchemaObjects).toContain('rider_verification_documents.created_at');
 
@@ -778,6 +784,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
       expect(result.applied).toEqual([
         '006_rider_schema_and_realtime_reconciliation',
         '007_realtime_rls_and_diagnostics',
+        '008_dispatch_source_and_audit',
       ]);
 
       const doc = await executor.queryOne<{ id: string; created_at: string }>(

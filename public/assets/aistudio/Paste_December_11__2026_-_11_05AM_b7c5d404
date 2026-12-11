@@ -1,0 +1,1150 @@
+# CRITICAL DELIVERY DISPATCH, ADMIN-TO-RIDER JOB DELIVERY & REALTIME SYNCHRONISATION REPAIR — NÍTÒSÌ RIDER
+
+## 0. PROJECT HANDOVER — AUTHORITATIVE SOURCE OF TRUTH
+
+You are continuing development of Nítòsí Rider from another Google AI Studio conversation.
+
+You are not starting a new project.
+
+The authoritative source of truth is the latest codebase at:
+
+**https://github.com/ayonaim/nitosi-rider**
+
+Before doing anything:
+
+1. Discard stale assumptions and outdated implementation details from the previous AI Studio conversation.
+2. Re-read the latest GitHub repository, including the backend, rider mobile application, database migrations, API routes, dispatch services, realtime implementation, and admin-facing functionality available in the repository.
+3. Inspect recent Git commits to understand changes made since your previous session.
+4. Preserve valid work already implemented.
+5. Do not blindly restore older implementations or overwrite newer changes.
+6. Treat the latest repository state as authoritative.
+7. If you discover local uncommitted changes, inspect and preserve them before modifying anything.
+
+I am also providing you with findings from a previous AI agent's investigation. These findings are useful evidence, but they are not automatically correct. Verify every important claim against the actual codebase, database state, and deployment configuration.
+
+### Your role
+
+Act as a Senior Principal Software Engineer specialising in:
+
+- Backend architecture and delivery dispatch systems.
+- React Native and Expo.
+- Node.js and TypeScript.
+- Supabase PostgreSQL.
+- Supabase Realtime and WebSockets.
+- Distributed systems and concurrency.
+- Geospatial queries and rider eligibility.
+- Admin-to-mobile application synchronisation.
+
+Your responsibility is to investigate, diagnose, and fix the complete delivery dispatch pipeline.
+
+This is a production-critical functionality. Do not implement a superficial workaround.
+
+---
+
+# 1. THE ACTUAL PROBLEM
+
+I have a rider who is online and whose location is being synchronised with the backend.
+
+The admin dashboard recognises the rider as online and eligible.
+
+I also increased the dispatch radius significantly so that I could test the system while physically outside Osogbo.
+
+However, even when the admin dispatches or identifies a delivery for the rider, the rider application does not display the delivery job.
+
+The previous investigation established the following observations.
+
+### Observations from the previous investigation
+
+**A. Realtime connection appears to be established**
+
+The rider application logs show:
+
+```text
+Realtime: supabase (CONNECTED)
+Live channel rider:6745c44d-...
+```
+
+At approximately 10:46:33 AM, immediately after:
+
+```text
+POST /api/rider/location -> 200
+```
+
+the phone received:
+
+```text
+[WS] Received realtime broadcast: rider:location_ack
+```
+
+This indicates that a realtime broadcast associated with the location acknowledgement reached the mobile application.
+
+However, this does not establish that delivery-offer broadcasts are being published, subscribed to, or processed correctly.
+
+**B. HTTP polling is already running**
+
+The application periodically requests:
+
+```text
+GET /api/rider/me
+```
+
+The previous logs showed successful requests at approximately:
+
+- 10:46:18 AM
+- 10:46:31 AM
+- 10:46:46 AM
+
+The endpoint returned HTTP 200, but the rider application reported:
+
+```text
+Step 6: 0 offer(s) returned
+```
+
+This is extremely important.
+
+Both the realtime connection and the HTTP polling mechanism appear to be operating at least partially, but the rider receives zero delivery offers.
+
+**C. Rider location**
+
+The previous investigation reported the following GPS coordinates:
+
+```text
+Latitude: 7.28276
+Longitude: 5.15152
+```
+
+These coordinates were identified as being around Akure, while Osogbo is approximately:
+
+```text
+Latitude: 7.7725
+Longitude: 4.552
+```
+
+The previous agent suggested that the dispatch engine might still enforce a 10 km radius unless the appropriate Vercel environment variable is configured.
+
+Possible configuration variables mentioned were:
+
+```text
+DISPATCH_OUT_OF_TOWN_TESTING=true
+DISPATCH_MAX_RADIUS_KM
+```
+
+These names and their actual behaviour must be verified against the current source code and deployed configuration.
+
+Do not assume that increasing the radius in one part of the system automatically changes every eligibility check.
+
+**D. Current architecture**
+
+The previous agent recommended preserving the existing hybrid architecture:
+
+- Supabase Realtime/WebSocket for immediate delivery events.
+- HTTP polling as a reconciliation and fallback mechanism.
+- A longer polling interval to avoid unnecessary serverless invocations and database load.
+
+Do not remove this architecture without a compelling technical reason.
+
+The problem we need to solve is not simply whether a socket is connected.
+
+The problem is whether an administrator can dispatch a delivery and have that delivery reliably appear in the correct rider's application.
+
+---
+
+# 2. THE NON-NEGOTIABLE REQUIREMENT
+
+<escape>WHEN AN ADMINISTRATOR SUCCESSFULLY DISPATCHES A DELIVERY JOB TO A RIDER, THAT RIDER MUST SEE THE JOB IN THE NÍTÒSÍ RIDER APPLICATION.</escape>
+
+This is mandatory.
+
+The administrator must not be able to see a delivery as successfully dispatched to a rider while the rider application has no corresponding actionable job.
+
+The system must have one authoritative persisted dispatch state.
+
+The following must remain consistent:
+
+1. Admin dashboard.
+2. Dispatch engine.
+3. Database.
+4. Realtime event system.
+5. Rider API.
+6. Rider mobile application.
+
+If the admin interface reports that a delivery has been successfully dispatched, the system must have actually created the corresponding delivery offer or assignment and associated it with the correct rider.
+
+The rider must then be able to retrieve and see that record, even if the realtime notification is missed.
+
+**A successful admin dispatch must never be merely a visual status change.**
+
+Do not fake the job on the frontend.
+
+Do not display an offer that does not exist in the backend.
+
+Do not report dispatch success before the required database operation has succeeded.
+
+---
+
+# 3. FIRST: ESTABLISH HOW ADMIN DISPATCH ACTUALLY WORKS
+
+Inspect the admin dispatch interface and backend implementation.
+
+I need you to understand exactly what happens when an administrator selects a rider and dispatches a delivery.
+
+Determine whether the admin action currently:
+
+- Identifies eligible riders only.
+- Changes an order's status.
+- Creates a delivery record.
+- Creates a delivery offer.
+- Creates an assignment.
+- Sends a realtime broadcast.
+- Performs multiple of these operations.
+
+These are different operations and must not be confused.
+
+### Specifically investigate
+
+1. What API endpoint is called when an admin dispatches a job?
+2. Which backend service handles the request?
+3. Does the backend verify the selected rider's eligibility?
+4. Does it create a persistent delivery offer?
+5. Does it create or update a delivery assignment?
+6. Does the database operation succeed?
+7. What status is assigned to the offer or delivery?
+8. Is a rider ID stored on the correct record?
+9. Does the backend publish a realtime event after persistence?
+10. What does the admin interface consider a successful dispatch?
+
+Find the exact source files and functions responsible.
+
+### Critical distinction
+
+The admin dashboard showing:
+
+```text
+Rider: Online
+Eligibility: Eligible
+```
+
+does not mean a delivery has been dispatched.
+
+Similarly, displaying a rider under an eligible-candidates list does not mean an offer has been created.
+
+Establish the actual difference between:
+
+- Eligible rider.
+- Selected rider.
+- Dispatched rider.
+- Pending offer.
+- Accepted assignment.
+- Active delivery.
+
+The UI and backend must use consistent terminology and status definitions.
+
+---
+
+# 4. TRACE THE ENTIRE DISPATCH PIPELINE
+
+Trace one delivery from the administrator's dispatch action to the rider's screen.
+
+Use the actual implementation to establish the complete lifecycle.
+
+The investigation should cover:
+
+### Stage 1 — Delivery becomes available
+
+Determine how an order becomes eligible for delivery dispatch.
+
+Inspect:
+
+- Order payment status.
+- Order readiness status.
+- Merchant/pickup readiness.
+- Delivery requirements.
+- Demo/test order restrictions.
+- Existing delivery assignments.
+- Dispatch eligibility conditions.
+
+The previous agent mentioned that a delivery might need to be both `PAID` and `READY`, and that demo orders might be excluded.
+
+Verify whether these conditions actually exist.
+
+Do not allow an order to be dispatched if its business requirements are not satisfied.
+
+### Stage 2 — Rider eligibility
+
+Determine how the backend calculates rider eligibility.
+
+Inspect:
+
+- Rider account status.
+- Rider verification status.
+- Online/offline status.
+- Availability.
+- Current active deliveries.
+- Last known GPS coordinates.
+- Location freshness.
+- Service area.
+- Pickup location.
+- Maximum dispatch radius.
+- Out-of-town testing configuration.
+- Any other eligibility restrictions.
+
+### Stage 3 — Admin selects and dispatches rider
+
+Determine whether the administrator's selection is passed to the backend correctly.
+
+Check:
+
+- Rider profile ID.
+- Authenticated user ID.
+- Order ID.
+- Delivery ID.
+- Dispatch request payload.
+- Validation.
+- Authorisation.
+- Eligibility revalidation.
+
+The backend must not trust a rider ID merely because the admin frontend supplied it.
+
+### Stage 4 — Database persistence
+
+Determine whether the delivery offer or assignment is actually created.
+
+Verify:
+
+- Correct table.
+- Correct record.
+- Correct foreign keys.
+- Correct rider identity.
+- Correct order/delivery identity.
+- Correct status.
+- Correct timestamps.
+- Correct expiry information, if applicable.
+
+### Stage 5 — Realtime event publication
+
+Determine whether the backend publishes a delivery-specific event after the database transaction succeeds.
+
+### Stage 6 — Rider retrieval
+
+Determine whether the rider can retrieve the offer through:
+
+```text
+GET /api/rider/me
+```
+
+or the actual endpoint used by the current implementation.
+
+### Stage 7 — Rider presentation
+
+Determine whether the mobile application receives, processes, stores, and displays the offer.
+
+### Deliverable
+
+Produce an accurate sequence diagram showing:
+
+<escape>Admin Dashboard → Admin Dispatch API → Dispatch Service → Eligibility Validation → Database Offer/Assignment → Realtime Broadcast → Rider Subscription → Rider State Management → Rider Job Interface</escape>
+
+Also show the independent HTTP reconciliation path:
+
+<escape>Rider Application → GET /api/rider/me → Backend → Database → Pending Offers → Rider Application</escape>
+
+Identify exactly where the current implementation breaks.
+
+---
+
+# 5. INVESTIGATE THE MOST LIKELY ROOT CAUSES
+
+Do not assume that the previous agent's suspected radius issue is the only problem.
+
+Investigate all of the following.
+
+## A. Admin eligibility and dispatch use different logic
+
+A particularly important possibility is that:
+
+- Admin dashboard uses one eligibility calculation.
+- Automated dispatch uses another.
+- Manual admin dispatch uses a third.
+- Rider application uses a fourth interpretation of availability.
+
+This can produce inconsistent results.
+
+For example, the admin may show the rider as eligible because an out-of-town testing override is enabled, while the dispatch service still applies the original 10 km restriction.
+
+If this is happening, consolidate eligibility evaluation into one authoritative backend implementation where practical.
+
+Do not maintain separate, conflicting distance and availability calculations.
+
+## B. The dispatch operation does not create an offer
+
+The backend may identify the rider successfully but fail to create the actual delivery offer.
+
+Check whether the dispatch operation stops after identifying a candidate.
+
+Inspect database insertions and updates.
+
+Do not confuse:
+
+```text
+Eligible rider found
+```
+
+with:
+
+```text
+Delivery offer successfully persisted
+```
+
+## C. Offer created with the wrong rider ID
+
+Verify that the following identifiers are correctly mapped:
+
+- Supabase authenticated user ID.
+- Rider profile ID.
+- Rider ID used by the realtime channel.
+- Rider ID stored on the offer.
+- Rider ID used by the rider API query.
+
+Do not assume these identifiers are interchangeable.
+
+The channel shown in the previous logs was:
+
+```text
+rider:6745c44d-...
+```
+
+Verify that the rider ID used in the actual offer record matches the identity associated with this channel.
+
+## D. Status mismatch
+
+Inspect every delivery and offer status.
+
+For example, the backend might create:
+
+```text
+PENDING
+```
+
+while the mobile application only retrieves:
+
+```text
+OFFERED
+```
+
+Or the backend might create an assignment with a status that the frontend does not recognise.
+
+Inspect:
+
+- TypeScript enums.
+- Database enums.
+- SQL constraints.
+- API response types.
+- Query filters.
+- UI filtering logic.
+- State transitions.
+
+There must be one consistent interpretation of pending offers and active deliveries.
+
+Do not solve this by indiscriminately removing status filters.
+
+## E. Realtime event is not being published
+
+Receiving:
+
+```text
+rider:location_ack
+```
+
+does not prove that:
+
+```text
+rider:delivery_offer
+```
+
+or the equivalent delivery event is being published.
+
+Inspect the actual event publication code.
+
+Verify:
+
+- Event name.
+- Channel name.
+- Rider identifier.
+- Payload.
+- Publication timing.
+- Database transaction outcome.
+- Broadcast errors.
+- Whether the event is sent to the correct rider.
+
+## F. Realtime subscription does not listen for offers
+
+Inspect the mobile application's realtime subscription.
+
+Verify:
+
+- Correct channel.
+- Correct event names.
+- Correct rider ID.
+- Correct event filters.
+- Subscription lifecycle.
+- Authentication.
+- Cleanup.
+- Reconnection.
+- Event callback implementation.
+
+The rider application must listen for the actual delivery-offer event, not merely location acknowledgements.
+
+## G. HTTP polling returns an incomplete response
+
+Inspect `GET /api/rider/me` and determine why the previous requests returned zero offers.
+
+Check:
+
+- Query filters.
+- Rider identity.
+- Offer status.
+- Offer expiry.
+- Assignment state.
+- Soft-deleted records.
+- Join conditions.
+- RLS.
+- Database permissions.
+- Pagination.
+- Response transformations.
+- Error handling.
+
+If an offer exists in the database for the rider but this endpoint returns zero, the bug is in the retrieval path or its filtering/authorisation logic.
+
+If no offer exists, the problem is earlier in dispatch.
+
+This distinction is essential.
+
+## H. Rider application receives the offer but does not render it
+
+Inspect:
+
+- Query cache.
+- Zustand or other state management.
+- React Query invalidation.
+- Realtime callbacks.
+- Component lifecycle.
+- Navigation.
+- Active job state.
+- Modal presentation.
+- Offer expiration timers.
+- Duplicate suppression.
+- Job status filters.
+
+Do not assume that an event reaching the JavaScript layer means the job has been rendered.
+
+---
+
+# 6. OUT-OF-TOWN TESTING AND GEOGRAPHICAL ELIGIBILITY
+
+I increased the dispatch range to test the application while physically outside Osogbo.
+
+The previous agent suggested the default radius may be 10 km.
+
+Investigate the actual implementation and deployed environment variables.
+
+Check:
+
+```text
+DISPATCH_OUT_OF_TOWN_TESTING
+DISPATCH_MAX_RADIUS_KM
+```
+
+These are previously mentioned names. Confirm that they are the actual configuration variables in the repository.
+
+Also inspect whether the Vercel production environment has the expected values.
+
+Do not assume a variable configured locally is available in production.
+
+### Requirements
+
+1. Determine the actual pickup coordinates used for dispatch.
+2. Determine the rider coordinates used for dispatch.
+3. Calculate the actual distance.
+4. Determine the radius applied by the dispatch engine.
+5. Determine whether the testing override is active.
+6. Determine whether the admin eligibility calculation uses the same override.
+7. Determine whether manual dispatch revalidates the rider using different rules.
+8. Identify every location-based restriction that could reject the rider.
+
+### Important
+
+Do not simply disable geographical eligibility globally.
+
+The application must retain its real production delivery-area restrictions.
+
+Testing mode must be:
+
+- Explicitly configured.
+- Restricted to an appropriate environment.
+- Enforced on the backend.
+- Clearly logged.
+- Prevented from silently affecting production.
+- Consistent between admin eligibility and dispatch execution.
+
+Do not fabricate rider coordinates or change production location records just to make the dispatch succeed.
+
+If an authorised testing override is necessary, implement it without misrepresenting the rider's actual GPS location.
+
+---
+
+# 7. MAKE ADMIN DISPATCH A RELIABLE, PERSISTENT OPERATION
+
+This section is mandatory.
+
+When an administrator dispatches a delivery to a rider, the backend must perform the actual operation.
+
+The correct implementation should follow the existing assignment model, but the following guarantees must hold.
+
+### A. Validate before dispatch
+
+The backend must verify:
+
+- The order exists.
+- The order is dispatchable.
+- The delivery exists or can be created correctly.
+- The rider exists.
+- The rider is authorised and verified.
+- The rider is online and available.
+- The rider satisfies the applicable eligibility rules.
+- The rider does not have an incompatible active delivery.
+- The delivery is not already assigned to another rider.
+
+### B. Persist the offer or assignment
+
+Create or update the appropriate database record.
+
+The record must contain the correct:
+
+- Order ID.
+- Delivery ID.
+- Rider profile ID.
+- Offer/assignment status.
+- Creation timestamp.
+- Expiry timestamp, if applicable.
+- Dispatch source, if the schema supports it.
+
+The operation must return a meaningful success or failure response.
+
+### C. Publish realtime only after successful persistence
+
+Do not publish a success event before the database transaction succeeds.
+
+The event must contain enough information for the correct rider to identify and retrieve the offer.
+
+Avoid placing unnecessary sensitive customer information in broadcast payloads.
+
+### D. Return the actual dispatch result to the admin
+
+The admin should receive confirmation that the offer or assignment was actually created.
+
+If persistence fails, the admin must see a useful error.
+
+Do not report a successful dispatch merely because an eligible rider was found.
+
+### E. Ensure reliable delivery
+
+Realtime should provide immediate notification.
+
+HTTP retrieval should provide eventual consistency and recovery.
+
+The rider should be able to retrieve an existing offer even if:
+
+- The app was temporarily disconnected.
+- The app was backgrounded.
+- The realtime event was missed.
+- The rider opened the app after dispatch.
+- The rider's network was temporarily unavailable.
+
+**A missed realtime event must never permanently hide a valid active delivery offer.**
+
+---
+
+# 8. PRESERVE AND FIX THE HYBRID REALTIME + HTTP ARCHITECTURE
+
+The current implementation appears to use:
+
+1. Supabase Realtime/WebSocket.
+2. HTTP polling through `GET /api/rider/me`.
+3. A fallback polling mechanism when realtime is disconnected or unavailable.
+
+Do not rip this out.
+
+Investigate how the existing architecture works and correct it.
+
+### Realtime requirements
+
+- Rider subscribes to the correct private or appropriately protected channel.
+- Server publishes the actual delivery-offer event.
+- Correct rider receives the event.
+- Mobile application processes it.
+- Query/state is refreshed.
+- Offer appears in the UI.
+- Subscription reconnects when appropriate.
+
+### HTTP reconciliation requirements
+
+The rider application must fetch current offers and active assignments independently of realtime.
+
+Ensure that:
+
+- Initial fetch happens when the rider becomes available.
+- Current offers are retrieved after login.
+- Offers are refreshed when the app returns to the foreground.
+- Reconnection triggers reconciliation.
+- Dispatch events invalidate or refresh the appropriate query.
+- The application does not depend exclusively on realtime delivery.
+
+Keep the existing polling interval sensible.
+
+Do not replace the current architecture with constant 2–3-second database polling without demonstrating a genuine need.
+
+Consider the cost of serverless invocations, database load, mobile battery consumption, and network usage.
+
+The objective is reliable delivery, not excessive polling.
+
+---
+
+# 9. IMPLEMENT CONCURRENCY AND DUPLICATE PROTECTION
+
+The dispatch operation must be safe.
+
+Consider the possibility that:
+
+- Admin dispatches a delivery twice.
+- Automated dispatch and manual dispatch run simultaneously.
+- Two admins dispatch the same delivery.
+- Two riders attempt to accept the same offer.
+- Realtime events are delivered more than once.
+- The client retries an API request after a timeout.
+
+Use the appropriate transactional or atomic database operations.
+
+Depending on the existing architecture, use:
+
+- Transactions.
+- Conditional updates.
+- Unique constraints.
+- Database functions/RPCs.
+- Row-level locking.
+- Idempotency keys.
+
+Do not rely on a normal SELECT followed by an UPDATE to guarantee exclusive assignment.
+
+Two riders must never successfully claim the same delivery.
+
+Do not create duplicate active offers for the same rider and delivery unless the existing business rules explicitly allow it.
+
+Preserve valid historical records.
+
+---
+
+# 10. VERIFY DATABASE, RLS AND REALTIME CONFIGURATION
+
+Inspect the actual Supabase database schema and migrations.
+
+Identify the relevant:
+
+- Rider table.
+- Rider availability fields.
+- Rider location fields.
+- Orders table.
+- Deliveries table.
+- Delivery offers table.
+- Assignments table.
+- Status enums.
+- Database functions.
+- Triggers.
+- Unique constraints.
+- Foreign keys.
+- RLS policies.
+- Realtime publication configuration.
+
+Do not assume that a table being updated means it is automatically available through Realtime.
+
+Verify the actual broadcast implementation and permissions.
+
+Check whether the rider can retrieve their own offers under the current RLS and backend authorisation model.
+
+Requirements:
+
+- Riders can only retrieve their own offers and assignments.
+- Riders cannot view another rider's private offers.
+- Riders cannot accept offers belonging to another rider.
+- Ordinary riders cannot dispatch jobs.
+- Admin-only operations remain protected.
+- Service-role credentials remain server-side.
+
+Do not disable RLS or weaken access controls to make the job appear.
+
+If an RPC or server-side function is needed, implement it with correct authorisation and validation.
+
+---
+
+# 11. MAKE THE RIDER APPLICATION DISPLAY EVERY VALID ACTIVE OFFER
+
+The mobile application must have a clear and reliable distinction between:
+
+- Pending delivery offer.
+- Accepted delivery.
+- Active delivery.
+- Completed delivery.
+- Rejected delivery.
+- Expired delivery.
+- Cancelled delivery.
+
+Inspect the existing UI and state management.
+
+Ensure that a valid offer returned by the backend is actually displayed.
+
+### Rider experience
+
+When a delivery is dispatched to a rider:
+
+1. The rider receives the realtime event if connected.
+2. The application retrieves the latest offer from the backend.
+3. The offer appears in the appropriate rider interface.
+4. The rider can see the relevant delivery information.
+5. If the system requires acceptance, the rider can accept or reject it.
+6. The backend validates the response.
+7. The UI reflects the authoritative backend status.
+
+If the rider opens the application after dispatch, the pending offer must still appear.
+
+If the rider is already on another screen, the application must update appropriately.
+
+If the offer has expired or been claimed by another rider, it must not remain actionable.
+
+### Do not
+
+- Create a fake local offer.
+- Show an offer that does not exist in the backend.
+- Keep displaying an expired offer.
+- Display another rider's offer.
+- Allow the rider to accept the same job multiple times.
+- Make the rider refresh manually to see a dispatched job.
+
+---
+
+# 12. ADD END-TO-END DIAGNOSTIC LOGGING
+
+I want to be able to identify exactly where a dispatch operation fails.
+
+Implement structured logs throughout the dispatch lifecycle.
+
+For example:
+
+```text
+[DISPATCH] Admin dispatch request received
+[DISPATCH] Order validated
+[DISPATCH] Rider identity resolved
+[DISPATCH] Rider eligibility evaluated
+[DISPATCH] Geographical eligibility evaluated
+[DISPATCH] Rider selected
+[DISPATCH] Delivery offer persistence started
+[DISPATCH] Delivery offer successfully persisted
+[DISPATCH] Realtime event publication started
+[DISPATCH] Realtime event publication completed
+[DISPATCH] Rider offer retrieval completed
+[DISPATCH] Rider offer received
+[DISPATCH] Rider offer displayed
+[DISPATCH] Rider accepted offer
+```
+
+These are examples. Follow existing logging conventions.
+
+Include useful identifiers:
+
+- Dispatch attempt ID.
+- Order ID.
+- Delivery ID.
+- Rider profile ID.
+- Authenticated user ID where appropriate.
+- Offer ID.
+- Assignment ID.
+- Current status.
+- Eligibility result.
+- Distance and applied radius.
+- Dispatch source (admin or automated).
+- Realtime publication result.
+
+Do not log:
+
+- Passwords.
+- Access tokens.
+- Secret keys.
+- Sensitive customer information.
+- Unnecessary precise location history.
+
+### Failure reasons must be explicit
+
+Distinguish between:
+
+1. Order not ready.
+2. Order not paid where payment is required.
+3. No eligible riders.
+4. Rider rejected by geographical rules.
+5. Rider unavailable.
+6. Rider already has an active delivery.
+7. Offer creation failed.
+8. Database persistence failed.
+9. Realtime publication failed.
+10. Rider API query returned no offer.
+11. RLS or authorisation prevented retrieval.
+12. Frontend received the offer but failed to display it.
+13. Offer expired or was claimed elsewhere.
+
+Do not simply log:
+
+```text
+Dispatch failed
+```
+
+The logs must explain why.
+
+---
+
+# 13. BUILD A CONTROLLED END-TO-END TEST
+
+Do not stop at unit tests or a successful API response.
+
+Reproduce the exact scenario.
+
+### Primary test scenario
+
+Set up:
+
+- One customer.
+- One verified rider.
+- One rider online.
+- No incompatible active delivery for the rider.
+- Rider located outside Osogbo.
+- Correctly configured out-of-town testing mode, if required.
+- One valid, dispatchable delivery.
+- Admin access to the dispatch interface.
+
+Then:
+
+1. Open the rider application.
+2. Authenticate as the rider.
+3. Confirm the rider is online.
+4. Confirm the backend has the correct GPS coordinates.
+5. Confirm the admin dashboard recognises the rider as eligible.
+6. Dispatch the delivery to that rider from the admin interface.
+7. Verify the backend creates the actual offer or assignment.
+8. Verify the database record contains the correct rider ID.
+9. Verify the realtime delivery event is published.
+10. Verify the rider application receives or retrieves the offer.
+11. Verify the job becomes visible.
+12. Verify the rider can perform the next expected action.
+
+### The most important assertion
+
+The test must fail if:
+
+- Admin says dispatch succeeded.
+- No corresponding offer/assignment exists.
+- Or the rider application cannot retrieve and display that offer.
+
+The admin dashboard and rider application must not disagree silently.
+
+---
+
+# 14. ADD ADDITIONAL REGRESSION TESTS
+
+Test all relevant cases:
+
+| Scenario | Expected result |
+|---|---|
+| One eligible rider | Dispatch creates an offer for that rider |
+| Rider outside Osogbo with test mode enabled | Eligible if all other rules pass |
+| Rider outside Osogbo with test mode disabled | Normal geographical restrictions apply |
+| Rider offline | Cannot be dispatched under normal rules |
+| Rider unverified | Cannot be dispatched |
+| Rider has incompatible active delivery | Cannot receive another job |
+| Admin dispatches twice | No duplicate active assignment |
+| Two admins dispatch same job | Only one valid dispatch succeeds |
+| Two riders compete for one delivery | Only one can successfully claim it |
+| Realtime connected | Rider receives immediate update |
+| Realtime disconnected | HTTP reconciliation retrieves the offer |
+| Rider opens app after dispatch | Existing pending offer appears |
+| Rider backgrounds and reopens app | Current backend state is restored |
+| Offer expires | Expired offer is not actionable |
+| Rider rejects offer | Backend and UI update consistently |
+| Dispatch persistence fails | Admin sees failure, not false success |
+| Realtime publication fails | Persisted offer remains retrievable |
+| Rider API query fails | Error is logged and recovery is possible |
+
+---
+
+# 15. IMPLEMENTATION WORKFLOW
+
+Follow these phases.
+
+### Phase 1 — Repository audit
+
+- Inspect the latest GitHub state.
+- Inspect recent commits.
+- Identify the exact dispatch and rider retrieval implementations.
+- Understand the admin workflow.
+- Inspect the previous out-of-town testing changes.
+
+### Phase 2 — Establish the failure
+
+Trace one dispatch request from the admin interface to the rider screen.
+
+Identify whether the failure is in:
+
+- Eligibility.
+- Dispatch creation.
+- Database persistence.
+- Realtime publication.
+- Rider retrieval.
+- Frontend state management.
+- UI presentation.
+
+Do not make assumptions before obtaining evidence.
+
+### Phase 3 — Establish one authoritative dispatch model
+
+Define the actual lifecycle and statuses.
+
+Ensure that the admin, backend, database, and rider application agree.
+
+### Phase 4 — Fix the root cause
+
+Implement the smallest reliable correction.
+
+Preserve the existing hybrid realtime and HTTP reconciliation architecture.
+
+### Phase 5 — Test
+
+Run automated tests and controlled end-to-end tests.
+
+Verify the actual rider application, not just the admin dashboard.
+
+### Phase 6 — Final report
+
+Explain the findings, changes, and verified results.
+
+---
+
+# 16. STRICT ENGINEERING RULES
+
+- Do not rebuild the dispatch system from scratch.
+- Do not trust stale AI Studio context.
+- Do not blindly revert the out-of-town testing change.
+- Do not hardcode rider IDs or GPS coordinates.
+- Do not disable geographical restrictions globally.
+- Do not bypass rider verification.
+- Do not disable RLS.
+- Do not fabricate delivery offers.
+- Do not change the frontend to hide a backend dispatch failure.
+- Do not report successful dispatch before persistence.
+- Do not assume `location_ack` proves delivery-offer delivery.
+- Do not assume an HTTP 200 from `/api/rider/me` means an offer exists.
+- Do not remove WebSockets simply because an offer is missing.
+- Do not introduce unnecessary high-frequency polling.
+- Do not create duplicate assignments.
+- Do not weaken authentication or authorisation.
+- Do not refactor unrelated functionality.
+- Do not claim success without testing the entire workflow.
+
+If a database migration is required, create a proper migration and explain its impact.
+
+If a deployment environment variable is required, identify the exact variable, where it must be configured, and whether the backend needs redeployment.
+
+---
+
+# 17. REQUIRED FINAL REPORT
+
+When implementation is complete, provide:
+
+### A. Current architecture
+
+Explain how admin dispatch, rider eligibility, database persistence, realtime, HTTP polling, and rider UI currently work.
+
+### B. Root cause
+
+Explain exactly why the rider was eligible in the admin dashboard but received zero offers.
+
+### C. Out-of-town testing
+
+Explain whether the radius or testing-mode configuration contributed to the issue.
+
+Show the actual coordinates, applied radius, and eligibility decision where available.
+
+### D. Admin dispatch
+
+Explain exactly what happens when an administrator dispatches a delivery.
+
+Confirm whether the action now creates a real persistent offer or assignment.
+
+### E. Realtime and HTTP reconciliation
+
+Explain which events are published and subscribed to, and how the rider retrieves missed offers.
+
+### F. Files modified
+
+List every modified or created file and its purpose.
+
+### G. Database changes
+
+Explain migrations, functions, constraints, RLS changes, or Realtime configuration changes.
+
+### H. Testing evidence
+
+Show which tests were actually executed and their results.
+
+Clearly distinguish between:
+
+- Verified working.
+- Verified failing.
+- Not tested.
+- Requires production deployment.
+- Requires a physical Android device.
+
+### I. Deployment instructions
+
+Identify whether the changes require:
+
+- Backend redeployment.
+- Supabase migration.
+- Environment variable changes.
+- Expo OTA update.
+- New EAS APK build.
+
+### J. Remaining limitations
+
+Identify anything that still requires attention.
+
+---
+
+# FINAL ACCEPTANCE CRITERIA
+
+The implementation is not complete until all of the following are true:
+
+1. The admin can dispatch a valid delivery to an eligible rider.
+2. A successful dispatch creates a real, persistent offer or assignment in the database.
+3. The record contains the correct rider identity and delivery identity.
+4. The backend uses the correct geographical eligibility and testing-mode rules.
+5. The appropriate realtime event is published after persistence.
+6. The rider application receives the event or retrieves the offer through HTTP reconciliation.
+7. The rider sees the delivery job in the application without manually refreshing or navigating away.
+8. The rider can perform the expected next action, including accepting the offer if required.
+9. The admin dashboard reflects the actual persisted dispatch state.
+10. A missed realtime event cannot permanently hide an active offer.
+11. Duplicate assignments and conflicting rider claims are prevented.
+12. Existing rider functionality remains intact.
+
+**THE ABSOLUTE PRIORITY: AN ADMINISTRATOR MUST NEVER BE ABLE TO SUCCESSFULLY DISPATCH A DELIVERY TO A RIDER WHILE THAT RIDER'S APPLICATION SHOWS NO CORRESPONDING JOB.**
+
+Do not settle for a connected WebSocket, a successful API response, an eligible rider indicator, or a green deployment.
+
+I want a working end-to-end delivery dispatch system.
+
+Inspect the codebase. Trace the actual data. Find the precise failure. Fix it at the correct architectural layer. Test it with the real rider application. Explain the implementation so I can understand and maintain it.

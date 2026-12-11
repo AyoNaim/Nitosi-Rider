@@ -16,6 +16,7 @@ interface DevToolsInspectorTabProps {
   orders: OpsOrderRow[];
   busyAction: string | null;
   onTriggerOrderDispatch: (orderId: string) => Promise<void>;
+  onManualDispatchToRider: (orderId: string, riderId: string, riderName?: string) => Promise<void>;
 }
 
 export function DevToolsInspectorTab({
@@ -24,6 +25,7 @@ export function DevToolsInspectorTab({
   orders,
   busyAction,
   onTriggerOrderDispatch,
+  onManualDispatchToRider,
 }: DevToolsInspectorTabProps) {
   const defaultRiderId = useMemo(() => {
     const online = riders.find((r) => r.availabilityStatus === 'ONLINE' && !r.isDemo);
@@ -159,7 +161,13 @@ export function DevToolsInspectorTab({
   );
 
   const readyUnassignedOrders = useMemo(
-    () => orders.filter((o) => o.status === 'READY_FOR_PICKUP' && !o.riderId),
+    () =>
+      orders.filter(
+        (o) =>
+          (o.status === 'READY' || o.status === 'READY_FOR_DISPATCH') &&
+          o.paymentStatus === 'PAID' &&
+          !o.riderId,
+      ),
     [orders],
   );
 
@@ -334,15 +342,30 @@ export function DevToolsInspectorTab({
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {readyUnassignedOrders.slice(0, 3).map((ord) => (
-                    <button
-                      key={ord.id}
-                      type="button"
-                      disabled={busyAction !== null}
-                      onClick={() => onTriggerOrderDispatch(ord.id).then(() => inspectRider(snapshot.riderId))}
-                      className="px-3 py-1.5 text-xs font-semibold bg-[#B86B49] text-white rounded hover:bg-[#9D5738] disabled:opacity-50"
-                    >
-                      {busyAction === `trigger-${ord.id}` ? 'Dispatching…' : `Dispatch ${ord.orderNumber}`}
-                    </button>
+                    <div key={ord.id} className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          onManualDispatchToRider(ord.id, snapshot.riderId, snapshot.riderName).then(() =>
+                            inspectRider(snapshot.riderId),
+                          )
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold bg-[#B86B49] text-white rounded hover:bg-[#9D5738] disabled:opacity-50"
+                      >
+                        {busyAction === `dispatch-rider-${ord.id}-${snapshot.riderId}`
+                          ? 'Sending…'
+                          : `Send ${ord.orderNumber} to ${snapshot.riderName.split(' ')[0]}`}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => onTriggerOrderDispatch(ord.id).then(() => inspectRider(snapshot.riderId))}
+                        className="px-2.5 py-1.5 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded hover:bg-[#3A3A35] disabled:opacity-50"
+                      >
+                        {busyAction === `trigger-${ord.id}` ? 'Wave…' : 'Wave'}
+                      </button>
+                    </div>
                   ))}
                 </div>
               </div>

@@ -103,6 +103,8 @@ export type DeliveryOfferStatus =
   | 'EXPIRED'
   | 'CANCELLED';
 
+export type DispatchSource = 'AUTO_WAVE' | 'MANUAL_ADMIN' | 'EMERGENCY_RESCUE' | 'RECOVERY_RETRY';
+
 export type EmergencyIncidentType =
   | 'ACCIDENT'
   | 'MEDICAL'
@@ -206,6 +208,8 @@ export interface DeliveryOfferRecord {
   riderId: string;
   dispatchCycleId: string;
   dispatchWave: number;
+  dispatchSource?: DispatchSource;
+  dispatchedByAdminId?: string | null;
   status: DeliveryOfferStatus;
   pickupBusinessName: string;
   pickupBusinessArea: string;
@@ -339,6 +343,28 @@ export interface DispatchCycleRecord {
   escalationReason: string | null;
   isDemo?: boolean;
   candidatesSnapshot: DispatchCandidateDebug[];
+}
+
+export type DispatchAttemptOutcome =
+  | 'OFFERS_PERSISTED'
+  | 'DUPLICATE_SKIPPED_EXISTING_OFFER'
+  | 'ESCALATED_NO_ELIGIBLE_RIDERS';
+
+export interface DispatchExecutionResult {
+  dispatchAttemptId: string;
+  orderId: string;
+  orderNumber: string;
+  outcome: DispatchAttemptOutcome;
+  dispatched: boolean;
+  offersCreatedCount: number;
+  offersCreated: DeliveryOfferRecord[];
+  activePendingOffersCount: number;
+  dispatchSource: DispatchSource;
+  realtimePublishedCount: number;
+  realtimeFailedCount: number;
+  warnings: string[];
+  failureReason: string | null;
+  cycle: DispatchCycleRecord;
 }
 
 export interface EmergencyIncidentRecord {

@@ -327,7 +327,9 @@ export function HomeMapScreen({
                     <Text style={styles.offerBannerKicker}>
                       {offer.isEmergencyRescue
                         ? 'EMERGENCY RESCUE OFFER'
-                        : `${offer.orderNumber} · WAVE ${offer.dispatchWave}`}
+                        : offer.dispatchSource === 'MANUAL_ADMIN'
+                          ? `${offer.orderNumber} · MANUAL ADMIN DISPATCH`
+                          : `${offer.orderNumber} · WAVE ${offer.dispatchWave}`}
                     </Text>
                     <Text style={styles.offerBannerTitle}>
                       {offer.pickupBusinessName} → {offer.dropoffArea}

@@ -84,6 +84,7 @@ export interface DeliveryOffer {
   orderCategory: 'PHARMACY' | 'RESTAURANT';
   riderId: string;
   dispatchWave: number;
+  dispatchSource?: 'AUTO_WAVE' | 'MANUAL_ADMIN' | 'EMERGENCY_RESCUE' | 'RECOVERY_RETRY';
   status: 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'EXPIRED' | 'CANCELLED';
   pickupBusinessName: string;
   pickupBusinessArea: string;

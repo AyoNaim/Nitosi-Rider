@@ -9,7 +9,11 @@ maplibregl.setWorkerUrl(maplibreWorkerUrl);
 interface LiveDispatchMapTabProps {
   overview: OpsDispatchOverview;
   busyAction: string | null;
-  onSimulateOrder: (category: 'RESTAURANT' | 'PHARMACY', deliveryArea: string) => Promise<void>;
+  onSimulateOrder: (
+    category: 'RESTAURANT' | 'PHARMACY',
+    deliveryArea: string,
+    targetPool: 'DEMO' | 'LIVE',
+  ) => Promise<void>;
   onTriggerSosDrill: (incidentType: 'VEHICLE_BREAKDOWN' | 'ACCIDENT' | 'MEDICAL') => Promise<void>;
   onAcknowledgeSos: (incidentId: string) => Promise<void>;
   onResolveSos: (incidentId: string, resolutionNote: string) => Promise<void>;
@@ -46,6 +50,7 @@ export function LiveDispatchMapTab({
   const [mapFallbackReason, setMapFallbackReason] = useState<string | null>(null);
   const [simCategory, setSimCategory] = useState<'RESTAURANT' | 'PHARMACY'>('RESTAURANT');
   const [simArea, setSimArea] = useState('Ring Road / Lameco');
+  const [simTargetPool, setSimTargetPool] = useState<'DEMO' | 'LIVE'>('DEMO');
   const [resolveNotes, setResolveNotes] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -228,10 +233,20 @@ export function LiveDispatchMapTab({
               <option value="Alekuwodo">Drop-off: Alekuwodo</option>
             </select>
 
+            <select
+              aria-label="Target rider pool"
+              value={simTargetPool}
+              onChange={(e) => setSimTargetPool(e.target.value as 'DEMO' | 'LIVE')}
+              className="px-3 py-2 text-xs font-medium bg-white border border-[#22221F]/20 rounded-md"
+            >
+              <option value="DEMO">Target Pool: Demo Fleet (is_demo=true)</option>
+              <option value="LIVE">Target Pool: Live APK Riders (is_demo=false)</option>
+            </select>
+
             <button
               type="button"
               disabled={busyAction !== null}
-              onClick={() => onSimulateOrder(simCategory, simArea)}
+              onClick={() => onSimulateOrder(simCategory, simArea, simTargetPool)}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded-md hover:bg-[#3A3A35] transition-colors disabled:opacity-50 whitespace-nowrap"
             >
               <Send className="w-3.5 h-3.5" />

@@ -1,23 +1,37 @@
 import React, { useState } from 'react';
-import type { OpsAuditEvent, OpsDispatchCycle, OpsOrderRow } from '../types';
+import type {
+  DispatchRuntimeConfigSummary,
+  OpsAuditEvent,
+  OpsDispatchCycle,
+  OpsOrderRow,
+  OpsRider,
+} from '../types';
 
 interface DispatchObservabilityTabProps {
   cycles: OpsDispatchCycle[];
   orders: OpsOrderRow[];
+  riders: OpsRider[];
   auditEvents: OpsAuditEvent[];
+  dispatchConfig?: DispatchRuntimeConfigSummary;
   busyAction: string | null;
   onTriggerOrderDispatch: (orderId: string) => Promise<void>;
+  onManualDispatchToRider: (orderId: string, riderId: string, riderName?: string) => Promise<void>;
 }
 
 export function DispatchObservabilityTab({
   cycles,
   orders,
+  riders,
   auditEvents,
+  dispatchConfig,
   busyAction,
   onTriggerOrderDispatch,
+  onManualDispatchToRider,
 }: DispatchObservabilityTabProps) {
   const [selectedCycleId, setSelectedCycleId] = useState<string | null>(cycles[0]?.id ?? null);
+  const [selectedRiderByOrder, setSelectedRiderByOrder] = useState<Record<string, string>>({});
   const selectedCycle = cycles.find((c) => c.id === selectedCycleId) ?? cycles[0] ?? null;
+  const defaultRadiusMeters = (dispatchConfig?.defaultRadiusKm ?? 10) * 1000;
 
   return (
     <div className="space-y-6">
@@ -151,7 +165,7 @@ export function DispatchObservabilityTab({
                           </td>
                           <td className="py-2.5 px-3 font-sans text-[#45443F]">
                             {excludedText ||
-                              (cand.straightLineMeters > 10_000
+                              (cand.straightLineMeters > defaultRadiusMeters
                                 ? `Out-of-town eligible (${cand.usedFallback ? 'Road corridor est.' : cand.routingProvider})`
                                 : cand.usedFallback
                                   ? 'Road corridor est.'
@@ -170,9 +184,18 @@ export function DispatchObservabilityTab({
                   <div className="divide-y divide-[#22221F]/10 text-xs bg-white border border-[#22221F]/10 rounded-md px-3">
                     {selectedCycle.offers.map((offer) => (
                       <div key={offer.id} className="py-2 flex items-center justify-between gap-2">
-                        <span>
-                          Wave {offer.dispatchWave} · <strong>{offer.riderName}</strong>{' '}
-                          {offer.isEmergencyRescue ? '(Emergency Rescue)' : ''}
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <span>
+                            Wave {offer.dispatchWave} · <strong>{offer.riderName}</strong>
+                          </span>
+                          {offer.dispatchSource && offer.dispatchSource !== 'AUTO_WAVE' && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-mono bg-[#22221F]/10 text-[#22221F] rounded">
+                              {offer.dispatchSource}
+                            </span>
+                          )}
+                          {offer.isEmergencyRescue ? (
+                            <span className="text-[#B8332A] font-semibold">(Emergency Rescue)</span>
+                          ) : null}
                         </span>
                         <span className="font-mono font-semibold text-[#45443F]">
                           {offer.status}
@@ -213,41 +236,101 @@ export function DispatchObservabilityTab({
                   </td>
                 </tr>
               ) : (
-                orders.map((ord) => (
-                  <tr key={ord.id}>
-                    <td className="py-2.5 px-3 font-mono font-semibold">
-                      {ord.orderNumber}
-                      {ord.isDemo && (
-                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[#B86B49]/20 text-[#8F4C30] rounded">
-                          DEMO
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      {ord.businessName} → {ord.deliveryArea}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono">
-                      {ord.status} · {ord.paymentStatus}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      {ord.requiresPrescriptionValidation
-                        ? ord.prescriptionVerified
-                          ? 'Pharmacist Verified'
-                          : 'Blocked: Awaiting Rx Verification'
-                        : 'Standard'}
-                    </td>
-                    <td className="py-2.5 px-3 text-right">
-                      <button
-                        type="button"
-                        disabled={busyAction !== null}
-                        onClick={() => onTriggerOrderDispatch(ord.id)}
-                        className="px-3 py-1 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded hover:bg-[#3A3A35] disabled:opacity-50 whitespace-nowrap"
-                      >
-                        Trigger Wave
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                orders.map((ord) => {
+                  const poolRiders = riders.filter((r) => r.isDemo === ord.isDemo);
+                  const preferredDefault =
+                    poolRiders.find((r) => r.dispatchEligibility?.eligible)?.id ??
+                    poolRiders[0]?.id ??
+                    '';
+                  const chosenRiderId = selectedRiderByOrder[ord.id] ?? preferredDefault;
+                  const chosenRider = poolRiders.find((r) => r.id === chosenRiderId);
+
+                  return (
+                    <tr key={ord.id}>
+                      <td className="py-2.5 px-3 font-mono font-semibold">
+                        <div>
+                          {ord.orderNumber}
+                          <span
+                            className={`ml-1.5 px-1.5 py-0.5 text-[10px] rounded ${
+                              ord.isDemo
+                                ? 'bg-[#B86B49]/20 text-[#8F4C30]'
+                                : 'bg-[#3F6232]/15 text-[#3F6232]'
+                            }`}
+                          >
+                            {ord.isDemo ? 'DEMO' : 'LIVE'}
+                          </span>
+                        </div>
+                        {ord.pendingOffersCount ? (
+                          <p className="text-[11px] font-sans font-medium text-[#3F6232] mt-0.5">
+                            {ord.pendingOffersCount} pending: {(ord.activeOfferRiderNames || []).join(', ')}
+                          </p>
+                        ) : ord.cycleStatus ? (
+                          <p className="text-[11px] font-sans text-[#6E6C65] mt-0.5">
+                            Cycle: {ord.cycleStatus}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {ord.businessName} → {ord.deliveryArea}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono">
+                        {ord.status} · {ord.paymentStatus}
+                        {ord.deliveryStatus ? ` (${ord.deliveryStatus})` : ''}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {ord.requiresPrescriptionValidation
+                          ? ord.prescriptionVerified
+                            ? 'Pharmacist Verified'
+                            : 'Blocked: Awaiting Rx Verification'
+                          : 'Standard'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <select
+                            aria-label={`Select rider for ${ord.orderNumber}`}
+                            value={chosenRiderId}
+                            disabled={busyAction !== null || Boolean(ord.riderId) || poolRiders.length === 0}
+                            onChange={(e) =>
+                              setSelectedRiderByOrder((prev) => ({
+                                ...prev,
+                                [ord.id]: e.target.value,
+                              }))
+                            }
+                            className="px-2 py-1 text-xs bg-white border border-[#22221F]/20 rounded max-w-[190px]"
+                          >
+                            {poolRiders.length === 0 ? (
+                              <option value="">No {ord.isDemo ? 'DEMO' : 'LIVE'} riders</option>
+                            ) : (
+                              poolRiders.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.fullName} ({r.dispatchEligibility?.eligible ? 'ELIGIBLE' : r.availabilityStatus})
+                                </option>
+                              ))
+                            )}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={busyAction !== null || !chosenRiderId || Boolean(ord.riderId)}
+                            onClick={() =>
+                              onManualDispatchToRider(ord.id, chosenRiderId, chosenRider?.fullName)
+                            }
+                            className="px-2.5 py-1 text-xs font-semibold bg-[#B86B49] text-white rounded hover:bg-[#9D5738] disabled:opacity-50 whitespace-nowrap"
+                          >
+                            Dispatch to Rider
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyAction !== null || Boolean(ord.riderId)}
+                            onClick={() => onTriggerOrderDispatch(ord.id)}
+                            className="px-2.5 py-1 text-xs font-semibold bg-[#22221F] text-[#EDE9DF] rounded hover:bg-[#3A3A35] disabled:opacity-50 whitespace-nowrap"
+                          >
+                            Trigger Wave
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

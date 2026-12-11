@@ -772,7 +772,7 @@ export async function dispatchWaitingEscalatedOrdersForRider(
     const { dispatchOrderWave } = await import('./dispatchService');
     for (const row of waitingOrders.rows) {
       try {
-        await dispatchOrderWave(row.order_id);
+        await dispatchOrderWave(row.order_id, { dispatchSource: 'RECOVERY_RETRY' });
         dispatchedOrderIds.push(row.order_id);
       } catch (err) {
         emitStructuredLog('warn', 'rider_waiting_order_dispatch_skipped', {

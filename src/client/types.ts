@@ -1,6 +1,7 @@
 import type {
   DispatchEligibilitySummary,
   DispatchRuntimeConfigSummary,
+  DispatchSource,
   FlowCheckStep,
   RealtimeServerDiagnostics,
   RiderDispatchInspectorSnapshot,
@@ -10,6 +11,8 @@ import type {
 } from '../shared/types';
 
 export type {
+  DispatchRuntimeConfigSummary,
+  DispatchSource,
   FlowCheckStep,
   RiderDispatchInspectorSnapshot,
   TelemetryLevel,
@@ -108,6 +111,8 @@ export interface OpsDispatchOffer {
   riderId: string;
   riderName: string;
   dispatchWave: number;
+  dispatchSource?: DispatchSource;
+  dispatchedByAdminId?: string | null;
   status: string;
   estimatedPickupSeconds: number;
   estimatedPickupDistanceMeters: number;
@@ -207,6 +212,9 @@ export interface OpsOrderRow {
   deliveryId: string | null;
   riderId: string | null;
   deliveryStatus: string | null;
+  cycleStatus?: string | null;
+  pendingOffersCount?: number;
+  activeOfferRiderNames?: string[];
   isDemo?: boolean;
 }
 

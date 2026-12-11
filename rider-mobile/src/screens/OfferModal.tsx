@@ -104,7 +104,9 @@ export function OfferModal({ offer, clockOffsetMs = 0, onDismiss, onAccepted, on
               <Text style={[styles.kicker, offer.isEmergencyRescue && styles.kickerRescue]}>
                 {offer.isEmergencyRescue
                   ? `URGENT RESCUE REASSIGNMENT · WAVE ${offer.dispatchWave}`
-                  : `NEW ${offer.orderCategory} OFFER · WAVE ${offer.dispatchWave}`}
+                  : offer.dispatchSource === 'MANUAL_ADMIN'
+                    ? `MANUAL ADMIN DISPATCH · ${offer.orderCategory}`
+                    : `NEW ${offer.orderCategory} OFFER · WAVE ${offer.dispatchWave}`}
               </Text>
               <Text style={styles.orderTitle}>{offer.orderNumber}</Text>
             </View>

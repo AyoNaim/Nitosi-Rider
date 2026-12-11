@@ -171,11 +171,65 @@ export default function App() {
       await refreshOverview();
       if (msg) setFeedbackBanner(msg);
     } catch (err) {
+      await refreshOverview().catch(() => {});
       setErrorBanner(err instanceof Error ? err.message : 'Operation failed.');
     } finally {
       setBusyAction(null);
     }
   };
+
+  const handleTriggerOrderDispatch = (orderId: string) =>
+    runAction(`trigger-${orderId}`, async () => {
+      const res = await fetch(`/api/admin/dispatch/orders/${orderId}/trigger`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+        credentials: 'include',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Order not eligible for dispatch.'));
+      if (!data.dispatched || (data.offersCreatedCount ?? 0) === 0) {
+        if (data.outcome === 'DUPLICATE_SKIPPED_EXISTING_OFFER' && (data.activePendingOffersCount ?? 0) > 0) {
+          return `${data.activePendingOffersCount} active PENDING offer(s) already waiting on rider(s); no duplicate created.`;
+        }
+        throw new Error(
+          data.failureReason ||
+            `0 offers persisted for order (${data.cycle?.status ?? 'ESCALATED_TO_OPS'}).`,
+        );
+      }
+      const riderNames = Array.isArray(data.offersCreated)
+        ? data.offersCreated.map((o: { riderName: string }) => o.riderName).join(', ')
+        : `${data.offersCreatedCount} rider(s)`;
+      return `Dispatched Wave ${data.cycle?.currentWave ?? 1}: ${data.offersCreatedCount} offer(s) sent to ${riderNames}.`;
+    });
+
+  const handleManualDispatchToRider = (
+    orderId: string,
+    riderId: string,
+    riderName?: string,
+    options?: { replacePendingOffers?: boolean; allowDeclineOverride?: boolean },
+  ) =>
+    runAction(`dispatch-rider-${orderId}-${riderId}`, async () => {
+      const res = await fetch(`/api/admin/dispatch/orders/${orderId}/dispatch-rider`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+        credentials: 'include',
+        body: JSON.stringify({ riderId, ...options }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(extractApiErrorMessage(data, 'Could not dispatch order to rider.'));
+      }
+      if (!data.dispatched || (data.offersCreatedCount ?? 0) === 0) {
+        throw new Error(
+          data.failureReason ||
+            '0 delivery offers were persisted in the database — rider will not see this order.',
+        );
+      }
+      const targetLabel = data.offersCreated?.[0]?.riderName || riderName || 'selected rider';
+      const wsNote =
+        Array.isArray(data.warnings) && data.warnings.length > 0 ? ` (${data.warnings[0]})` : '';
+      return `Dispatched order to ${targetLabel} (${data.offersCreatedCount} offer persisted${wsNote}).`;
+    });
 
   if (loadingAuth) {
     return (
@@ -337,17 +391,28 @@ export default function App() {
           <LiveDispatchMapTab
             overview={overview}
             busyAction={busyAction}
-            onSimulateOrder={(category, deliveryArea) =>
+            onSimulateOrder={(category, deliveryArea, targetPool) =>
               runAction('simulate-order', async () => {
                 const res = await fetch('/api/admin/dispatch/orders/simulate', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
                   credentials: 'include',
-                  body: JSON.stringify({ category, deliveryArea }),
+                  body: JSON.stringify({ category, deliveryArea, targetPool }),
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Could not simulate dispatch order.'));
-                return `Dispatched ${data.orderNumber} (Wave ${data.cycle?.currentWave ?? 1}).`;
+                if (!data.dispatched || (data.offersCreatedCount ?? 0) === 0) {
+                  throw new Error(
+                    data.failureReason ||
+                      `Created ${data.orderNumber}, but 0 offers were sent to any rider (${data.cycle?.status ?? 'ESCALATED_TO_OPS'}).`,
+                  );
+                }
+                const riderNames = Array.isArray(data.offersCreated)
+                  ? data.offersCreated.map((o: { riderName: string }) => o.riderName).join(', ')
+                  : `${data.offersCreatedCount} rider(s)`;
+                const wsNote =
+                  Array.isArray(data.warnings) && data.warnings.length > 0 ? ` · ${data.warnings[0]}` : '';
+                return `Dispatched ${data.orderNumber} (${data.targetPool ?? (data.isDemo ? 'DEMO' : 'LIVE')}) -> ${data.offersCreatedCount} offer(s) sent to ${riderNames}${wsNote}.`;
               })
             }
             onTriggerSosDrill={(incidentType) =>
@@ -411,20 +476,12 @@ export default function App() {
           <DispatchObservabilityTab
             cycles={overview.cycles}
             orders={overview.orders}
+            riders={overview.riders}
             auditEvents={overview.auditEvents}
+            dispatchConfig={overview.dispatchConfig}
             busyAction={busyAction}
-            onTriggerOrderDispatch={(orderId) =>
-              runAction(`trigger-${orderId}`, async () => {
-                const res = await fetch(`/api/admin/dispatch/orders/${orderId}/trigger`, {
-                  method: 'POST',
-                  headers: { 'X-Requested-With': 'fetch' },
-                  credentials: 'include',
-                });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Order not eligible for dispatch.'));
-                return `Dispatch wave triggered for order (${data.cycle?.status ?? 'SEARCHING'}).`;
-              })
-            }
+            onTriggerOrderDispatch={handleTriggerOrderDispatch}
+            onManualDispatchToRider={handleManualDispatchToRider}
           />
         ) : tab === 'INSPECTOR' ? (
           <DevToolsInspectorTab
@@ -432,18 +489,8 @@ export default function App() {
             cycles={overview.cycles}
             orders={overview.orders}
             busyAction={busyAction}
-            onTriggerOrderDispatch={(orderId) =>
-              runAction(`trigger-${orderId}`, async () => {
-                const res = await fetch(`/api/admin/dispatch/orders/${orderId}/trigger`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
-                  credentials: 'include',
-                });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(extractApiErrorMessage(data, 'Order not eligible for dispatch.'));
-                return `Dispatch wave triggered for order (${data.cycle?.status ?? 'SEARCHING'}).`;
-              })
-            }
+            onTriggerOrderDispatch={handleTriggerOrderDispatch}
+            onManualDispatchToRider={handleManualDispatchToRider}
           />
         ) : (
           <ArchitectureApkTab />

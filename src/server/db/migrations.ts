@@ -1557,6 +1557,59 @@ export const MIGRATIONS: PostgresMigration[] = [
     sql: REALTIME_RLS_AND_DIAGNOSTICS_SQL,
     transactional: true,
   },
+  {
+    id: '008_dispatch_source_and_audit',
+    sql: `
+ALTER TABLE delivery_offers
+  ADD COLUMN IF NOT EXISTS dispatch_source TEXT NOT NULL DEFAULT 'AUTO_WAVE';
+
+ALTER TABLE delivery_offers
+  ADD COLUMN IF NOT EXISTS dispatched_by_admin_id TEXT;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'chk_delivery_offers_dispatch_source'
+  ) THEN
+    ALTER TABLE delivery_offers
+      ADD CONSTRAINT chk_delivery_offers_dispatch_source
+      CHECK (dispatch_source IN ('AUTO_WAVE', 'MANUAL_ADMIN', 'EMERGENCY_RESCUE', 'RECOVERY_RETRY'));
+  END IF;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'fk_delivery_offers_dispatched_by_admin'
+  ) THEN
+    ALTER TABLE delivery_offers
+      ADD CONSTRAINT fk_delivery_offers_dispatched_by_admin
+      FOREIGN KEY (dispatched_by_admin_id) REFERENCES users(id) ON DELETE SET NULL;
+  END IF;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
+WITH ranked_pending AS (
+  SELECT id,
+         ROW_NUMBER() OVER (PARTITION BY order_id, rider_id ORDER BY created_at DESC, id DESC) AS rn
+  FROM delivery_offers
+  WHERE status = 'PENDING'
+)
+UPDATE delivery_offers
+SET status = 'CANCELLED',
+    responded_at = COALESCE(responded_at, NOW())
+WHERE id IN (SELECT id FROM ranked_pending WHERE rn > 1);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_offers_one_pending_per_order_rider
+  ON delivery_offers (order_id, rider_id)
+  WHERE status = 'PENDING';
+
+CREATE INDEX IF NOT EXISTS idx_delivery_offers_dispatch_source
+  ON delivery_offers (dispatch_source, status, created_at DESC);
+`,
+    transactional: true,
+  },
 ];
 
 let postGisSupportChecked = false;
@@ -1829,7 +1882,7 @@ const REQUIRED_SCHEMA_COLUMNS: Record<string, string[]> = {
   rider_location_history: ['id', 'rider_id', 'received_at'],
   delivery_requests: ['id', 'order_id', 'rider_id', 'status', 'created_at'],
   dispatch_cycles: ['id', 'order_id', 'status', 'is_demo'],
-  delivery_offers: ['id', 'order_id', 'rider_id', 'status', 'created_at', 'expires_at'],
+  delivery_offers: ['id', 'order_id', 'rider_id', 'status', 'dispatch_source', 'dispatched_by_admin_id', 'created_at', 'expires_at'],
   dispatch_audit_events: ['id', 'order_id', 'event_type', 'created_at'],
   emergency_incidents: ['id', 'rider_id', 'status', 'is_demo', 'created_at'],
   audit_logs: ['id', 'event_id', 'request_id', 'outcome', 'created_at'],
