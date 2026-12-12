@@ -55,48 +55,57 @@ export function EmergencySosModal({
     setSending(true);
     notify.dismissByKey('sos-error');
     try {
-      const current = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced,
-      }).catch(() => null);
+      const res = await notify.promise(
+        async () => {
+          const current = await Location.getCurrentPositionAsync({
+            accuracy: Location.Accuracy.Balanced,
+          }).catch(() => null);
 
-      const lat = current?.coords.latitude ?? OSOGBO_DEFAULT_CENTER[1];
-      const lng = current?.coords.longitude ?? OSOGBO_DEFAULT_CENTER[0];
+          const lat = current?.coords.latitude ?? OSOGBO_DEFAULT_CENTER[1];
+          const lng = current?.coords.longitude ?? OSOGBO_DEFAULT_CENTER[0];
 
-      const res = await riderApi.triggerEmergencySos({
-        incidentType,
-        severity: incidentType === 'VEHICLE_BREAKDOWN' ? 'HIGH' : 'CRITICAL',
-        latitude: lat,
-        longitude: lng,
-        description:
-          description.trim() ||
-          `Rider pressed SOS beacon (${incidentType}) — requesting Nítòsí Osogbo dispatch assistance.`,
-        deliveryId: deliveryId ?? null,
-      });
+          const result = await riderApi.triggerEmergencySos({
+            incidentType,
+            severity: incidentType === 'VEHICLE_BREAKDOWN' ? 'HIGH' : 'CRITICAL',
+            latitude: lat,
+            longitude: lng,
+            description:
+              description.trim() ||
+              `Rider pressed SOS beacon (${incidentType}) — requesting Nítòsí Osogbo dispatch assistance.`,
+            deliveryId: deliveryId ?? null,
+          });
+          await onTriggered();
+          return result;
+        },
+        {
+          loading: 'Sending SOS alert…',
+          success: { message: 'SOS alert delivered to Nítòsí Operations.', haptic: true },
+          error: (err) => ({
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Unable to send SOS alert. Retry or call Operations.',
+            action: {
+              label: 'Retry',
+              onPress: () => {
+                sendSosNow().catch(() => {});
+              },
+            },
+          }),
+        },
+        {
+          dedupeKey: 'sos-sent',
+          fallbackErrorMessage: 'Unable to send SOS alert. Retry or call Operations.',
+        },
+      );
 
       setConfirmation(
         res.rescueDispatchTriggered
           ? 'SOS alert delivered to Nítòsí Operations. Your account is safely offline and nearby backup riders are being notified to rescue the delivery.'
           : 'SOS alert delivered to Nítòsí Operations. Your shift is paused safely offline and ops personnel have been alerted.',
       );
-      notify.warning('SOS alert delivered to Nítòsí Operations.', {
-        dedupeKey: 'sos-sent',
-        haptic: true,
-      });
-      await onTriggered();
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Unable to send SOS alert. Retry or call Operations.';
-      notify.error(msg, {
-        title: 'SOS alert failed',
-        dedupeKey: 'sos-error',
-        haptic: true,
-        action: {
-          label: 'Retry',
-          onPress: () => {
-            sendSosNow().catch(() => {});
-          },
-        },
-      });
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setSending(false);
     }
@@ -118,8 +127,18 @@ export function EmergencySosModal({
     }
   };
 
+  if (!visible) return null;
+
   return (
-    <Modal visible={visible} animationType="slide" transparent statusBarTranslucent>
+    <Modal
+      visible={visible}
+      animationType="slide"
+      transparent
+      statusBarTranslucent
+      onRequestClose={() => {
+        if (!sending) onClose();
+      }}
+    >
       <View style={styles.backdrop}>
         <NotificationViewport modalId="emergency-sos-modal" active={visible} />
         <View style={[styles.card, NITOSI_SHADOWS.floating]}>
@@ -209,8 +228,10 @@ const styles = StyleSheet.create({
   card: {
     backgroundColor: NITOSI_COLORS.boneElevated,
     borderRadius: NITOSI_RADII.lg,
-    borderWidth: 1.5,
-    borderColor: NITOSI_COLORS.red,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderTopWidth: 3,
+    borderTopColor: NITOSI_COLORS.red,
     padding: 20,
   },
   header: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 8 },

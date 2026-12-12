@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Modal,
@@ -14,13 +14,17 @@ import {
   Camera,
   Check,
   ChevronDown,
+  HelpCircle,
+  LogOut,
   MapPin,
   RefreshCw,
+  ShieldCheck,
   Terminal,
   X,
 } from 'lucide-react-native';
 import {
   NITOSI_COLORS,
+  NITOSI_FONTS,
   NITOSI_RADII,
   NITOSI_SHADOWS,
   NITOSI_SPACING,
@@ -30,6 +34,7 @@ import {
 import { SHOW_DEVELOPER_TOOLS } from '../config/env';
 import { ApiRequestError, riderApi } from '../lib/api';
 import {
+  hasProfileFormChanges,
   hasVehicleDetailsChanged,
   OSOGBO_SERVICE_AREA_META,
   riderToProfileFormValues,
@@ -39,9 +44,18 @@ import {
   type RiderProfileFormValues,
 } from '../lib/profileValidation';
 import { getMobileRuntimeSnapshot } from '../lib/diagnostics';
+import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBack';
 import { useNotify } from '../notifications';
 import { FormField } from '../components/FormField';
-import { ActionButton, HairlineSurface, ScreenHeader, SectionHeader } from '../components/ui';
+import {
+  ActionButton,
+  ConfirmDialogModal,
+  HairlineDivider,
+  HairlineSurface,
+  ListRow,
+  ScreenHeader,
+  SectionHeader,
+} from '../components/ui';
 import type { RiderProfile } from '../types';
 
 interface ProfileSettingsScreenProps {
@@ -54,40 +68,15 @@ interface ProfileSettingsScreenProps {
   onLogout: () => Promise<void>;
 }
 
-const VERIFICATION_META: Record<
+const VERIFICATION_STATUS_META: Record<
   RiderProfile['verificationStatus'],
-  { label: string; bg: string; ink: string; dot: string }
+  { label: string; color: string }
 > = {
-  APPROVED: {
-    label: 'Approved',
-    bg: NITOSI_COLORS.sageBg,
-    ink: NITOSI_COLORS.sageDark,
-    dot: NITOSI_COLORS.sageDark,
-  },
-  PENDING_REVIEW: {
-    label: 'Pending Review',
-    bg: NITOSI_COLORS.amberBg,
-    ink: NITOSI_COLORS.amberDark,
-    dot: NITOSI_COLORS.amber,
-  },
-  NOT_SUBMITTED: {
-    label: 'Incomplete',
-    bg: NITOSI_COLORS.boneElevated,
-    ink: NITOSI_COLORS.charcoal,
-    dot: NITOSI_COLORS.muted,
-  },
-  REJECTED: {
-    label: 'Rejected',
-    bg: NITOSI_COLORS.redBg,
-    ink: NITOSI_COLORS.red,
-    dot: NITOSI_COLORS.red,
-  },
-  SUSPENDED: {
-    label: 'Suspended',
-    bg: NITOSI_COLORS.redBg,
-    ink: NITOSI_COLORS.red,
-    dot: NITOSI_COLORS.red,
-  },
+  APPROVED: { label: 'Approved courier', color: NITOSI_COLORS.sageDark },
+  PENDING_REVIEW: { label: 'Pending review', color: NITOSI_COLORS.amberDark },
+  NOT_SUBMITTED: { label: 'Verification incomplete', color: NITOSI_COLORS.muted },
+  REJECTED: { label: 'Photo rejected', color: NITOSI_COLORS.red },
+  SUSPENDED: { label: 'Account suspended', color: NITOSI_COLORS.red },
 };
 
 function getInitials(name: string): string {
@@ -117,6 +106,8 @@ export function ProfileSettingsScreen({
   const [saving, setSaving] = useState(false);
   const [checkingOta, setCheckingOta] = useState(false);
   const [areaPickerOpen, setAreaPickerOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
 
   // Sync local form state whenever authoritative rider profile updates from server
   useEffect(() => {
@@ -134,6 +125,42 @@ export function ProfileSettingsScreen({
     rider.emergencyContactPhone,
   ]);
 
+  const isDirty = useMemo(() => hasProfileFormChanges(form, rider), [form, rider]);
+
+  const handleBackAttempt = useCallback(() => {
+    if (saving) return true;
+    if (isDirty) {
+      setConfirmDiscardOpen(true);
+      return true;
+    }
+    onBack();
+    return true;
+  }, [isDirty, onBack, saving]);
+
+  useHardwareBackHandler(
+    () => {
+      if (areaPickerOpen) {
+        setAreaPickerOpen(false);
+        return true;
+      }
+      return false;
+    },
+    { enabled: areaPickerOpen, priority: BACK_PRIORITY.MODAL },
+  );
+
+  useHardwareBackHandler(
+    () => {
+      if (confirmDiscardOpen) {
+        setConfirmDiscardOpen(false);
+        return true;
+      }
+      return false;
+    },
+    { enabled: confirmDiscardOpen, priority: BACK_PRIORITY.DIALOG },
+  );
+
+  useHardwareBackHandler(handleBackAttempt, { priority: BACK_PRIORITY.SCREEN });
+
   const updateField = (key: RiderProfileFieldName, value: string) => {
     setForm((prev) => ({ ...prev, [key]: value }));
     setFieldErrors((prev) => {
@@ -145,11 +172,11 @@ export function ProfileSettingsScreen({
   };
 
   const vehicleChanged = hasVehicleDetailsChanged(form, rider);
-  const verificationBadge = VERIFICATION_META[rider.verificationStatus];
+  const verificationMeta = VERIFICATION_STATUS_META[rider.verificationStatus];
 
   const handleSave = async () => {
     if (saving) return;
-    notify.dismissByKey('profile-save-error');
+    notify.dismissByKey('profile-save');
     notify.dismissByKey('profile-validation');
 
     const validation = validateRiderProfileForm(form, rider);
@@ -165,7 +192,6 @@ export function ProfileSettingsScreen({
 
     setFieldErrors({});
 
-    // Even if no fields changed, sending verified required fields confirms cleanly without touching optional blanks
     const payload =
       Object.keys(validation.patch).length > 0
         ? validation.patch
@@ -177,38 +203,46 @@ export function ProfileSettingsScreen({
 
     setSaving(true);
     try {
-      await riderApi.updateProfile(payload);
-      await onUpdated();
-      notify.success(
-        vehicleChanged && rider.verificationStatus === 'APPROVED'
-          ? 'Vehicle details updated — verification moved to Pending Review.'
-          : 'Profile updated successfully.',
-        {
-          dedupeKey: 'profile-save',
-          haptic: true,
+      await notify.promise(
+        async () => {
+          await riderApi.updateProfile(payload);
+          await onUpdated();
         },
-      );
-    } catch (err) {
-      if (err instanceof ApiRequestError && err.fieldErrors) {
-        const mapped: RiderProfileFieldErrors = {};
-        for (const [path, message] of Object.entries(err.fieldErrors)) {
-          mapped[path as RiderProfileFieldName] = message;
-        }
-        setFieldErrors(mapped);
-      }
-
-      const msg = err instanceof Error ? err.message : 'Unable to save rider profile.';
-      notify.error(msg, {
-        title: 'Unable to update profile',
-        dedupeKey: 'profile-save-error',
-        haptic: true,
-        action: {
-          label: 'Retry',
-          onPress: () => {
-            handleSave().catch(() => {});
+        {
+          loading: 'Updating your profile…',
+          success: () => ({
+            message:
+              vehicleChanged && rider.verificationStatus === 'APPROVED'
+                ? 'Vehicle details updated — verification moved to Pending Review.'
+                : 'Profile updated successfully.',
+            haptic: true,
+          }),
+          error: (err) => {
+            if (err instanceof ApiRequestError && err.fieldErrors) {
+              const mapped: RiderProfileFieldErrors = {};
+              for (const [path, message] of Object.entries(err.fieldErrors)) {
+                mapped[path as RiderProfileFieldName] = message;
+              }
+              setFieldErrors(mapped);
+            }
+            return {
+              message: err instanceof Error ? err.message : 'Unable to save rider profile.',
+              action: {
+                label: 'Retry',
+                onPress: () => {
+                  handleSave().catch(() => {});
+                },
+              },
+            };
           },
         },
-      });
+        {
+          dedupeKey: 'profile-save',
+          fallbackErrorMessage: 'Unable to update your profile.',
+        },
+      );
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setSaving(false);
     }
@@ -227,11 +261,13 @@ export function ProfileSettingsScreen({
       >
         <ScreenHeader
           backLabel="Back to Dispatch Map"
-          onBack={onBack}
+          onBack={() => {
+            handleBackAttempt();
+          }}
           title="Rider Profile & Vehicle"
         />
 
-        {/* Rider Identity Summary */}
+        {/* Rider Identity Summary — Clean editorial hierarchy, zero status pill badges */}
         <HairlineSurface style={styles.identityCard}>
           <View style={styles.identityRow}>
             <View style={styles.avatarCircle}>
@@ -244,15 +280,14 @@ export function ProfileSettingsScreen({
               <Text style={NITOSI_TYPOGRAPHY.helper} numberOfLines={1}>
                 {rider.email}
               </Text>
-              <View style={styles.identityMetaRow}>
-                <View style={[styles.statusBadge, { backgroundColor: verificationBadge.bg }]}>
-                  <View style={[styles.statusDot, { backgroundColor: verificationBadge.dot }]} />
-                  <Text style={[styles.statusBadgeText, { color: verificationBadge.ink }]}>
-                    {verificationBadge.label}
-                  </Text>
-                </View>
+              <View style={styles.identityMetaLine}>
+                <ShieldCheck size={14} color={verificationMeta.color} strokeWidth={2} />
+                <Text style={[styles.statusMetaText, { color: verificationMeta.color }]}>
+                  {verificationMeta.label}
+                </Text>
+                <Text style={styles.metaSeparator}>·</Text>
                 <Text style={styles.tripsCaption}>
-                  {rider.completedDeliveriesCount} completed trip
+                  {rider.completedDeliveriesCount} trip
                   {rider.completedDeliveriesCount === 1 ? '' : 's'}
                 </Text>
               </View>
@@ -260,7 +295,7 @@ export function ProfileSettingsScreen({
           </View>
         </HairlineSurface>
 
-        {/* Section 1: Identity, Contact & Operating Area */}
+        {/* Section 1: Contact & Operating Area */}
         <View style={styles.sectionBlock}>
           <SectionHeader
             title="Contact & Service Zone"
@@ -287,7 +322,7 @@ export function ProfileSettingsScreen({
               helperText="10–15 digit Nigerian mobile number"
             />
 
-            {/* Osogbo Operating Area Selector Field */}
+            {/* Osogbo Operating Area Selector Field — Clean monochrome MapPin, zero icon square */}
             <View style={styles.selectorWrapper}>
               <Text style={styles.fieldLabel}>Operating Area in Osogbo</Text>
               <TouchableOpacity
@@ -301,9 +336,7 @@ export function ProfileSettingsScreen({
                 accessibilityLabel={`Operating Area in Osogbo: ${form.operatingArea}. Tap to change.`}
               >
                 <View style={styles.selectorLeft}>
-                  <View style={styles.selectorIconBox}>
-                    <MapPin size={17} color={NITOSI_COLORS.terracottaDark} strokeWidth={2.2} />
-                  </View>
+                  <MapPin size={17} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />
                   <View style={styles.selectorTextCol}>
                     <Text style={styles.selectorValue}>{form.operatingArea}</Text>
                     <Text style={styles.selectorSubtitle} numberOfLines={1}>
@@ -311,7 +344,7 @@ export function ProfileSettingsScreen({
                     </Text>
                   </View>
                 </View>
-                <ChevronDown size={18} color={NITOSI_COLORS.charcoal} strokeWidth={2.2} />
+                <ChevronDown size={18} color={NITOSI_COLORS.charcoal} strokeWidth={1.9} />
               </TouchableOpacity>
               {fieldErrors.operatingArea ? (
                 <Text style={styles.fieldErrorText}>{fieldErrors.operatingArea}</Text>
@@ -334,7 +367,7 @@ export function ProfileSettingsScreen({
         <View style={styles.sectionBlock}>
           <SectionHeader
             title="Motorcycle & Plate"
-            description="Verify bike details match your uploaded ownership photograph."
+            description="Keep bike details aligned with your verified ownership photograph."
           />
 
           <HairlineSurface>
@@ -358,23 +391,22 @@ export function ProfileSettingsScreen({
 
             {vehicleChanged && rider.verificationStatus === 'APPROVED' ? (
               <View style={styles.warnBox}>
-                <AlertCircle size={16} color={NITOSI_COLORS.amberDark} strokeWidth={2.2} />
+                <AlertCircle size={16} color={NITOSI_COLORS.amberDark} strokeWidth={2} />
                 <Text style={styles.warnText}>
                   Updating your motorcycle model or plate number returns your account to Pending Review until operations approves the change.
                 </Text>
               </View>
             ) : null}
 
-            <ActionButton
-              label="Replace Motorcycle Photo"
+            <HairlineDivider />
+
+            <ListRow
+              icon={<Camera size={17} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />}
+              title="Replace Motorcycle Photo"
+              subtitle="Uploading a new vehicle photo triggers verification review"
+              showChevron
               onPress={onUpdatePhoto}
-              variant="secondary"
-              size="sm"
-              leftIcon={<Camera size={16} color={NITOSI_COLORS.obsidian} strokeWidth={2.1} />}
             />
-            <Text style={styles.photoHint}>
-              Uploading a new ownership photo triggers reapproval.
-            </Text>
           </HairlineSurface>
         </View>
 
@@ -409,63 +441,77 @@ export function ProfileSettingsScreen({
         {/* Primary Save Action */}
         <View style={styles.saveBar}>
           <ActionButton
-            label="Save Profile Changes"
-            onPress={handleSave}
+            label={isDirty ? 'Save Profile Changes' : 'Save Changes'}
+            onPress={() => {
+              handleSave().catch(() => {});
+            }}
             variant="primary"
             loading={saving}
             disabled={saving}
           />
         </View>
 
-        {/* Developer Utilities (Strictly Hidden Unless EXPO_PUBLIC_SHOW_DEV_TOOLS === 'true') */}
-        {SHOW_DEVELOPER_TOOLS ? (
-          <View style={styles.sectionBlock}>
-            <SectionHeader
-              title="Developer Utilities"
-              description="Internal build diagnostics and OTA tools."
+        {/* Section 4: Account & Support */}
+        <View style={styles.sectionBlock}>
+          <SectionHeader title="Account & Support" />
+          <HairlineSurface style={styles.groupedSurface}>
+            <ListRow
+              icon={<HelpCircle size={17} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />}
+              title="Dispatch Support & Verification Info"
+              subtitle="Operating zone changes take effect immediately; bike changes require admin check"
+              showChevron
+              showDivider
+              onPress={() => setSupportOpen((prev) => !prev)}
             />
 
-            <HairlineSurface style={styles.devCard}>
-              {onCheckOtaUpdate ? (
-                <ActionButton
-                  label={
-                    checkingOta
-                      ? 'Checking for App Updates…'
-                      : `Check App Updates (${runtime.updateChannel ?? 'local'} · ${runtime.isEmbeddedLaunch === false ? 'OTA' : 'APK'})`
-                  }
-                  onPress={() => {
-                    setCheckingOta(true);
-                    onCheckOtaUpdate()
-                      .catch(() => {})
-                      .finally(() => setCheckingOta(false));
-                  }}
-                  variant="secondary"
-                  size="sm"
-                  loading={checkingOta}
-                  leftIcon={<RefreshCw size={15} color={NITOSI_COLORS.obsidian} />}
+            {supportOpen ? (
+              <View style={styles.supportExpand}>
+                <Text style={styles.supportExpandText}>
+                  For urgent payout questions, dispatch holds, or vehicle document re-checks in Osogbo, coordinate with your Nítòsí station lead using your registered rider email ({rider.email}).
+                </Text>
+                <HairlineDivider />
+              </View>
+            ) : null}
+
+            {SHOW_DEVELOPER_TOOLS ? (
+              <>
+                {onCheckOtaUpdate ? (
+                  <ListRow
+                    icon={<RefreshCw size={17} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />}
+                    title={checkingOta ? 'Checking for App Updates…' : 'Check for OTA Updates'}
+                    subtitle={`${runtime.updateChannel ?? 'local'} · ${runtime.isEmbeddedLaunch === false ? 'OTA' : 'APK'}`}
+                    showChevron
+                    showDivider
+                    disabled={checkingOta}
+                    onPress={() => {
+                      setCheckingOta(true);
+                      onCheckOtaUpdate()
+                        .catch(() => {})
+                        .finally(() => setCheckingOta(false));
+                    }}
+                  />
+                ) : null}
+                <ListRow
+                  icon={<Terminal size={17} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />}
+                  title="Open Rider DevTools"
+                  subtitle="Internal dispatch logs and GPS telemetry"
+                  showChevron
+                  showDivider
+                  onPress={onOpenDevTools}
                 />
-              ) : null}
+              </>
+            ) : null}
 
-              <ActionButton
-                label="Open Rider DevTools"
-                onPress={onOpenDevTools}
-                variant="secondary"
-                size="sm"
-                leftIcon={<Terminal size={15} color={NITOSI_COLORS.obsidian} />}
-              />
-            </HairlineSurface>
-          </View>
-        ) : null}
-
-        {/* Account Exit */}
-        <View style={styles.logoutSection}>
-          <ActionButton
-            label="Sign Out of Nítòsí Rider"
-            onPress={() => {
-              onLogout().catch(() => {});
-            }}
-            variant="danger"
-          />
+            <ListRow
+              icon={<LogOut size={17} color={NITOSI_COLORS.red} strokeWidth={1.9} />}
+              title="Sign Out of Nítòsí Rider"
+              subtitle="Pauses your shift and stops background GPS updates"
+              tone="destructive"
+              onPress={() => {
+                onLogout().catch(() => {});
+              }}
+            />
+          </HairlineSurface>
         </View>
       </ScrollView>
 
@@ -497,7 +543,7 @@ export function ProfileSettingsScreen({
                 accessibilityRole="button"
                 accessibilityLabel="Close area selector"
               >
-                <X size={20} color={NITOSI_COLORS.obsidian} />
+                <X size={19} color={NITOSI_COLORS.obsidian} strokeWidth={2} />
               </TouchableOpacity>
             </View>
 
@@ -536,9 +582,7 @@ export function ProfileSettingsScreen({
                       </Text>
                     </View>
                     {selected ? (
-                      <View style={styles.selectedCheck}>
-                        <Check size={15} color={NITOSI_COLORS.white} strokeWidth={2.5} />
-                      </View>
+                      <Check size={17} color={NITOSI_COLORS.terracottaDark} strokeWidth={2.4} />
                     ) : null}
                   </TouchableOpacity>
                 );
@@ -547,9 +591,26 @@ export function ProfileSettingsScreen({
           </View>
         </View>
       </Modal>
+
+      {/* Unsaved Profile Changes Confirmation */}
+      <ConfirmDialogModal
+        visible={confirmDiscardOpen}
+        title="Discard unsaved changes?"
+        message="You have edited your rider profile without saving. Leaving now will discard those edits."
+        confirmLabel="Discard & Leave"
+        cancelLabel="Keep Editing"
+        confirmVariant="dangerSolid"
+        onCancel={() => setConfirmDiscardOpen(false)}
+        onConfirm={() => {
+          setConfirmDiscardOpen(false);
+          onBack();
+        }}
+      />
     </KeyboardAvoidingView>
   );
 }
+
+const ANDROID_TEXT_BASE = Platform.OS === 'android' ? { includeFontPadding: false } : {};
 
 const styles = StyleSheet.create({
   root: {
@@ -569,16 +630,18 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   avatarCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
     backgroundColor: NITOSI_COLORS.obsidian,
     alignItems: 'center',
     justifyContent: 'center',
   },
   avatarInitials: {
-    fontSize: 16,
-    fontWeight: '800',
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
+    fontSize: 15,
+    fontWeight: '700',
     color: NITOSI_COLORS.boneElevated,
     letterSpacing: 0.4,
   },
@@ -586,32 +649,28 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
-  identityMetaRow: {
+  identityMetaLine: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    marginTop: 6,
-  },
-  statusBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: NITOSI_RADII.sm,
+    marginTop: 5,
   },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+  statusMetaText: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
+    fontSize: 12.5,
+    fontWeight: '600',
   },
-  statusBadgeText: {
-    fontSize: 11.5,
-    fontWeight: '700',
+  metaSeparator: {
+    fontSize: 12.5,
+    color: NITOSI_COLORS.muted,
   },
   tripsCaption: {
-    fontSize: 12,
-    fontWeight: '600',
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
+    fontSize: 12.5,
+    fontWeight: '500',
     fontVariant: ['tabular-nums'],
     color: NITOSI_COLORS.muted,
   },
@@ -619,16 +678,28 @@ const styles = StyleSheet.create({
   sectionBlock: {
     marginBottom: NITOSI_SPACING.xl,
   },
+  groupedSurface: {
+    paddingVertical: 6,
+    paddingHorizontal: NITOSI_SPACING.lg,
+  },
+  supportExpand: {
+    paddingBottom: 12,
+    gap: 12,
+  },
+  supportExpandText: {
+    ...NITOSI_TYPOGRAPHY.helper,
+    color: NITOSI_COLORS.charcoal,
+  },
 
   selectorWrapper: {
-    marginBottom: 15,
+    marginBottom: 14,
   },
   fieldLabel: {
     ...NITOSI_TYPOGRAPHY.label,
     marginBottom: 6,
   },
   selectorField: {
-    minHeight: 56,
+    minHeight: 54,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -636,8 +707,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: NITOSI_COLORS.borderStrong,
     borderRadius: NITOSI_RADII.md,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
     gap: 10,
   },
   selectorFieldError: {
@@ -650,14 +721,6 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     gap: 10,
-  },
-  selectorIconBox: {
-    width: 34,
-    height: 34,
-    borderRadius: 9,
-    backgroundColor: NITOSI_COLORS.terracottaSoft,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   selectorTextCol: {
     flex: 1,
@@ -673,7 +736,9 @@ const styles = StyleSheet.create({
     marginTop: 1,
   },
   fieldErrorText: {
+    ...ANDROID_TEXT_BASE,
     marginTop: 5,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 12,
     fontWeight: '600',
     color: NITOSI_COLORS.red,
@@ -685,32 +750,23 @@ const styles = StyleSheet.create({
     gap: 9,
     backgroundColor: NITOSI_COLORS.amberBg,
     borderWidth: 1,
-    borderColor: 'rgba(196, 138, 45, 0.3)',
+    borderColor: 'rgba(135, 87, 12, 0.25)',
     borderRadius: NITOSI_RADII.md,
     padding: 12,
     marginBottom: 14,
   },
   warnText: {
+    ...ANDROID_TEXT_BASE,
     flex: 1,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 12.5,
     lineHeight: 17,
     fontWeight: '600',
     color: NITOSI_COLORS.obsidian,
   },
-  photoHint: {
-    ...NITOSI_TYPOGRAPHY.helper,
-    marginTop: 7,
-    textAlign: 'center',
-  },
 
   saveBar: {
     marginBottom: NITOSI_SPACING.xl,
-  },
-  devCard: {
-    gap: 10,
-  },
-  logoutSection: {
-    paddingTop: 4,
   },
 
   modalBackdrop: {
@@ -732,7 +788,7 @@ const styles = StyleSheet.create({
   },
   sheetHandle: {
     alignSelf: 'center',
-    width: 38,
+    width: 36,
     height: 4,
     borderRadius: 2,
     backgroundColor: NITOSI_COLORS.borderStrong,
@@ -756,19 +812,19 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   areaOptionRow: {
-    minHeight: 58,
+    minHeight: 56,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingVertical: 11,
     backgroundColor: NITOSI_COLORS.white,
     borderBottomWidth: 1,
     borderBottomColor: NITOSI_COLORS.border,
   },
   areaOptionRowSelected: {
-    backgroundColor: NITOSI_COLORS.terracottaSoft,
+    backgroundColor: NITOSI_COLORS.boneElevated,
   },
   areaOptionRowLast: {
     borderBottomWidth: 0,
@@ -786,13 +842,5 @@ const styles = StyleSheet.create({
   areaOptionDesc: {
     ...NITOSI_TYPOGRAPHY.helper,
     marginTop: 2,
-  },
-  selectedCheck: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: NITOSI_COLORS.obsidian,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });

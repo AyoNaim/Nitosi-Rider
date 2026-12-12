@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -22,6 +23,7 @@ import {
 import {
   MAPLIBRE_STYLE_URL,
   NITOSI_COLORS,
+  NITOSI_FONTS,
   NITOSI_RADII,
   NITOSI_SHADOWS,
   NITOSI_SPACING,
@@ -32,7 +34,7 @@ import { SHOW_DEVELOPER_TOOLS } from '../config/env';
 import { riderApi } from '../lib/api';
 import { logMobileDiagnostic, recordMobileGpsTelemetry } from '../lib/diagnostics';
 import { useNotify } from '../notifications';
-import { ActionButton } from '../components/ui';
+import { ActionButton, HairlineDivider } from '../components/ui';
 import type { DeliveryOffer, RiderProfile } from '../types';
 
 MapLibreGL.setAccessToken(null);
@@ -96,7 +98,12 @@ export function HomeMapScreen({
 
   useEffect(() => {
     if (syncedGpsCoords) {
-      setCoords([syncedGpsCoords.longitude, syncedGpsCoords.latitude]);
+      setCoords((prev) =>
+        Math.abs(prev[0] - syncedGpsCoords.longitude) < 1e-6 &&
+        Math.abs(prev[1] - syncedGpsCoords.latitude) < 1e-6
+          ? prev
+          : [syncedGpsCoords.longitude, syncedGpsCoords.latitude],
+      );
       setRealGpsFix(syncedGpsCoords);
     }
   }, [syncedGpsCoords?.latitude, syncedGpsCoords?.longitude, syncedGpsCoords?.accuracy]);
@@ -120,6 +127,7 @@ export function HomeMapScreen({
   }, []);
 
   const handleToggleAvailability = async () => {
+    if (toggling) return;
     notify.dismissByKey('availability-error');
     if (hasActiveDelivery) {
       notify.warning('Complete your active delivery before going offline.', {
@@ -131,9 +139,29 @@ export function HomeMapScreen({
     setToggling(true);
     try {
       if (isOnline) {
-        await riderApi.goOffline();
-        await onRefresh();
-        notify.info('You are now offline.', { dedupeKey: 'availability' });
+        await notify.promise(
+          async () => {
+            await riderApi.goOffline();
+            await onRefresh();
+          },
+          {
+            loading: 'Pausing shift…',
+            success: 'You are now offline.',
+            error: (err) => ({
+              message: err instanceof Error ? err.message : 'Unable to change availability status.',
+              action: {
+                label: 'Retry',
+                onPress: () => {
+                  handleToggleAvailability().catch(() => {});
+                },
+              },
+            }),
+          },
+          {
+            dedupeKey: 'availability',
+            fallbackErrorMessage: 'Unable to go offline right now.',
+          },
+        );
       } else {
         const fg = await Location.getForegroundPermissionsAsync();
         const bg = await Location.getBackgroundPermissionsAsync();
@@ -143,109 +171,153 @@ export function HomeMapScreen({
           });
           return;
         }
-        let current = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        }).catch(() => null);
 
-        if (
-          !current ||
-          (current.coords.latitude === 0 && current.coords.longitude === 0) ||
-          (current.coords.accuracy ?? 999) > 150 ||
-          (typeof current.timestamp === 'number' && Date.now() - current.timestamp > 45_000)
-        ) {
-          const highFix = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.High,
-          }).catch(() => null);
-          if (highFix && !(highFix.coords.latitude === 0 && highFix.coords.longitude === 0)) {
-            current = highFix;
-          }
-        }
+        await notify.promise(
+          async () => {
+            let current = await Location.getCurrentPositionAsync({
+              accuracy: Location.Accuracy.Balanced,
+            }).catch(() => null);
 
-        if (!current) {
-          current = await Location.getLastKnownPositionAsync().catch(() => null);
-        }
-
-        let lat = current?.coords.latitude;
-        let lng = current?.coords.longitude;
-        let acc = current?.coords.accuracy ?? 18;
-        if (lat !== undefined && lng !== undefined && !(lat === 0 && lng === 0)) {
-          setCoords([lng, lat]);
-          setRealGpsFix({ latitude: lat, longitude: lng, accuracy: acc });
-        } else if (realGpsFix) {
-          lat = realGpsFix.latitude;
-          lng = realGpsFix.longitude;
-          acc = realGpsFix.accuracy;
-        } else {
-          lat = undefined;
-          lng = undefined;
-        }
-
-        // Never fall back to hardcoded OSOGBO_DEFAULT_CENTER coordinates when genuine GPS is absent
-        if (lat !== undefined && lng !== undefined) {
-          recordMobileGpsTelemetry({
-            fix: {
-              latitude: lat,
-              longitude: lng,
-              accuracy: acc,
-              recordedAt: new Date().toISOString(),
-              source: 'go_online',
-            },
-          });
-        }
-        await riderApi.goOnline(
-          lat !== undefined && lng !== undefined
-            ? {
-                locationPermissionGranted: true,
-                latitude: lat,
-                longitude: lng,
-                accuracyMeters: acc,
+            if (
+              !current ||
+              (current.coords.latitude === 0 && current.coords.longitude === 0) ||
+              (current.coords.accuracy ?? 999) > 150 ||
+              (typeof current.timestamp === 'number' && Date.now() - current.timestamp > 45_000)
+            ) {
+              const highFix = await Location.getCurrentPositionAsync({
+                accuracy: Location.Accuracy.High,
+              }).catch(() => null);
+              if (highFix && !(highFix.coords.latitude === 0 && highFix.coords.longitude === 0)) {
+                current = highFix;
               }
-            : {
-                locationPermissionGranted: true,
+            }
+
+            if (!current) {
+              current = await Location.getLastKnownPositionAsync().catch(() => null);
+            }
+
+            let lat = current?.coords.latitude;
+            let lng = current?.coords.longitude;
+            let acc = current?.coords.accuracy ?? 18;
+            if (lat !== undefined && lng !== undefined && !(lat === 0 && lng === 0)) {
+              setCoords([lng, lat]);
+              setRealGpsFix({ latitude: lat, longitude: lng, accuracy: acc });
+            } else if (realGpsFix) {
+              lat = realGpsFix.latitude;
+              lng = realGpsFix.longitude;
+              acc = realGpsFix.accuracy;
+            } else {
+              lat = undefined;
+              lng = undefined;
+            }
+
+            if (lat !== undefined && lng !== undefined) {
+              recordMobileGpsTelemetry({
+                fix: {
+                  latitude: lat,
+                  longitude: lng,
+                  accuracy: acc,
+                  recordedAt: new Date().toISOString(),
+                  source: 'go_online',
+                },
+              });
+            }
+
+            await riderApi.goOnline(
+              lat !== undefined && lng !== undefined
+                ? {
+                    locationPermissionGranted: true,
+                    latitude: lat,
+                    longitude: lng,
+                    accuracyMeters: acc,
+                  }
+                : {
+                    locationPermissionGranted: true,
+                  },
+            );
+
+            logMobileDiagnostic({
+              level: lat !== undefined && lng !== undefined ? 'info' : 'warn',
+              category: 'FLOW',
+              event: 'rider_toggled_online',
+              message:
+                lat !== undefined && lng !== undefined
+                  ? `Rider went ONLINE with GPS ±${Math.round(acc)}m`
+                  : 'Rider went ONLINE without initial GPS fix',
+              details: {
+                hasGpsFix: lat !== undefined && lng !== undefined,
+                accuracyMeters: Math.round(acc),
               },
-        );
-        logMobileDiagnostic({
-          level: lat !== undefined && lng !== undefined ? 'info' : 'warn',
-          category: 'FLOW',
-          event: 'rider_toggled_online',
-          message:
-            lat !== undefined && lng !== undefined
-              ? `Rider went ONLINE with GPS ±${Math.round(acc)}m`
-              : 'Rider went ONLINE without initial GPS fix',
-          details: { hasGpsFix: lat !== undefined && lng !== undefined, accuracyMeters: Math.round(acc) },
-        });
-        await onRefresh();
-        notify.success('You are now online.', { dedupeKey: 'availability', haptic: true });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to change availability status.';
-      notify.error(msg, {
-        title: 'Availability update failed',
-        dedupeKey: 'availability-error',
-        haptic: true,
-        action: {
-          label: 'Retry',
-          onPress: () => {
-            handleToggleAvailability().catch(() => {});
+            });
+
+            await onRefresh();
           },
-        },
-      });
+          {
+            loading: 'Going online…',
+            success: 'You are now online.',
+            error: (err) => ({
+              message: err instanceof Error ? err.message : 'Unable to go online right now.',
+              action: {
+                label: 'Retry',
+                onPress: () => {
+                  handleToggleAvailability().catch(() => {});
+                },
+              },
+            }),
+          },
+          {
+            dedupeKey: 'availability',
+            fallbackErrorMessage: 'Unable to change availability status.',
+          },
+        );
+      }
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setToggling(false);
     }
   };
 
-  const subtitleText = [
-    rider.fullName,
-    rider.plateNumber?.trim() || null,
-    realtimeConnected ? 'Live dispatch active' : 'Auto-sync active',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const handleManualSync = async () => {
+    if (syncingGps) return;
+    try {
+      await notify.promise(
+        onSyncGpsAndJobs,
+        {
+          loading: 'Syncing GPS and dispatch queue…',
+          success: () =>
+            pendingOffers.length > 0
+              ? `GPS synced · ${pendingOffers.length} offer${pendingOffers.length > 1 ? 's' : ''} ready`
+              : 'GPS synced — dispatch up to date.',
+          error: (err) => ({
+            message: err instanceof Error ? err.message : 'Unable to sync GPS right now.',
+          }),
+        },
+        {
+          dedupeKey: 'manual-gps-sync',
+          fallbackErrorMessage: 'Unable to sync GPS right now.',
+        },
+      );
+    } catch {
+      // Handled visually via notify.promise
+    }
+  };
 
   const lastSyncLabel = lastGpsSyncAt
     ? new Date(lastGpsSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : null;
+
+  const metaSegments = [
+    rider.fullName,
+    rider.plateNumber?.trim() || null,
+    isOnline && lastSyncLabel
+      ? `GPS ${lastSyncLabel}${realGpsFix ? ` ±${Math.round(realGpsFix.accuracy)}m` : ''}`
+      : realtimeConnected
+        ? 'Live dispatch'
+        : 'Auto-sync',
+  ].filter(Boolean);
+
+  const hasAlert = !networkConnected || !gpsAvailable || Boolean(gpsWarning) || queuedActionCount > 0;
 
   return (
     <View style={styles.root}>
@@ -264,13 +336,18 @@ export function HomeMapScreen({
         />
         <MapLibreGL.UserLocation visible androidRenderMode="gps" />
         <MapLibreGL.PointAnnotation id="rider-current" coordinate={coords}>
-          <View style={[styles.riderMarker, isOnline ? styles.riderMarkerOnline : styles.riderMarkerOffline]} />
+          <View
+            style={[
+              styles.riderMarker,
+              isOnline ? styles.riderMarkerOnline : styles.riderMarkerOffline,
+            ]}
+          />
         </MapLibreGL.PointAnnotation>
       </MapLibreGL.MapView>
 
-      {/* Top Operational Status Header */}
+      {/* Slim Floating Top Bar — Maximizes Map Viewport */}
       <View style={styles.topOverlay} pointerEvents="box-none">
-        <View style={[styles.statusHeaderCard, NITOSI_SHADOWS.floating]}>
+        <View style={[styles.statusHeaderBar, NITOSI_SHADOWS.floating]}>
           <View style={styles.headerRow}>
             <View style={styles.headerInfoCol}>
               <View style={styles.kickerRow}>
@@ -290,15 +367,8 @@ export function HomeMapScreen({
               </Text>
 
               <Text style={styles.metaText} numberOfLines={1}>
-                {subtitleText}
+                {metaSegments.join(' · ')}
               </Text>
-
-              {isOnline && lastSyncLabel ? (
-                <Text style={styles.gpsSyncText} numberOfLines={1}>
-                  GPS synced {lastSyncLabel}
-                  {realGpsFix ? ` · ±${Math.round(realGpsFix.accuracy)}m` : ''}
-                </Text>
-              ) : null}
             </View>
 
             <View style={styles.headerActionsCol}>
@@ -309,7 +379,7 @@ export function HomeMapScreen({
                 accessibilityRole="button"
                 accessibilityLabel="Emergency SOS Beacon"
               >
-                <AlertTriangle size={16} color={NITOSI_COLORS.white} strokeWidth={2.3} />
+                <AlertTriangle size={15} color={NITOSI_COLORS.white} strokeWidth={2.2} />
                 <Text style={styles.sosBtnText}>SOS</Text>
               </TouchableOpacity>
 
@@ -322,67 +392,73 @@ export function HomeMapScreen({
                   accessibilityLabel="Open Rider DevTools Logs"
                 >
                   <Terminal size={13} color={NITOSI_COLORS.obsidian} />
-                  <Text style={styles.logsBtnText}>DevTools</Text>
+                  <Text style={styles.logsBtnText}>Logs</Text>
                 </TouchableOpacity>
               ) : null}
             </View>
           </View>
 
-          {(!networkConnected || !gpsAvailable || Boolean(gpsWarning) || queuedActionCount > 0) && (
+          {hasAlert ? (
             <View style={styles.alertStrip}>
-              <WifiOff size={15} color={NITOSI_COLORS.red} strokeWidth={2.2} />
-              <Text style={styles.alertStripText}>
+              <WifiOff size={14} color={NITOSI_COLORS.red} strokeWidth={2.1} />
+              <Text style={styles.alertStripText} numberOfLines={2}>
                 {!networkConnected
-                  ? 'No mobile data — preserving rider state for automatic reconnect.'
+                  ? 'No mobile data — preserving state for reconnect.'
                   : !gpsAvailable
-                    ? 'GPS signal weak or disabled — enable location services to stay eligible.'
+                    ? 'GPS disabled — turn on device Location to receive offers.'
                     : gpsWarning
                       ? gpsWarning
-                      : `${queuedActionCount} offline action(s) queued to sync with server.`}
+                      : `${queuedActionCount} offline update(s) queued to sync.`}
               </Text>
             </View>
-          )}
+          ) : null}
         </View>
       </View>
 
-      {/* Bottom Operational Control Sheet */}
+      {/* De-Carded Operational Bottom Control Sheet */}
       <View style={[styles.bottomSheet, NITOSI_SHADOWS.sheet]}>
         <View style={styles.sheetHandle} />
 
         {pendingOffers.length > 0 ? (
-          <View style={styles.offersStackWrap}>
+          <View style={styles.offersSection}>
             <View style={styles.offersHeaderRow}>
               <Text style={styles.offersHeaderText}>
                 {pendingOffers.length} Pending Offer{pendingOffers.length > 1 ? 's' : ''}
               </Text>
               <TouchableOpacity
-                style={styles.syncInlineBtn}
-                onPress={() => onSyncGpsAndJobs().catch(() => {})}
+                style={styles.inlineSyncLink}
+                onPress={() => {
+                  handleManualSync().catch(() => {});
+                }}
                 disabled={syncingGps}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 accessibilityRole="button"
-                accessibilityLabel="Sync GPS and Jobs"
+                accessibilityLabel="Sync GPS and check jobs"
               >
                 {syncingGps ? (
                   <ActivityIndicator size="small" color={NITOSI_COLORS.obsidian} />
                 ) : (
-                  <RefreshCw size={13} color={NITOSI_COLORS.obsidian} />
+                  <RefreshCw size={14} color={NITOSI_COLORS.obsidian} strokeWidth={2} />
                 )}
-                <Text style={styles.syncInlineText}>
-                  {syncingGps ? 'Syncing…' : 'Sync GPS & Jobs'}
+                <Text style={styles.inlineSyncText}>
+                  {syncingGps ? 'Syncing…' : 'Sync GPS'}
                 </Text>
               </TouchableOpacity>
             </View>
 
-            <ScrollView style={styles.offersListScroll} contentContainerStyle={styles.offersListContent}>
+            <ScrollView
+              style={styles.offersListScroll}
+              contentContainerStyle={styles.offersListContent}
+              showsVerticalScrollIndicator={false}
+            >
               {pendingOffers.map((offer) => {
                 const pickupMins = Math.max(1, Math.round(offer.estimatedPickupSeconds / 60));
                 const earnings = Math.round(offer.estimatedEarningsKobo / 100).toLocaleString();
                 return (
                   <TouchableOpacity
                     key={offer.id}
-                    activeOpacity={0.88}
-                    style={[styles.offerCard, offer.isEmergencyRescue && styles.offerCardRescue]}
+                    activeOpacity={0.86}
+                    style={[styles.offerRowCard, offer.isEmergencyRescue && styles.offerRowRescue]}
                     onPress={() => onOpenOffer(offer)}
                     accessibilityRole="button"
                     accessibilityLabel={`Review offer from ${offer.pickupBusinessName}`}
@@ -397,7 +473,7 @@ export function HomeMapScreen({
                         {offer.isEmergencyRescue
                           ? 'EMERGENCY RESCUE OFFER'
                           : offer.dispatchSource === 'MANUAL_ADMIN'
-                            ? `${offer.orderNumber} · ASSIGNED DISPATCH`
+                            ? `${offer.orderNumber} · ASSIGNED`
                             : `${offer.orderNumber} · WAVE ${offer.dispatchWave}`}
                       </Text>
                       <Text style={styles.offerCardTitle} numberOfLines={1}>
@@ -407,9 +483,9 @@ export function HomeMapScreen({
                         {pickupMins} min pickup · ₦{earnings}
                       </Text>
                     </View>
-                    <View style={styles.offerReviewCta}>
+                    <View style={styles.offerReviewAction}>
                       <Text style={styles.offerReviewText}>Review</Text>
-                      <ChevronRight size={15} color={NITOSI_COLORS.white} strokeWidth={2.4} />
+                      <ChevronRight size={15} color={NITOSI_COLORS.boneElevated} strokeWidth={2.2} />
                     </View>
                   </TouchableOpacity>
                 );
@@ -417,32 +493,41 @@ export function HomeMapScreen({
             </ScrollView>
           </View>
         ) : (
-          <View style={styles.waitingBlock}>
-            <View style={styles.waitingHeaderRow}>
-              <Navigation2 size={16} color={isOnline ? NITOSI_COLORS.sageDark : NITOSI_COLORS.muted} />
-              <Text style={styles.waitingText}>
+          <View style={styles.dispatchStatusRow}>
+            <Navigation2
+              size={16}
+              color={isOnline ? NITOSI_COLORS.sageDark : NITOSI_COLORS.muted}
+              strokeWidth={2}
+              style={styles.dispatchStatusIcon}
+            />
+            <View style={styles.dispatchStatusCopy}>
+              <Text style={styles.dispatchStatusPrimary}>
+                {isOnline ? 'Listening for Osogbo orders' : 'Shift paused'}
+              </Text>
+              <Text style={styles.dispatchStatusSecondary}>
                 {isOnline
-                  ? 'Dispatch is active across Osogbo. New kitchen & pharmacy jobs appear automatically.'
-                  : 'Go online when ready to share live GPS and accept delivery requests in Osogbo.'}
+                  ? 'New kitchen and pharmacy offers appear here automatically.'
+                  : 'Go online to share live GPS and receive delivery offers.'}
               </Text>
             </View>
-
             {isOnline ? (
               <TouchableOpacity
-                style={styles.refreshGpsBtn}
-                onPress={() => onSyncGpsAndJobs().catch(() => {})}
+                style={styles.inlineSyncLink}
+                onPress={() => {
+                  handleManualSync().catch(() => {});
+                }}
                 disabled={syncingGps}
-                activeOpacity={0.8}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                 accessibilityRole="button"
-                accessibilityLabel="Refresh GPS and check available jobs"
+                accessibilityLabel="Sync GPS and check jobs"
               >
                 {syncingGps ? (
                   <ActivityIndicator size="small" color={NITOSI_COLORS.obsidian} />
                 ) : (
-                  <RefreshCw size={14} color={NITOSI_COLORS.obsidian} />
+                  <RefreshCw size={14} color={NITOSI_COLORS.obsidian} strokeWidth={2} />
                 )}
-                <Text style={styles.refreshGpsBtnText}>
-                  {syncingGps ? 'Refreshing GPS…' : 'Refresh GPS & Check Jobs'}
+                <Text style={styles.inlineSyncText}>
+                  {syncingGps ? 'Syncing' : 'Sync GPS'}
                 </Text>
               </TouchableOpacity>
             ) : null}
@@ -451,38 +536,51 @@ export function HomeMapScreen({
 
         <ActionButton
           label={isOnline ? 'Go Offline (Pause Shift)' : 'Go Online & Start Shift'}
-          onPress={handleToggleAvailability}
+          onPress={() => {
+            handleToggleAvailability().catch(() => {});
+          }}
           variant={isOnline ? 'accent' : 'primary'}
           loading={toggling}
         />
 
-        <View style={styles.quickNavRow}>
+        <HairlineDivider />
+
+        {/* Clean Hairline-Separated Segmented Footer Navigation */}
+        <View style={styles.footerNavRow}>
           <TouchableOpacity
-            style={styles.quickNavBtn}
+            style={styles.footerNavItem}
             onPress={onOpenHistory}
-            activeOpacity={0.8}
+            activeOpacity={0.72}
             accessibilityRole="button"
             accessibilityLabel="Deliveries and Earnings"
           >
-            <Clock size={16} color={NITOSI_COLORS.obsidian} strokeWidth={2.1} />
-            <Text style={styles.quickNavText}>Deliveries & Earnings</Text>
+            <Clock size={16} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />
+            <Text style={styles.footerNavText} numberOfLines={1}>
+              Deliveries & Earnings
+            </Text>
           </TouchableOpacity>
 
+          <View style={styles.footerNavDivider} />
+
           <TouchableOpacity
-            style={styles.quickNavBtn}
+            style={styles.footerNavItem}
             onPress={onOpenProfile}
-            activeOpacity={0.8}
+            activeOpacity={0.72}
             accessibilityRole="button"
             accessibilityLabel="Rider Profile"
           >
-            <User size={16} color={NITOSI_COLORS.obsidian} strokeWidth={2.1} />
-            <Text style={styles.quickNavText}>Rider Profile</Text>
+            <User size={16} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />
+            <Text style={styles.footerNavText} numberOfLines={1}>
+              Rider Profile
+            </Text>
           </TouchableOpacity>
         </View>
       </View>
     </View>
   );
 }
+
+const ANDROID_TEXT_BASE = Platform.OS === 'android' ? { includeFontPadding: false } : {};
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: NITOSI_COLORS.bone },
@@ -499,23 +597,23 @@ const styles = StyleSheet.create({
 
   topOverlay: {
     position: 'absolute',
-    top: 12,
+    top: 10,
     left: 14,
     right: 14,
   },
-  statusHeaderCard: {
+  statusHeaderBar: {
     backgroundColor: 'rgba(255, 255, 255, 0.96)',
     borderWidth: 1,
     borderColor: NITOSI_COLORS.border,
-    borderRadius: NITOSI_RADII.lg,
-    paddingHorizontal: 15,
-    paddingVertical: 13,
+    borderRadius: NITOSI_RADII.md + 2,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12,
+    gap: 10,
   },
   headerInfoCol: {
     flex: 1,
@@ -527,9 +625,9 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
   },
   statusDotOnline: { backgroundColor: NITOSI_COLORS.sageDark },
   statusDotOffline: { backgroundColor: NITOSI_COLORS.muted },
@@ -539,72 +637,70 @@ const styles = StyleSheet.create({
   },
   stateTitle: {
     ...NITOSI_TYPOGRAPHY.titleSection,
-    marginTop: 2,
+    marginTop: 1,
   },
   metaText: {
     ...NITOSI_TYPOGRAPHY.helper,
+    fontVariant: ['tabular-nums'],
     color: NITOSI_COLORS.charcoal,
     marginTop: 2,
   },
-  gpsSyncText: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    color: NITOSI_COLORS.sageDark,
-    marginTop: 3,
-  },
   headerActionsCol: {
+    flexDirection: 'row',
     gap: 6,
-    alignItems: 'flex-end',
+    alignItems: 'center',
     flexShrink: 0,
   },
   sosBtn: {
     minHeight: 44,
-    minWidth: 74,
+    minWidth: 68,
     backgroundColor: NITOSI_COLORS.red,
-    borderRadius: NITOSI_RADII.md,
-    paddingHorizontal: 14,
+    borderRadius: NITOSI_RADII.sm + 2,
+    paddingHorizontal: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 5,
   },
   sosBtnText: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
     color: NITOSI_COLORS.white,
-    fontWeight: '800',
-    fontSize: 13,
+    fontWeight: '700',
+    fontSize: 12.5,
     letterSpacing: 0.4,
   },
   logsBtn: {
-    minHeight: 34,
+    minHeight: 44,
     backgroundColor: NITOSI_COLORS.boneElevated,
     borderWidth: 1,
     borderColor: NITOSI_COLORS.borderStrong,
-    borderRadius: NITOSI_RADII.sm,
+    borderRadius: NITOSI_RADII.sm + 2,
     paddingHorizontal: 10,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
   },
   logsBtnText: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
     color: NITOSI_COLORS.obsidian,
-    fontWeight: '700',
-    fontSize: 11.5,
+    fontWeight: '600',
+    fontSize: 12,
   },
   alertStrip: {
-    marginTop: 10,
-    backgroundColor: NITOSI_COLORS.redBg,
-    borderWidth: 1,
-    borderColor: 'rgba(184, 51, 42, 0.3)',
-    borderRadius: NITOSI_RADII.sm,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    marginTop: 9,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(184, 51, 42, 0.2)',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
   alertStripText: {
+    ...ANDROID_TEXT_BASE,
     flex: 1,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 12,
     lineHeight: 16,
     color: NITOSI_COLORS.red,
@@ -619,56 +715,60 @@ const styles = StyleSheet.create({
     borderTopRightRadius: NITOSI_RADII.xl,
     paddingHorizontal: NITOSI_SPACING.lg,
     paddingTop: 10,
-    paddingBottom: 18,
-    gap: 11,
+    paddingBottom: 12,
+    gap: 12,
   },
   sheetHandle: {
     alignSelf: 'center',
-    width: 36,
+    width: 34,
     height: 4,
     borderRadius: 2,
     backgroundColor: NITOSI_COLORS.borderStrong,
-    marginBottom: 2,
   },
-  waitingBlock: {
-    backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: NITOSI_RADII.md,
-    padding: 13,
-    gap: 10,
-  },
-  waitingHeaderRow: {
+  dispatchStatusRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     gap: 10,
+    paddingHorizontal: 2,
+    paddingVertical: 2,
   },
-  waitingText: {
+  dispatchStatusIcon: {
+    flexShrink: 0,
+  },
+  dispatchStatusCopy: {
     flex: 1,
-    ...NITOSI_TYPOGRAPHY.body,
-    fontSize: 13,
-    lineHeight: 18,
+    minWidth: 0,
   },
-  refreshGpsBtn: {
-    alignSelf: 'flex-start',
-    minHeight: 40,
+  dispatchStatusPrimary: {
+    ...NITOSI_TYPOGRAPHY.cardTitle,
+    fontSize: 14.5,
+  },
+  dispatchStatusSecondary: {
+    ...NITOSI_TYPOGRAPHY.helper,
+    color: NITOSI_COLORS.charcoal,
+    marginTop: 1,
+  },
+  inlineSyncLink: {
+    minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: NITOSI_COLORS.boneElevated,
+    paddingHorizontal: 10,
+    borderRadius: NITOSI_RADII.sm,
     borderWidth: 1,
     borderColor: NITOSI_COLORS.borderStrong,
-    borderRadius: NITOSI_RADII.sm,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    backgroundColor: NITOSI_COLORS.white,
+    flexShrink: 0,
   },
-  refreshGpsBtnText: {
+  inlineSyncText: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 12.5,
-    fontWeight: '700',
+    fontWeight: '600',
     color: NITOSI_COLORS.obsidian,
   },
 
-  offersStackWrap: { gap: 8 },
+  offersSection: { gap: 8 },
   offersHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -679,43 +779,32 @@ const styles = StyleSheet.create({
     ...NITOSI_TYPOGRAPHY.label,
     fontSize: 13,
   },
-  syncInlineBtn: {
-    minHeight: 36,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.borderStrong,
-    borderRadius: NITOSI_RADII.sm,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  syncInlineText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: NITOSI_COLORS.obsidian,
-  },
-  offersListScroll: { maxHeight: 204 },
+  offersListScroll: { maxHeight: 196 },
   offersListContent: { gap: 8 },
-  offerCard: {
+  offerRowCard: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
     backgroundColor: NITOSI_COLORS.obsidian,
     borderRadius: NITOSI_RADII.md,
-    padding: 14,
+    borderLeftWidth: 3,
+    borderLeftColor: NITOSI_COLORS.terracotta,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
   },
-  offerCardRescue: {
+  offerRowRescue: {
     backgroundColor: NITOSI_COLORS.red,
+    borderLeftColor: NITOSI_COLORS.white,
   },
   offerCardBody: {
     flex: 1,
     minWidth: 0,
   },
   offerCardKicker: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 10,
-    fontWeight: '700',
+    fontWeight: '600',
     letterSpacing: 0.9,
     color: NITOSI_COLORS.sage,
   },
@@ -723,54 +812,60 @@ const styles = StyleSheet.create({
     color: NITOSI_COLORS.white,
   },
   offerCardTitle: {
-    fontSize: 15,
-    fontWeight: '700',
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
+    fontSize: 14.5,
+    fontWeight: '600',
     color: NITOSI_COLORS.boneElevated,
     marginTop: 2,
   },
   offerCardMeta: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.regular,
     fontSize: 12.5,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
     color: 'rgba(245, 242, 234, 0.85)',
-    marginTop: 3,
+    marginTop: 2,
   },
-  offerReviewCta: {
+  offerReviewAction: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    backgroundColor: NITOSI_COLORS.terracotta,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    borderRadius: NITOSI_RADII.sm,
+    gap: 2,
+    paddingLeft: 8,
   },
   offerReviewText: {
-    color: NITOSI_COLORS.white,
-    fontWeight: '700',
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
+    color: NITOSI_COLORS.boneElevated,
+    fontWeight: '600',
     fontSize: 13,
   },
 
-  quickNavRow: {
+  footerNavRow: {
     flexDirection: 'row',
-    gap: 10,
+    alignItems: 'center',
+    marginTop: -2,
   },
-  quickNavBtn: {
+  footerNavItem: {
     flex: 1,
     minHeight: 46,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.borderStrong,
-    borderRadius: NITOSI_RADII.md,
-    paddingVertical: 11,
-    paddingHorizontal: 10,
+    paddingHorizontal: 6,
   },
-  quickNavText: {
+  footerNavDivider: {
+    width: 1,
+    height: 22,
+    backgroundColor: NITOSI_COLORS.borderStrong,
+  },
+  footerNavText: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 13,
-    fontWeight: '700',
+    fontWeight: '600',
     color: NITOSI_COLORS.obsidian,
   },
 });

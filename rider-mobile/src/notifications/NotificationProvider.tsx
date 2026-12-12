@@ -18,8 +18,14 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-context';
 import { NotificationItem } from './NotificationItem';
-import { bindNotificationController } from './notify';
-import type { NotificationOptions, NotificationRecord, NotificationVariant } from './types';
+import { bindNotificationController, runPromiseNotification } from './notify';
+import type {
+  NotificationOptions,
+  NotificationPromiseMessages,
+  NotificationPromiseOptions,
+  NotificationRecord,
+  NotificationVariant,
+} from './types';
 
 const MAX_VISIBLE_NOTIFICATIONS = 2;
 const MAX_QUEUED_NOTIFICATIONS = 6;
@@ -29,7 +35,7 @@ const DEFAULT_DURATIONS: Record<NotificationVariant, number> = {
   success: 3200,
   info: 3400,
   warning: 4600,
-  error: 5400,
+  error: 5800,
   loading: 0,
 };
 
@@ -44,6 +50,7 @@ interface NotificationActionsContextValue {
   dismiss: (id: string) => void;
   dismissByKey: (dedupeKey: string) => void;
   dismissAll: () => void;
+  has: (id: string) => boolean;
 }
 
 interface NotificationStateContextValue {
@@ -99,19 +106,25 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     timersRef.current.delete(id);
   }, []);
 
+  const has = useCallback(
+    (id: string) =>
+      visibleRef.current.some((item) => item.id === id) ||
+      queueRef.current.some((item) => item.id === id),
+    [],
+  );
+
   const dismiss = useCallback(
     (id: string) => {
       clearTimer(id);
       queueRef.current = queueRef.current.filter((item) => item.id !== id);
-
-      setVisibleNotifications((prev) => {
-        const filtered = prev.filter((item) => item.id !== id);
-        if (filtered.length < MAX_VISIBLE_NOTIFICATIONS && queueRef.current.length > 0) {
-          const next = queueRef.current.shift()!;
-          return [next, ...filtered];
-        }
-        return filtered;
-      });
+      const nextVisible = visibleRef.current.filter((item) => item.id !== id);
+      if (nextVisible.length < MAX_VISIBLE_NOTIFICATIONS && queueRef.current.length > 0) {
+        const promoted = queueRef.current.shift()!;
+        visibleRef.current = [promoted, ...nextVisible];
+      } else {
+        visibleRef.current = nextVisible;
+      }
+      setVisibleNotifications(visibleRef.current);
     },
     [clearTimer],
   );
@@ -162,6 +175,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     }
     timersRef.current.clear();
     queueRef.current = [];
+    visibleRef.current = [];
     setVisibleNotifications([]);
   }, []);
 
@@ -174,7 +188,10 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       const dedupeKey = options?.dedupeKey || `${variant}:${title ?? ''}:${message}`;
       const now = Date.now();
 
-      const existingVisible = visibleRef.current.find((item) => item.dedupeKey === dedupeKey);
+      const matchRecord = (item: NotificationRecord) =>
+        (options?.id ? item.id === options.id : false) || item.dedupeKey === dedupeKey;
+
+      const existingVisible = visibleRef.current.find(matchRecord);
       const persistent = Boolean(
         options?.persistent || options?.duration === 0 || variant === 'loading',
       );
@@ -184,6 +201,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
       if (existingVisible) {
         const lastAt = recentlyShownAtRef.current.get(dedupeKey) ?? 0;
+        const transitionedFromLoading = existingVisible.variant === 'loading' && variant !== 'loading';
         const updatedRecord: NotificationRecord = {
           ...existingVisible,
           variant,
@@ -191,16 +209,21 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
           title,
           duration,
           persistent,
-          dismissible: options?.dismissible ?? variant !== 'loading',
+          dismissible: options?.dismissible ?? true,
           action: options?.action,
+          haptic: options?.haptic ?? existingVisible.haptic,
           updatedAt: now,
         };
         recentlyShownAtRef.current.set(dedupeKey, now);
-        setVisibleNotifications((prev) =>
-          prev.map((item) => (item.id === existingVisible.id ? updatedRecord : item)),
+        visibleRef.current = visibleRef.current.map((item) =>
+          item.id === existingVisible.id ? updatedRecord : item,
         );
+        setVisibleNotifications(visibleRef.current);
         startOrResetTimer(updatedRecord);
-        if (now - lastAt > DUPLICATE_COOLDOWN_MS) {
+        if (transitionedFromLoading) {
+          triggerRestrainedHaptic(variant, Boolean(updatedRecord.haptic));
+        }
+        if (transitionedFromLoading || now - lastAt > DUPLICATE_COOLDOWN_MS) {
           AccessibilityInfo.announceForAccessibility?.(
             title ? `${title}. ${message}` : message,
           );
@@ -208,7 +231,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         return existingVisible.id;
       }
 
-      const queuedIndex = queueRef.current.findIndex((item) => item.dedupeKey === dedupeKey);
+      const queuedIndex = queueRef.current.findIndex(matchRecord);
       if (queuedIndex >= 0) {
         const existingQueued = queueRef.current[queuedIndex];
         queueRef.current[queuedIndex] = {
@@ -218,11 +241,16 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
           title,
           duration,
           persistent,
-          dismissible: options?.dismissible ?? variant !== 'loading',
+          dismissible: options?.dismissible ?? true,
           action: options?.action,
+          haptic: options?.haptic ?? existingQueued.haptic,
           updatedAt: now,
         };
         return existingQueued.id;
+      }
+
+      if (options?.updateOnlyIfActive) {
+        return '';
       }
 
       const id = options?.id || createNotificationId();
@@ -233,7 +261,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         title,
         duration,
         persistent,
-        dismissible: options?.dismissible ?? variant !== 'loading',
+        dismissible: options?.dismissible ?? true,
         dedupeKey,
         action: options?.action,
         haptic: Boolean(options?.haptic),
@@ -245,22 +273,25 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       triggerRestrainedHaptic(variant, record.haptic);
       AccessibilityInfo.announceForAccessibility?.(title ? `${title}. ${message}` : message);
 
-      setVisibleNotifications((prev) => {
-        if (prev.length < MAX_VISIBLE_NOTIFICATIONS) {
-          return [record, ...prev];
-        }
-        // High-priority errors/warnings surface immediately; others queue gracefully
-        if (variant === 'error' || variant === 'warning') {
-          const evicted = prev[prev.length - 1];
-          if (evicted) clearTimer(evicted.id);
-          return [record, ...prev.slice(0, MAX_VISIBLE_NOTIFICATIONS - 1)];
-        }
+      const prev = visibleRef.current;
+      if (prev.length < MAX_VISIBLE_NOTIFICATIONS) {
+        visibleRef.current = [record, ...prev];
+      } else if (variant === 'error' || variant === 'warning') {
+        const evicted = prev[prev.length - 1];
+        if (evicted) clearTimer(evicted.id);
+        visibleRef.current = [record, ...prev.slice(0, MAX_VISIBLE_NOTIFICATIONS - 1)];
+      } else {
         if (queueRef.current.length >= MAX_QUEUED_NOTIFICATIONS) {
           queueRef.current.shift();
         }
         queueRef.current.push(record);
-        return prev;
-      });
+        return id;
+      }
+
+      setVisibleNotifications(visibleRef.current);
+      if (!record.persistent && record.duration > 0) {
+        startOrResetTimer(record);
+      }
 
       return id;
     },
@@ -274,12 +305,13 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       dismiss,
       dismissByKey,
       dismissAll,
+      has,
     });
     return () => {
       bindNotificationController(null);
       dismissAll();
     };
-  }, [dismiss, dismissAll, dismissByKey, show]);
+  }, [dismiss, dismissAll, dismissByKey, has, show]);
 
   // Respect system reduce-motion accessibility preference
   useEffect(() => {
@@ -345,8 +377,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       dismiss,
       dismissByKey,
       dismissAll,
+      has,
     }),
-    [dismiss, dismissAll, dismissByKey, show],
+    [dismiss, dismissAll, dismissByKey, has, show],
   );
 
   const stateValue = useMemo<NotificationStateContextValue>(
@@ -402,6 +435,19 @@ export function useNotify() {
           dismissible: false,
           ...options,
         }),
+      promise: <T,>(
+        promiseOrFactory: Promise<T> | (() => Promise<T>),
+        messages: NotificationPromiseMessages<T>,
+        options?: NotificationPromiseOptions,
+      ) =>
+        runPromiseNotification(
+          actions.show,
+          actions.dismiss,
+          actions.has,
+          promiseOrFactory,
+          messages,
+          options,
+        ),
       dismiss: actions.dismiss,
       dismissByKey: actions.dismissByKey,
       dismissAll: actions.dismissAll,
@@ -446,7 +492,7 @@ export function NotificationViewport({ modalId, active = true }: NotificationVie
   }
 
   const androidStatusHeight = Platform.OS === 'android' ? RNStatusBar.currentHeight ?? 0 : 0;
-  const topOffset = Math.max(ctx.insets.top, androidStatusHeight, 8) + 8;
+  const topOffset = Math.max(ctx.insets.top, androidStatusHeight, 8) + 6;
   const horizontalLeft = Math.max(ctx.insets.left, 14);
   const horizontalRight = Math.max(ctx.insets.right, 14);
 
@@ -485,7 +531,8 @@ const styles = StyleSheet.create({
   },
   stackContainer: {
     width: '100%',
-    maxWidth: 460,
+    maxWidth: 420,
+    alignItems: 'center',
     gap: 8,
   },
 });

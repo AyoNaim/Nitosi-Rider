@@ -20,6 +20,7 @@ import {
 } from 'lucide-react-native';
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBack';
 import { useNotify } from '../notifications';
 import { NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import type { RiderDocument, RiderProfile } from '../types';
@@ -69,29 +70,47 @@ export function VerificationStateScreen({
     };
   }, [latestDoc?.id]);
 
+  useHardwareBackHandler(
+    () => {
+      if (supportOpen) {
+        setSupportOpen(false);
+        return true;
+      }
+      return false;
+    },
+    { enabled: supportOpen, priority: BACK_PRIORITY.INLINE_PANEL },
+  );
+
   const handleRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await onRefresh();
-      if (rider.verificationStatus === 'PENDING_REVIEW') {
-        notify.info('Your application is still under review.', {
-          dedupeKey: 'verification-refresh-status',
-        });
-      }
-    } catch (err) {
-      notify.error(
-        err instanceof Error ? err.message : 'Unable to check verification status right now.',
+      await notify.promise(
+        onRefresh,
         {
-          dedupeKey: 'verification-refresh-error',
-          action: {
-            label: 'Retry',
-            onPress: () => {
-              handleRefresh().catch(() => {});
+          loading: 'Checking verification status…',
+          success: () =>
+            rider.verificationStatus === 'PENDING_REVIEW'
+              ? 'Your application is still under review.'
+              : 'Verification status refreshed.',
+          error: (err) => ({
+            message:
+              err instanceof Error ? err.message : 'Unable to check verification status right now.',
+            action: {
+              label: 'Retry',
+              onPress: () => {
+                handleRefresh().catch(() => {});
+              },
             },
-          },
+          }),
+        },
+        {
+          dedupeKey: 'verification-refresh-status',
+          fallbackErrorMessage: 'Unable to check verification status right now.',
         },
       );
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setRefreshing(false);
     }
@@ -119,18 +138,13 @@ export function VerificationStateScreen({
         <View style={styles.inner}>
           {/* Status Hero */}
           <View style={styles.heroCard}>
-            <View
-              style={[
-                styles.emblemWrap,
-                isSuspended || isRejected ? styles.emblemAlert : styles.emblemPending,
-              ]}
-            >
+            <View style={styles.emblemInline}>
               {isSuspended ? (
-                <ShieldAlert size={28} color={NITOSI_COLORS.red} />
+                <ShieldAlert size={24} color={NITOSI_COLORS.red} strokeWidth={1.9} />
               ) : isRejected ? (
-                <AlertTriangle size={28} color={NITOSI_COLORS.red} />
+                <AlertTriangle size={24} color={NITOSI_COLORS.red} strokeWidth={1.9} />
               ) : (
-                <Clock size={28} color={NITOSI_COLORS.terracottaDark} />
+                <Clock size={24} color={NITOSI_COLORS.terracottaDark} strokeWidth={1.9} />
               )}
             </View>
 
@@ -325,19 +339,9 @@ const styles = StyleSheet.create({
     padding: 20,
     marginBottom: 16,
   },
-  emblemWrap: {
-    width: 54,
-    height: 54,
-    borderRadius: NITOSI_RADII.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 14,
-  },
-  emblemPending: {
-    backgroundColor: NITOSI_COLORS.terracottaSoft,
-  },
-  emblemAlert: {
-    backgroundColor: NITOSI_COLORS.redBg,
+  emblemInline: {
+    alignSelf: 'flex-start',
+    marginBottom: 10,
   },
   statusEyebrow: {
     fontSize: 11,

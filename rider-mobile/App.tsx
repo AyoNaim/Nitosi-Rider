@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, AppState, BackHandler, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import NetInfo from '@react-native-community/netinfo';
@@ -12,6 +12,16 @@ import { ApiRequestError, flushOfflineDeliveryActions, getOfflineQueueCount, rid
 import { setupAndroidNotificationChannels, triggerLocalOfferNotification } from './src/services/notifications';
 import { syncBackgroundLocationTracking } from './src/services/locationTask';
 import { RiderRealtimeClient } from './src/services/realtimeClient';
+import {
+  BACK_PRIORITY,
+  currentSubScreen,
+  evaluateDoubleBackExit,
+  popSubScreen,
+  pushSubScreen,
+  useHardwareBackHandler,
+  useRootAndroidBackListener,
+  type SubScreen,
+} from './src/navigation/hardwareBack';
 import { NotificationProvider, NotificationViewport, notify } from './src/notifications';
 import { NitosiRiderLogo } from './src/components/NitosiRiderLogo';
 import { AuthScreen } from './src/screens/AuthScreen';
@@ -34,9 +44,9 @@ import {
 } from './src/lib/diagnostics';
 import type { ActiveDelivery, DeliveryOffer, RiderDocument, RiderProfile } from './src/types';
 
-type SubScreen = 'MAIN' | 'HISTORY' | 'PROFILE' | 'UPDATE_PHOTO';
-
 export default function App() {
+  useRootAndroidBackListener();
+
   const [booting, setBooting] = useState(true);
   const [authMode, setAuthMode] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
   const [rider, setRider] = useState<RiderProfile | null>(null);
@@ -44,10 +54,12 @@ export default function App() {
   const [activeDelivery, setActiveDelivery] = useState<ActiveDelivery | null>(null);
   const [pendingOffers, setPendingOffers] = useState<DeliveryOffer[]>([]);
   const [permissionsReady, setPermissionsReady] = useState(false);
-  const [subScreen, setSubScreen] = useState<SubScreen>('MAIN');
+  const [subScreenStack, setSubScreenStack] = useState<SubScreen[]>(['MAIN']);
+  const subScreen = currentSubScreen(subScreenStack);
   const [activeOfferModal, setActiveOfferModal] = useState<DeliveryOffer | null>(null);
   const [sosOpen, setSosOpen] = useState(false);
   const [devToolsOpen, setDevToolsOpen] = useState(false);
+  const lastRootBackAtRef = useRef<number | null>(null);
 
   const [networkConnected, setNetworkConnected] = useState(true);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
@@ -320,6 +332,7 @@ export default function App() {
   const refreshWorkspace = useCallback(async () => {
     const token = await getStoredRiderToken();
     if (!token) {
+      await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
       setRider(null);
       setDocuments([]);
       setActiveDelivery(null);
@@ -387,11 +400,16 @@ export default function App() {
       }
     } catch (err) {
       if (err instanceof ApiRequestError && (err.status === 401 || err.status === 403)) {
+        await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
         await clearStoredRiderToken();
         setRider(null);
         setDocuments([]);
         setActiveDelivery(null);
         setPendingOffers([]);
+        setSubScreenStack(['MAIN']);
+        setSosOpen(false);
+        setDevToolsOpen(false);
+        setActiveOfferModal(null);
         if (err.status === 403) {
           notify.warning(
             err.message ||
@@ -725,8 +743,8 @@ export default function App() {
             category: 'REALTIME',
             event: 'realtime_rx_offer_received',
             message: `[DISPATCH] Received WS offer ${offer.orderNumber} (${offer.id})`,
-            orderId: offer.orderId,
             details: {
+              orderId: offer.orderId,
               offerId: offer.id,
               dispatchSource: offer.dispatchSource ?? 'AUTO_WAVE',
             },
@@ -817,17 +835,79 @@ export default function App() {
     return () => clearInterval(fallbackPoll);
   }, [rider?.id, rider?.verificationStatus, realtimeConnected, refreshWorkspace]);
 
+  const navigateToSubScreen = useCallback((next: SubScreen) => {
+    setSubScreenStack((prev) => pushSubScreen(prev, next));
+  }, []);
+
+  const navigateBackSubScreen = useCallback(() => {
+    setSubScreenStack((prev) => popSubScreen(prev).nextStack);
+  }, []);
+
+  // Root-level modal fallbacks & double-back-to-exit guard when at top-level screens
+  useHardwareBackHandler(
+    () => {
+      if (devToolsOpen) {
+        setDevToolsOpen(false);
+        return true;
+      }
+      if (sosOpen) {
+        setSosOpen(false);
+        return true;
+      }
+      if (activeOfferModal) {
+        minimizedOfferIdsRef.current.add(activeOfferModal.id);
+        setActiveOfferModal(null);
+        return true;
+      }
+      return false;
+    },
+    { enabled: devToolsOpen || sosOpen || Boolean(activeOfferModal), priority: BACK_PRIORITY.MODAL },
+  );
+
+  useHardwareBackHandler(
+    () => {
+      const outcome = evaluateDoubleBackExit(lastRootBackAtRef.current, Date.now());
+      if (outcome.shouldExit) {
+        lastRootBackAtRef.current = null;
+        notify.dismissAll();
+        BackHandler.exitApp();
+        return true;
+      }
+      lastRootBackAtRef.current = outcome.nextLastBackAtMs;
+      notify.info('Press back again to exit Nítòsí Rider.', {
+        dedupeKey: 'root-exit-hint',
+        duration: 2000,
+      });
+      return true;
+    },
+    { enabled: !booting, priority: BACK_PRIORITY.ROOT },
+  );
+
   const handleLogout = async () => {
-    await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
-    realtimeRef.current?.disconnect();
-    await riderApi.logout();
-    setRider(null);
-    setDocuments([]);
-    setActiveDelivery(null);
-    setPendingOffers([]);
-    setSubScreen('MAIN');
-    setAuthMode('LOGIN');
-    notify.info('You have been signed out.', { dedupeKey: 'auth-logout' });
+    await notify.promise(
+      async () => {
+        await syncBackgroundLocationTracking('OFFLINE').catch(() => {});
+        realtimeRef.current?.disconnect();
+        await riderApi.logout();
+        setRider(null);
+        setDocuments([]);
+        setActiveDelivery(null);
+        setPendingOffers([]);
+        setSubScreenStack(['MAIN']);
+        setSosOpen(false);
+        setDevToolsOpen(false);
+        setActiveOfferModal(null);
+        setAuthMode('LOGIN');
+      },
+      {
+        loading: 'Signing out…',
+        success: 'You have been signed out.',
+        error: 'Could not complete sign out. Please try again.',
+      },
+      {
+        dedupeKey: 'auth-logout',
+      },
+    );
   };
 
   return (
@@ -837,8 +917,8 @@ export default function App() {
           {booting ? (
             <SafeAreaView style={styles.center}>
               <StatusBar style="dark" backgroundColor={NITOSI_COLORS.bone} />
-              <NitosiRiderLogo size="lg" />
-              <ActivityIndicator size="small" color={NITOSI_COLORS.terracottaDark} style={{ marginTop: 18 }} />
+              <NitosiRiderLogo size="lg" layout="vertical" showSubtitle />
+              <ActivityIndicator size="small" color={NITOSI_COLORS.terracottaDark} style={{ marginTop: 22 }} />
             </SafeAreaView>
           ) : (
             <SafeAreaView style={styles.safeRoot}>
@@ -849,7 +929,7 @@ export default function App() {
                     onSignedIn={refreshWorkspace}
                     onNavigateRegister={() => {
                       notify.dismissByKey('auth-session-notice');
-                      setSubScreen('MAIN');
+                      setSubScreenStack(['MAIN']);
                       setAuthMode('REGISTER');
                     }}
                   />
@@ -857,7 +937,7 @@ export default function App() {
                   <RegistrationScreen
                     onRegistered={refreshWorkspace}
                     onBackToLogin={() => {
-                      setSubScreen('MAIN');
+                      setSubScreenStack(['MAIN']);
                       setAuthMode('LOGIN');
                     }}
                   />
@@ -868,9 +948,9 @@ export default function App() {
                   documents={documents}
                   onRefresh={async () => {
                     await refreshWorkspace();
-                    setSubScreen('MAIN');
+                    navigateBackSubScreen();
                   }}
-                  onBack={subScreen === 'UPDATE_PHOTO' ? () => setSubScreen('MAIN') : undefined}
+                  onBack={subScreen === 'UPDATE_PHOTO' ? navigateBackSubScreen : undefined}
                   onLogout={handleLogout}
                 />
               ) : rider.verificationStatus !== 'APPROVED' ? (
@@ -878,7 +958,7 @@ export default function App() {
                   rider={rider}
                   documents={documents}
                   onRefresh={refreshWorkspace}
-                  onResubmit={() => setSubScreen('UPDATE_PHOTO')}
+                  onResubmit={() => navigateToSubScreen('UPDATE_PHOTO')}
                   onLogout={handleLogout}
                 />
               ) : !permissionsReady ? (
@@ -889,13 +969,13 @@ export default function App() {
                   }}
                 />
               ) : subScreen === 'HISTORY' ? (
-                <HistoryEarningsScreen onBack={() => setSubScreen('MAIN')} />
+                <HistoryEarningsScreen onBack={navigateBackSubScreen} />
               ) : subScreen === 'PROFILE' ? (
                 <ProfileSettingsScreen
                   rider={rider}
-                  onBack={() => setSubScreen('MAIN')}
+                  onBack={navigateBackSubScreen}
                   onUpdated={refreshWorkspace}
-                  onUpdatePhoto={() => setSubScreen('UPDATE_PHOTO')}
+                  onUpdatePhoto={() => navigateToSubScreen('UPDATE_PHOTO')}
                   onOpenDevTools={() => {
                     if (SHOW_DEVELOPER_TOOLS) setDevToolsOpen(true);
                   }}
@@ -931,8 +1011,8 @@ export default function App() {
                   onOpenDevTools={() => {
                     if (SHOW_DEVELOPER_TOOLS) setDevToolsOpen(true);
                   }}
-                  onOpenHistory={() => setSubScreen('HISTORY')}
-                  onOpenProfile={() => setSubScreen('PROFILE')}
+                  onOpenHistory={() => navigateToSubScreen('HISTORY')}
+                  onOpenProfile={() => navigateToSubScreen('PROFILE')}
                 />
               )}
 

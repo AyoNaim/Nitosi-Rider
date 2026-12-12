@@ -161,6 +161,34 @@ module.exports = function withOptimizedAndroidBuild(config) {
     addIntentQuery(queries, 'android.media.action.IMAGE_CAPTURE');
     addIntentQuery(queries, 'android.intent.action.GET_CONTENT', 'image/*');
     addIntentQuery(queries, 'android.intent.action.PICK', 'image/*');
+
+    const application = manifest.application?.[0];
+    if (application) {
+      if (!Array.isArray(application['meta-data'])) {
+        application['meta-data'] = [];
+      }
+      const ensureMetaResource = (name, resourceValue) => {
+        const existing = application['meta-data'].find((m) => m?.$?.['android:name'] === name);
+        if (existing) {
+          existing.$['android:resource'] = resourceValue;
+        } else {
+          application['meta-data'].push({
+            $: {
+              'android:name': name,
+              'android:resource': resourceValue,
+            },
+          });
+        }
+      };
+      ensureMetaResource(
+        'expo.modules.notifications.default_notification_icon',
+        '@drawable/notification_icon',
+      );
+      ensureMetaResource(
+        'com.google.firebase.messaging.default_notification_icon',
+        '@drawable/notification_icon',
+      );
+    }
     return cfg;
   });
 
@@ -181,13 +209,22 @@ module.exports = function withOptimizedAndroidBuild(config) {
         fs.writeFileSync(proguardPath, `${existing.trimEnd()}\n${NITOSI_PROGUARD_RULES}`, 'utf8');
       }
 
-      // Preserve FileProvider XML path specs when shrinkResources=true runs
+      // Ensure crisp transparent notification_icon drawable exists for foreground services & notifications
+      const drawableDir = path.join(platformRoot, 'app', 'src', 'main', 'res', 'drawable');
+      const sourceNotifIcon = path.resolve(cfg.modRequest.projectRoot, 'assets', 'notification-icon.png');
+      const targetNotifIcon = path.join(drawableDir, 'notification_icon.png');
+      if (fs.existsSync(sourceNotifIcon)) {
+        fs.mkdirSync(drawableDir, { recursive: true });
+        fs.copyFileSync(sourceNotifIcon, targetNotifIcon);
+      }
+
+      // Preserve notification_icon and FileProvider XML path specs when shrinkResources=true runs
       const rawDir = path.join(platformRoot, 'app', 'src', 'main', 'res', 'raw');
       fs.mkdirSync(rawDir, { recursive: true });
       const keepXmlPath = path.join(rawDir, 'keep.xml');
       fs.writeFileSync(
         keepXmlPath,
-        `<?xml version="1.0" encoding="utf-8"?>\n<resources xmlns:tools="http://schemas.android.com/tools"\n    tools:keep="@xml/image_picker_provider_paths,@xml/secure_store_*" />\n`,
+        `<?xml version="1.0" encoding="utf-8"?>\n<resources xmlns:tools="http://schemas.android.com/tools"\n    tools:keep="@drawable/notification_icon,@xml/image_picker_provider_paths,@xml/secure_store_*" />\n`,
         'utf8',
       );
       return cfg;

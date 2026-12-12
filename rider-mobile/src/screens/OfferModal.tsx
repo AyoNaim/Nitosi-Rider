@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -9,6 +10,7 @@ import {
 import { AlertTriangle, Clock, ShieldCheck } from 'lucide-react-native';
 import {
   NITOSI_COLORS,
+  NITOSI_FONTS,
   NITOSI_RADII,
   NITOSI_SHADOWS,
   NITOSI_SPACING,
@@ -16,7 +18,7 @@ import {
 } from '../theme/tokens';
 import { ApiRequestError, riderApi } from '../lib/api';
 import { NotificationViewport, useNotify } from '../notifications';
-import { ActionButton } from '../components/ui';
+import { ActionButton, HairlineDivider } from '../components/ui';
 import type { DeliveryOffer } from '../types';
 
 interface OfferModalProps {
@@ -72,20 +74,31 @@ export function OfferModal({
     notify.dismissByKey('offer-outcome');
     setSubmitting('accept');
     try {
-      await riderApi.acceptOffer(offer.id);
-      await onAccepted();
-      notify.success('Delivery offer accepted.', { dedupeKey: 'offer-outcome', haptic: true });
+      await notify.promise(
+        async () => {
+          await riderApi.acceptOffer(offer.id);
+          await onAccepted();
+        },
+        {
+          loading: 'Accepting delivery…',
+          success: { message: 'Delivery offer accepted.', haptic: true },
+          error: (err) => {
+            if (err instanceof ApiRequestError && (err.status === 409 || err.status === 410)) {
+              return { message: 'This delivery was already claimed or expired.' };
+            }
+            return {
+              message: err instanceof Error ? err.message : 'Unable to accept offer.',
+            };
+          },
+        },
+        {
+          dedupeKey: 'offer-outcome',
+          fallbackErrorMessage: 'Unable to accept offer.',
+        },
+      );
     } catch (err) {
       if (err instanceof ApiRequestError && (err.status === 409 || err.status === 410)) {
-        notify.warning('This delivery was already claimed or expired.', {
-          dedupeKey: 'offer-outcome',
-        });
         await onDeclined().catch(() => {});
-      } else {
-        notify.error(err instanceof Error ? err.message : 'Unable to accept offer.', {
-          dedupeKey: 'offer-outcome',
-          haptic: true,
-        });
       }
     } finally {
       setSubmitting(null);
@@ -97,20 +110,40 @@ export function OfferModal({
     notify.dismissByKey('offer-outcome');
     setSubmitting('decline');
     try {
-      await riderApi.declineOffer(offer.id, 'Rider declined offer');
-      await onDeclined();
-      notify.info('Delivery offer declined.', { dedupeKey: 'offer-outcome' });
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : 'Unable to decline offer.', {
-        dedupeKey: 'offer-outcome',
-      });
+      await notify.promise(
+        async () => {
+          await riderApi.declineOffer(offer.id, 'Rider declined offer');
+          await onDeclined();
+        },
+        {
+          loading: 'Declining offer…',
+          success: 'Delivery offer declined.',
+          error: (err) => ({
+            message: err instanceof Error ? err.message : 'Unable to decline offer.',
+          }),
+        },
+        {
+          dedupeKey: 'offer-outcome',
+          fallbackErrorMessage: 'Unable to decline offer.',
+        },
+      );
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setSubmitting(null);
     }
   };
 
   return (
-    <Modal visible animationType="slide" transparent statusBarTranslucent>
+    <Modal
+      visible
+      animationType="slide"
+      transparent
+      statusBarTranslucent
+      onRequestClose={() => {
+        if (submitting === null) onDismiss();
+      }}
+    >
       <View style={styles.backdrop}>
         <NotificationViewport modalId="offer-modal" active={Boolean(offer)} />
 
@@ -128,14 +161,14 @@ export function OfferModal({
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.scrollContent}
           >
-            {/* Tier 1: Order Category, Number & Urgency Timer */}
+            {/* Tier 1: Order Category, Number & High-Contrast Countdown */}
             <View style={styles.topMetaRow}>
               <View style={styles.titleBlock}>
                 <Text style={[styles.kicker, offer.isEmergencyRescue && styles.kickerRescue]}>
                   {offer.isEmergencyRescue
-                    ? `URGENT RESCUE REASSIGNMENT · WAVE ${offer.dispatchWave}`
+                    ? `URGENT RESCUE · WAVE ${offer.dispatchWave}`
                     : offer.dispatchSource === 'MANUAL_ADMIN'
-                      ? `MANUAL DISPATCH · ${offer.orderCategory}`
+                      ? `ASSIGNED DISPATCH · ${offer.orderCategory}`
                       : `NEW ${offer.orderCategory} OFFER · WAVE ${offer.dispatchWave}`}
                 </Text>
                 <Text style={styles.orderTitle}>{offer.orderNumber}</Text>
@@ -145,7 +178,7 @@ export function OfferModal({
                 <Clock
                   size={15}
                   color={isUrgent ? NITOSI_COLORS.red : NITOSI_COLORS.obsidian}
-                  strokeWidth={2.2}
+                  strokeWidth={2}
                 />
                 <Text style={[styles.timerText, isUrgent && styles.timerTextUrgent]}>
                   {secondsLeft}s
@@ -155,23 +188,23 @@ export function OfferModal({
 
             {offer.isEmergencyRescue ? (
               <View style={styles.rescueBanner}>
-                <AlertTriangle size={16} color={NITOSI_COLORS.red} strokeWidth={2.2} />
+                <AlertTriangle size={16} color={NITOSI_COLORS.red} strokeWidth={2} />
                 <Text style={styles.rescueBannerText}>
-                  Backup courier needed immediately for an SOS handover in {offer.pickupBusinessArea}.
+                  Backup rider needed immediately for an SOS handover in {offer.pickupBusinessArea}.
                 </Text>
               </View>
             ) : null}
 
             {offer.orderCategory === 'PHARMACY' ? (
               <View style={styles.pharmacyRow}>
-                <ShieldCheck size={15} color={NITOSI_COLORS.sageDark} strokeWidth={2.2} />
+                <ShieldCheck size={15} color={NITOSI_COLORS.sageDark} strokeWidth={2} />
                 <Text style={styles.pharmacyText}>
                   Verified Community Pharmacy · Pharmacist Approved
                 </Text>
               </View>
             ) : null}
 
-            {/* Tier 2: Pay, Road ETA & Distance Strip */}
+            {/* Tier 2: Hairline-Separated Pay, Road ETA & Distance Strip */}
             <View style={styles.statsStrip}>
               <View style={styles.statCell}>
                 <Text style={styles.statLabel}>RIDER PAY</Text>
@@ -179,7 +212,7 @@ export function OfferModal({
               </View>
               <View style={styles.statDivider} />
               <View style={styles.statCell}>
-                <Text style={styles.statLabel}>ROAD ETA</Text>
+                <Text style={styles.statLabel}>PICKUP ETA</Text>
                 <Text style={styles.statValue}>{pickupMins} min</Text>
               </View>
               <View style={styles.statDivider} />
@@ -189,8 +222,10 @@ export function OfferModal({
               </View>
             </View>
 
-            {/* Tier 3: Pickup to Drop-off Route Timeline */}
-            <View style={styles.routeCard}>
+            <HairlineDivider />
+
+            {/* Tier 3: Pickup to Drop-off Vertical Timeline */}
+            <View style={styles.routeTimeline}>
               <View style={styles.stopRow}>
                 <View style={styles.timelineCol}>
                   <View style={[styles.timelineDot, styles.dotPickup]} />
@@ -214,7 +249,7 @@ export function OfferModal({
               </View>
             </View>
 
-            {/* Tier 4: Action Hierarchy */}
+            {/* Tier 4: Mistake-Proof Separated Action Hierarchy */}
             <View style={styles.actions}>
               <ActionButton
                 label={
@@ -222,7 +257,9 @@ export function OfferModal({
                     ? 'Offer Expired — Checking Next Wave'
                     : 'Accept Delivery Offer'
                 }
-                onPress={handleAccept}
+                onPress={() => {
+                  handleAccept().catch(() => {});
+                }}
                 variant={offer.isEmergencyRescue ? 'dangerSolid' : 'primary'}
                 loading={submitting === 'accept'}
                 disabled={isExpiredLocally || submitting !== null}
@@ -231,8 +268,10 @@ export function OfferModal({
               <View style={styles.secondaryActions}>
                 <View style={{ flex: 1 }}>
                   <ActionButton
-                    label="Decline"
-                    onPress={handleDecline}
+                    label="Decline Offer"
+                    onPress={() => {
+                      handleDecline().catch(() => {});
+                    }}
                     variant="secondary"
                     size="sm"
                     loading={submitting === 'decline'}
@@ -255,6 +294,8 @@ export function OfferModal({
   );
 }
 
+const ANDROID_TEXT_BASE = Platform.OS === 'android' ? { includeFontPadding: false } : {};
+
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
@@ -271,12 +312,12 @@ const styles = StyleSheet.create({
     paddingTop: 10,
   },
   sheetRescue: {
-    borderTopWidth: 4,
+    borderTopWidth: 3,
     borderTopColor: NITOSI_COLORS.red,
   },
   handle: {
     alignSelf: 'center',
-    width: 38,
+    width: 36,
     height: 4,
     borderRadius: 2,
     backgroundColor: NITOSI_COLORS.borderStrong,
@@ -312,7 +353,7 @@ const styles = StyleSheet.create({
   timerBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
     backgroundColor: NITOSI_COLORS.white,
     borderWidth: 1,
     borderColor: NITOSI_COLORS.borderStrong,
@@ -325,8 +366,10 @@ const styles = StyleSheet.create({
     borderColor: NITOSI_COLORS.red,
   },
   timerText: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 15,
-    fontWeight: '800',
+    fontWeight: '700',
     fontVariant: ['tabular-nums'],
     color: NITOSI_COLORS.obsidian,
   },
@@ -340,15 +383,17 @@ const styles = StyleSheet.create({
     gap: 8,
     backgroundColor: NITOSI_COLORS.redBg,
     borderWidth: 1,
-    borderColor: 'rgba(184, 51, 42, 0.35)',
+    borderColor: 'rgba(184, 51, 42, 0.3)',
     borderRadius: NITOSI_RADII.md,
     padding: 11,
   },
   rescueBannerText: {
+    ...ANDROID_TEXT_BASE,
     flex: 1,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 13,
     lineHeight: 18,
-    fontWeight: '700',
+    fontWeight: '600',
     color: NITOSI_COLORS.red,
   },
   pharmacyRow: {
@@ -358,20 +403,23 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   pharmacyText: {
+    ...ANDROID_TEXT_BASE,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 12.5,
     fontWeight: '600',
     color: NITOSI_COLORS.sageDark,
   },
   statsStrip: {
     marginTop: 14,
+    marginBottom: 14,
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: NITOSI_COLORS.white,
     borderWidth: 1,
     borderColor: NITOSI_COLORS.border,
-    borderRadius: NITOSI_RADII.lg,
-    paddingVertical: 13,
-    paddingHorizontal: 12,
+    borderRadius: NITOSI_RADII.md + 2,
+    paddingVertical: 12,
+    paddingHorizontal: 10,
   },
   statCell: {
     flex: 1,
@@ -400,13 +448,9 @@ const styles = StyleSheet.create({
     color: NITOSI_COLORS.obsidian,
     marginTop: 3,
   },
-  routeCard: {
-    marginTop: 12,
-    backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: NITOSI_RADII.lg,
-    padding: 15,
+  routeTimeline: {
+    paddingTop: 14,
+    paddingHorizontal: 2,
   },
   stopRow: {
     flexDirection: 'row',
@@ -458,7 +502,7 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   actions: {
-    marginTop: 16,
+    marginTop: 18,
     gap: 10,
   },
   secondaryActions: {

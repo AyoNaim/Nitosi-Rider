@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
-  BackHandler,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -25,8 +24,9 @@ import {
   ShieldCheck,
   User,
 } from 'lucide-react-native';
-import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
+import { NITOSI_COLORS, NITOSI_FONTS, NITOSI_RADII, NITOSI_TYPOGRAPHY } from '../theme/tokens';
 import { ApiRequestError, riderApi } from '../lib/api';
+import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBack';
 import { useNotify } from '../notifications';
 import { NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { FormField } from '../components/FormField';
@@ -95,10 +95,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
     return true;
   };
 
-  useEffect(() => {
-    const sub = BackHandler.addEventListener('hardwareBackPress', handleBackNavigation);
-    return () => sub.remove();
-  });
+  useHardwareBackHandler(handleBackNavigation, { priority: BACK_PRIORITY.SCREEN });
 
   const validateStepOne = (): boolean => {
     const nextErrors: typeof fieldErrors = {};
@@ -152,100 +149,82 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
     setSubmitting(true);
     setUploadProgress(0.08);
     try {
-      if (!accountCreatedRef.current) {
-        setPhaseLabel('Creating your courier profile...');
-        await riderApi.registerRider({
-          fullName: fullName.trim(),
-          email: email.trim(),
-          phone: phone.trim().replace(/\s+/g, ' '),
-          password,
-        });
-        accountCreatedRef.current = true;
-        setAccountCreated(true);
-      }
+      await notify.promise(
+        async () => {
+          if (!accountCreatedRef.current) {
+            setPhaseLabel('Creating your courier profile...');
+            await riderApi.registerRider({
+              fullName: fullName.trim(),
+              email: email.trim(),
+              phone: phone.trim().replace(/\s+/g, ' '),
+              password,
+            });
+            accountCreatedRef.current = true;
+            setAccountCreated(true);
+          }
 
-      if (uploadedPhotoUriRef.current !== selectedPhoto.uri) {
-        setPhaseLabel('Uploading vehicle photograph...');
-        setUploadProgress(0.22);
-        await riderApi.uploadVehiclePhotoFromUri(
-          selectedPhoto.uri,
-          selectedPhoto.mimeType,
-          selectedPhoto.filename,
-          (fraction) => setUploadProgress(Math.max(0.22, Math.min(0.92, fraction))),
-          uploadIdempotencyKeyRef.current,
-        );
-        uploadedPhotoUriRef.current = selectedPhoto.uri;
-      }
+          if (uploadedPhotoUriRef.current !== selectedPhoto.uri) {
+            setPhaseLabel('Uploading vehicle photograph...');
+            setUploadProgress(0.22);
+            await riderApi.uploadVehiclePhotoFromUri(
+              selectedPhoto.uri,
+              selectedPhoto.mimeType,
+              selectedPhoto.filename,
+              (fraction) => setUploadProgress(Math.max(0.22, Math.min(0.92, fraction))),
+              uploadIdempotencyKeyRef.current,
+            );
+            uploadedPhotoUriRef.current = selectedPhoto.uri;
+          }
 
-      setPhaseLabel('Submitting application for verification...');
-      setUploadProgress(0.96);
-      await riderApi.submitVerification();
-      setUploadProgress(1);
-
-      notify.success('Application submitted for verification.', {
-        dedupeKey: 'reg-submit-success',
-        haptic: true,
-      });
-      await onRegistered();
-    } catch (err) {
-      setUploadFailed(true);
-      if (err instanceof ApiRequestError) {
-        if (err.status === 409) {
-          notify.warning(
-            err.message ||
-              'An account with this email already exists. Sign in with your existing password or Google account.',
-            {
-              title: 'Account already exists',
-              dedupeKey: 'reg-submit-error',
-              persistent: true,
+          setPhaseLabel('Submitting application for verification...');
+          setUploadProgress(0.96);
+          await riderApi.submitVerification();
+          setUploadProgress(1);
+          await onRegistered();
+        },
+        {
+          loading: 'Submitting rider application…',
+          success: 'Application submitted for verification.',
+          error: (err) => {
+            if (err instanceof ApiRequestError) {
+              if (err.status === 409) {
+                return {
+                  message:
+                    err.message ||
+                    'An account with this email already exists. Sign in with your existing password or Google account.',
+                  action: { label: 'Sign In', onPress: onBackToLogin },
+                };
+              }
+              if (
+                err.status === 413 ||
+                err.code === 'UNSUPPORTED_IMAGE_FORMAT' ||
+                err.code === 'MIME_MISMATCH' ||
+                err.code === 'EMPTY_FILE'
+              ) {
+                return { message: err.message };
+              }
+            }
+            return {
+              message:
+                err instanceof Error
+                  ? err.message
+                  : 'Could not complete your application. Check your connection and try again.',
               action: {
-                label: 'Sign In',
-                onPress: onBackToLogin,
+                label: 'Retry',
+                onPress: () => {
+                  handleSubmitApplication().catch(() => {});
+                },
               },
-            },
-          );
-        } else if (
-          err.status === 413 ||
-          err.code === 'UNSUPPORTED_IMAGE_FORMAT' ||
-          err.code === 'MIME_MISMATCH' ||
-          err.code === 'EMPTY_FILE'
-        ) {
-          notify.error(err.message, {
-            title: 'Photo issue',
-            dedupeKey: 'reg-photo-error',
-            haptic: true,
-          });
-        } else {
-          notify.error(err.message, {
-            title: 'Submission failed',
-            dedupeKey: 'reg-submit-error',
-            haptic: true,
-            action: {
-              label: 'Retry',
-              onPress: () => {
-                handleSubmitApplication().catch(() => {});
-              },
-            },
-          });
-        }
-      } else {
-        notify.error(
-          err instanceof Error
-            ? err.message
-            : 'Could not complete your application. Check your connection and try again.',
-          {
-            title: 'Submission failed',
-            dedupeKey: 'reg-submit-error',
-            haptic: true,
-            action: {
-              label: 'Retry',
-              onPress: () => {
-                handleSubmitApplication().catch(() => {});
-              },
-            },
+            };
           },
-        );
-      }
+        },
+        {
+          dedupeKey: 'reg-submit',
+          fallbackErrorMessage: 'Could not complete your application. Check your connection and try again.',
+        },
+      );
+    } catch {
+      setUploadFailed(true);
     } finally {
       setSubmitting(false);
       setPhaseLabel('');
@@ -392,14 +371,12 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
                   <View style={styles.vehicleModeBlock}>
                     <Text style={styles.modeHeading}>Delivery Mode</Text>
                     <View style={styles.modeCard}>
-                      <View style={styles.modeIconWrap}>
-                        <Bike size={20} color={NITOSI_COLORS.terracottaDark} />
-                      </View>
+                      <Bike size={19} color={NITOSI_COLORS.obsidian} strokeWidth={1.9} />
                       <View style={styles.modeCopy}>
                         <Text style={styles.modeTitle}>Motorcycle</Text>
                         <Text style={styles.modeSub}>Supported vehicle for Osogbo courier dispatch</Text>
                       </View>
-                      <CheckCircle2 size={18} color={NITOSI_COLORS.sageDark} />
+                      <CheckCircle2 size={18} color={NITOSI_COLORS.sageDark} strokeWidth={2} />
                     </View>
                   </View>
 
@@ -572,17 +549,13 @@ const styles = StyleSheet.create({
     marginBottom: 20,
   },
   heading: {
-    fontSize: 28,
-    lineHeight: 34,
-    fontWeight: '800',
-    letterSpacing: -0.6,
-    color: NITOSI_COLORS.obsidian,
+    ...NITOSI_TYPOGRAPHY.titleHero,
     marginBottom: 8,
   },
   subtitle: {
+    ...NITOSI_TYPOGRAPHY.body,
     fontSize: 15,
     lineHeight: 22,
-    color: NITOSI_COLORS.charcoal,
   },
   formSurface: {
     backgroundColor: NITOSI_COLORS.boneElevated,
@@ -596,9 +569,7 @@ const styles = StyleSheet.create({
     marginBottom: 20,
   },
   modeHeading: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: NITOSI_COLORS.obsidian,
+    ...NITOSI_TYPOGRAPHY.label,
     marginBottom: 8,
   },
   modeCard: {
@@ -606,29 +577,23 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
     backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1.5,
-    borderColor: NITOSI_COLORS.obsidian,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.borderStrong,
     borderRadius: NITOSI_RADII.md,
     paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  modeIconWrap: {
-    width: 38,
-    height: 38,
-    borderRadius: NITOSI_RADII.sm,
-    backgroundColor: NITOSI_COLORS.terracottaSoft,
-    alignItems: 'center',
-    justifyContent: 'center',
+    paddingVertical: 13,
   },
   modeCopy: {
     flex: 1,
   },
   modeTitle: {
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: '600',
     color: NITOSI_COLORS.obsidian,
   },
   modeSub: {
+    fontFamily: NITOSI_FONTS.regular,
     fontSize: 12,
     color: NITOSI_COLORS.muted,
     marginTop: 1,

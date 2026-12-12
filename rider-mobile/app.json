@@ -22,6 +22,10 @@
       "backgroundColor": "#EDE9DF",
       "resizeMode": "contain"
     },
+    "androidNavigationBar": {
+      "backgroundColor": "#EDE9DF",
+      "barStyle": "dark-content"
+    },
     "android": {
       "package": "com.nitosi.rider",
       "versionCode": 1,

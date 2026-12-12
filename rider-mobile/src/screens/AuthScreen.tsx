@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
-  BackHandler,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -15,9 +14,10 @@ import {
   View,
 } from 'react-native';
 import { ArrowRight, HelpCircle, Lock, Mail } from 'lucide-react-native';
-import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
+import { NITOSI_COLORS, NITOSI_FONTS, NITOSI_RADII, NITOSI_TYPOGRAPHY } from '../theme/tokens';
 import { ApiRequestError, riderApi } from '../lib/api';
 import { startGoogleOAuthFlow } from '../lib/authClient';
+import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBack';
 import { useNotify } from '../notifications';
 import { GoogleMarkIcon, NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { FormField } from '../components/FormField';
@@ -42,26 +42,26 @@ export function AuthScreen({
   const [troubleOpen, setTroubleOpen] = useState(false);
 
   const passwordRef = useRef<TextInput>(null);
-  const fadeAnim = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(12)).current;
+  const fadeAnim = useRef(new Animated.Value(0.94)).current;
+  const slideAnim = useRef(new Animated.Value(6)).current;
 
   useEffect(() => {
     Animated.parallel([
-      Animated.timing(fadeAnim, { toValue: 1, duration: 240, useNativeDriver: true }),
-      Animated.timing(slideAnim, { toValue: 0, duration: 240, useNativeDriver: true }),
+      Animated.timing(fadeAnim, { toValue: 1, duration: 180, useNativeDriver: true }),
+      Animated.timing(slideAnim, { toValue: 0, duration: 180, useNativeDriver: true }),
     ]).start();
   }, [fadeAnim, slideAnim]);
 
-  useEffect(() => {
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+  useHardwareBackHandler(
+    () => {
       if (troubleOpen) {
         setTroubleOpen(false);
         return true;
       }
       return false;
-    });
-    return () => sub.remove();
-  }, [troubleOpen]);
+    },
+    { enabled: troubleOpen, priority: BACK_PRIORITY.INLINE_PANEL },
+  );
 
   const busy = loadingMode !== null;
 
@@ -97,20 +97,41 @@ export function AuthScreen({
 
     setLoadingMode('EMAIL');
     try {
-      await riderApi.login(email.trim(), password);
-      notify.success('Signed in to Nítòsí Rider.', { dedupeKey: 'auth-login' });
-      await onSignedIn();
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Unable to sign in. Check your credentials and try again.';
-      const isNetworkErr =
-        err instanceof ApiRequestError && (err.status === 0 || err.status === 408 || err.status >= 500);
-      notify.error(msg, {
-        title: 'Sign-in failed',
-        dedupeKey: 'auth-login-error',
-        haptic: true,
-        action: isNetworkErr ? { label: 'Retry', onPress: handlePasswordLogin } : undefined,
-      });
+      await notify.promise(
+        async () => {
+          await riderApi.login(email.trim(), password);
+          await onSignedIn();
+        },
+        {
+          loading: 'Signing in…',
+          success: 'Signed in to Nítòsí Rider.',
+          error: (err) => {
+            const isNetworkErr =
+              err instanceof ApiRequestError &&
+              (err.status === 0 || err.status === 408 || err.status >= 500);
+            return {
+              message:
+                err instanceof Error
+                  ? err.message
+                  : 'Unable to sign in. Check your credentials and try again.',
+              action: isNetworkErr
+                ? {
+                    label: 'Retry',
+                    onPress: () => {
+                      handlePasswordLogin().catch(() => {});
+                    },
+                  }
+                : undefined,
+            };
+          },
+        },
+        {
+          dedupeKey: 'auth-login',
+          fallbackErrorMessage: 'Unable to sign in. Check your credentials and try again.',
+        },
+      );
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setLoadingMode(null);
     }
@@ -124,31 +145,42 @@ export function AuthScreen({
 
     setLoadingMode('GOOGLE');
     try {
-      const outcome = await startGoogleOAuthFlow();
-      if (!outcome.ok) {
-        const msg = outcome.error || 'Google sign-in did not complete.';
-        if (/cancelled/i.test(msg)) {
-          notify.info(msg, { dedupeKey: 'auth-google-cancel' });
-        } else {
-          notify.error(msg, {
-            title: 'Google sign-in failed',
-            dedupeKey: 'auth-login-error',
-            haptic: true,
-          });
-        }
-      } else {
-        notify.success('Signed in with Google.', { dedupeKey: 'auth-login' });
-        await onSignedIn();
-      }
-    } catch (err) {
-      notify.error(
-        err instanceof Error ? err.message : 'Google sign-in could not be completed.',
+      const outcome = await notify.promise(
+        async () => {
+          const result = await startGoogleOAuthFlow();
+          if (result.ok) {
+            await onSignedIn();
+          }
+          return result;
+        },
         {
-          title: 'Google sign-in failed',
-          dedupeKey: 'auth-login-error',
-          haptic: true,
+          loading: 'Signing in with Google…',
+          isAppError: (res) => {
+            if (!res.ok) {
+              const msg = res.error || 'Google sign-in did not complete.';
+              if (/cancelled/i.test(msg)) return false;
+              return msg;
+            }
+            return false;
+          },
+          success: (res) => (res.ok ? 'Signed in with Google.' : null),
+          error: (err) => ({
+            message: err instanceof Error ? err.message : 'Google sign-in could not be completed.',
+          }),
+        },
+        {
+          dedupeKey: 'auth-login',
+          fallbackErrorMessage: 'Google sign-in could not be completed.',
         },
       );
+
+      if (!outcome.ok && /cancelled/i.test(outcome.error || '')) {
+        notify.info(outcome.error || 'Google sign-in cancelled.', {
+          dedupeKey: 'auth-google-cancel',
+        });
+      }
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setLoadingMode(null);
     }
@@ -172,7 +204,7 @@ export function AuthScreen({
             ]}
           >
             <View style={styles.brandHeader}>
-              <NitosiRiderLogo size="lg" showSubtitle />
+              <NitosiRiderLogo size="lg" layout="horizontal" showSubtitle />
             </View>
 
             <View style={styles.heroBlock}>
@@ -202,7 +234,7 @@ export function AuthScreen({
                 }}
                 onSubmitEditing={() => passwordRef.current?.focus()}
                 error={emailError}
-                leftIcon={<Mail size={18} color={NITOSI_COLORS.muted} />}
+                leftIcon={<Mail size={18} color={NITOSI_COLORS.muted} strokeWidth={1.9} />}
               />
 
               <FormField
@@ -223,7 +255,7 @@ export function AuthScreen({
                 }}
                 onSubmitEditing={handlePasswordLogin}
                 error={passwordError}
-                leftIcon={<Lock size={18} color={NITOSI_COLORS.muted} />}
+                leftIcon={<Lock size={18} color={NITOSI_COLORS.muted} strokeWidth={1.9} />}
               />
 
               <View style={styles.supportRow}>
@@ -233,7 +265,7 @@ export function AuthScreen({
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                   accessibilityRole="button"
                 >
-                  <HelpCircle size={15} color={NITOSI_COLORS.terracottaDark} />
+                  <HelpCircle size={15} color={NITOSI_COLORS.terracottaDark} strokeWidth={1.9} />
                   <Text style={styles.troubleText}>Having trouble signing in?</Text>
                 </TouchableOpacity>
               </View>
@@ -320,7 +352,7 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     justifyContent: 'space-between',
     paddingHorizontal: 22,
-    paddingTop: 28,
+    paddingTop: 24,
     paddingBottom: 28,
   },
   inner: {
@@ -331,30 +363,25 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
   },
   brandHeader: {
-    marginBottom: 28,
+    marginBottom: 26,
   },
   heroBlock: {
-    marginBottom: 22,
+    marginBottom: 20,
   },
   eyebrow: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 1.6,
-    color: NITOSI_COLORS.terracottaDark,
-    marginBottom: 8,
+    ...NITOSI_TYPOGRAPHY.eyebrow,
+    marginBottom: 6,
   },
   heading: {
-    fontSize: 31,
-    lineHeight: 37,
-    fontWeight: '800',
-    letterSpacing: -0.7,
-    color: NITOSI_COLORS.obsidian,
+    ...NITOSI_TYPOGRAPHY.titleHero,
+    fontSize: 29,
+    lineHeight: 35,
     marginBottom: 8,
   },
   supporting: {
+    ...NITOSI_TYPOGRAPHY.body,
     fontSize: 15,
     lineHeight: 22,
-    color: NITOSI_COLORS.charcoal,
   },
   formSurface: {
     backgroundColor: NITOSI_COLORS.boneElevated,
@@ -366,16 +393,17 @@ const styles = StyleSheet.create({
   supportRow: {
     flexDirection: 'row',
     justifyContent: 'flex-end',
-    marginTop: -6,
+    marginTop: -4,
     marginBottom: 14,
   },
   troubleTrigger: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    minHeight: 32,
+    minHeight: 36,
   },
   troubleText: {
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 13,
     fontWeight: '600',
     color: NITOSI_COLORS.terracottaDark,
@@ -389,12 +417,13 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   troubleBody: {
+    fontFamily: NITOSI_FONTS.regular,
     fontSize: 12.5,
     lineHeight: 18,
     color: NITOSI_COLORS.charcoal,
   },
   primaryBtn: {
-    minHeight: 54,
+    minHeight: 52,
     backgroundColor: NITOSI_COLORS.obsidian,
     borderRadius: NITOSI_RADII.md,
     justifyContent: 'center',
@@ -407,8 +436,9 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   primaryBtnText: {
-    fontSize: 16,
-    fontWeight: '700',
+    fontFamily: NITOSI_FONTS.medium,
+    fontSize: 15.5,
+    fontWeight: '600',
     color: NITOSI_COLORS.bone,
     letterSpacing: 0.1,
   },
@@ -418,7 +448,7 @@ const styles = StyleSheet.create({
   dividerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginVertical: 16,
+    marginVertical: 15,
     gap: 12,
   },
   dividerLine: {
@@ -427,17 +457,18 @@ const styles = StyleSheet.create({
     backgroundColor: NITOSI_COLORS.boneBorder,
   },
   dividerText: {
-    fontSize: 12,
+    fontFamily: NITOSI_FONTS.medium,
+    fontSize: 11.5,
     fontWeight: '600',
     color: NITOSI_COLORS.muted,
     textTransform: 'uppercase',
     letterSpacing: 1,
   },
   googleBtn: {
-    minHeight: 52,
+    minHeight: 50,
     backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1.5,
-    borderColor: NITOSI_COLORS.boneBorder,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.borderStrong,
     borderRadius: NITOSI_RADII.md,
     justifyContent: 'center',
     alignItems: 'center',
@@ -449,8 +480,9 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   googleBtnText: {
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 15,
-    fontWeight: '700',
+    fontWeight: '600',
     color: NITOSI_COLORS.obsidian,
   },
   footer: {
@@ -459,20 +491,22 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     flexWrap: 'wrap',
     gap: 6,
-    marginTop: 26,
+    marginTop: 24,
     paddingTop: 8,
   },
   footerLabel: {
+    fontFamily: NITOSI_FONTS.regular,
     fontSize: 14,
     color: NITOSI_COLORS.charcoal,
   },
   footerActionBtn: {
-    minHeight: 36,
+    minHeight: 40,
     justifyContent: 'center',
   },
   footerAction: {
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 14,
-    fontWeight: '800',
+    fontWeight: '700',
     color: NITOSI_COLORS.terracottaDark,
   },
 });

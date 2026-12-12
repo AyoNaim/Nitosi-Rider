@@ -13,6 +13,7 @@ import {
   NITOSI_TYPOGRAPHY,
 } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBack';
 import { useNotify } from '../notifications';
 import { ActionButton, HairlineSurface, ScreenHeader, SectionHeader } from '../components/ui';
 import type { RiderDeliveryHistoryItem } from '../types';
@@ -23,6 +24,13 @@ interface HistoryEarningsScreenProps {
 
 export function HistoryEarningsScreen({ onBack }: HistoryEarningsScreenProps) {
   const notify = useNotify();
+  useHardwareBackHandler(
+    () => {
+      onBack();
+      return true;
+    },
+    { priority: BACK_PRIORITY.SCREEN },
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<RiderDeliveryHistoryItem[]>([]);

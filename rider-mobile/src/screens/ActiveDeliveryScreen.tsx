@@ -101,25 +101,43 @@ export function ActiveDeliveryScreen({
     notify.dismissByKey('delivery-action-error');
     setBusyAction(true);
     try {
-      await apiCall();
-      await onRefresh();
-      notify.success(successMessage, {
-        dedupeKey: 'delivery-stage',
-        haptic: hapticSuccess,
-      });
-    } catch (err) {
       if (!networkConnected) {
-        await enqueueOfflineDeliveryAction(offlineFallback.path, 'POST', offlineFallback.body);
-        notify.warning('Saved offline. Will sync automatically when connected.', {
-          title: 'Queued offline',
-          dedupeKey: 'delivery-offline-queue',
-        });
-      } else {
-        notify.error(err instanceof Error ? err.message : 'Unable to update delivery stage.', {
-          dedupeKey: 'delivery-action-error',
-          haptic: true,
-        });
+        try {
+          await apiCall();
+          await onRefresh();
+          notify.success(successMessage, {
+            dedupeKey: 'delivery-stage',
+            haptic: hapticSuccess,
+          });
+        } catch {
+          await enqueueOfflineDeliveryAction(offlineFallback.path, 'POST', offlineFallback.body);
+          notify.warning('Saved offline. Will sync automatically when connected.', {
+            title: 'Queued offline',
+            dedupeKey: 'delivery-offline-queue',
+          });
+        }
+        return;
       }
+
+      await notify.promise(
+        async () => {
+          await apiCall();
+          await onRefresh();
+        },
+        {
+          loading: 'Updating delivery status…',
+          success: { message: successMessage, haptic: hapticSuccess },
+          error: (err) => ({
+            message: err instanceof Error ? err.message : 'Unable to update delivery stage.',
+          }),
+        },
+        {
+          dedupeKey: 'delivery-stage',
+          fallbackErrorMessage: 'Unable to update delivery stage.',
+        },
+      );
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setBusyAction(false);
     }
@@ -135,16 +153,27 @@ export function ActiveDeliveryScreen({
     setBusyAction(true);
     notify.dismissByKey('issue-error');
     try {
-      await riderApi.reportIssue(delivery.deliveryId, issueType, issueDetails.trim());
-      setIssueOpen(false);
-      setIssueDetails('');
-      await onRefresh();
-      notify.success('Issue report sent to Nítòsí operations.', { dedupeKey: 'issue-sent' });
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : 'Could not report delivery issue.', {
-        dedupeKey: 'issue-error',
-        haptic: true,
-      });
+      await notify.promise(
+        async () => {
+          await riderApi.reportIssue(delivery.deliveryId, issueType, issueDetails.trim());
+          setIssueOpen(false);
+          setIssueDetails('');
+          await onRefresh();
+        },
+        {
+          loading: 'Sending issue report…',
+          success: 'Issue report sent to Nítòsí operations.',
+          error: (err) => ({
+            message: err instanceof Error ? err.message : 'Could not report delivery issue.',
+          }),
+        },
+        {
+          dedupeKey: 'delivery-issue',
+          fallbackErrorMessage: 'Could not report delivery issue.',
+        },
+      );
+    } catch {
+      // Handled visually via notify.promise
     } finally {
       setBusyAction(false);
     }
@@ -373,7 +402,15 @@ export function ActiveDeliveryScreen({
         </TouchableOpacity>
       </View>
 
-      <Modal visible={issueOpen} transparent animationType="fade" statusBarTranslucent>
+      <Modal
+        visible={issueOpen}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => {
+          if (!busyAction) setIssueOpen(false);
+        }}
+      >
         <View style={styles.issueBackdrop}>
           <NotificationViewport modalId="delivery-issue-modal" active={issueOpen} />
           <View style={styles.issueCard}>

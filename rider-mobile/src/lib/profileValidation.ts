@@ -71,6 +71,19 @@ export function hasVehicleDetailsChanged(values: RiderProfileFormValues, current
   return plateChanged || modelChanged;
 }
 
+export function hasProfileFormChanges(values: RiderProfileFormValues, current: RiderProfile): boolean {
+  return (
+    collapseSpaces(values.fullName) !== collapseSpaces(current.fullName || '') ||
+    collapseSpaces(values.phone) !== collapseSpaces(current.phone || '') ||
+    collapseSpaces(values.residentialAddress) !== collapseSpaces(current.residentialAddress || '') ||
+    values.operatingArea.trim() !== (current.operatingArea || 'Oke-Fia').trim() ||
+    values.plateNumber.trim().toUpperCase() !== (current.plateNumber || '').trim().toUpperCase() ||
+    collapseSpaces(values.vehicleModel) !== collapseSpaces(current.vehicleModel || 'Motorcycle') ||
+    collapseSpaces(values.emergencyContactName) !== collapseSpaces(current.emergencyContactName || '') ||
+    collapseSpaces(values.emergencyContactPhone) !== collapseSpaces(current.emergencyContactPhone || '')
+  );
+}
+
 export function validateRiderProfileForm(
   values: RiderProfileFormValues,
   current: RiderProfile,

@@ -9182,7 +9182,9 @@ async function updateRiderProfile(riderId, userId, patch) {
   await withTransaction(async (tx) => {
     const current = await tx.queryOne("SELECT * FROM rider_profiles WHERE id = $1 LIMIT 1", [riderId]);
     if (!current) throw new NotFoundError("Rider profile not found.");
-    const vehicleChanged = patch.plateNumber && patch.plateNumber.toUpperCase() !== current.plate_number || patch.vehicleModel && patch.vehicleModel !== current.vehicle_model;
+    const nextPlateNumber = patch.plateNumber !== void 0 ? patch.plateNumber.trim().toUpperCase() : current.plate_number;
+    const nextVehicleModel = patch.vehicleModel !== void 0 ? patch.vehicleModel.trim() : current.vehicle_model;
+    const vehicleChanged = nextPlateNumber !== (current.plate_number || "").trim().toUpperCase() || nextVehicleModel !== (current.vehicle_model || "").trim();
     const nextStatus = vehicleChanged && current.verification_status === "APPROVED" ? "PENDING_REVIEW" : current.verification_status;
     const nextAvailability = vehicleChanged && current.verification_status === "APPROVED" ? "OFFLINE" : void 0;
     await tx.execute(
@@ -9204,8 +9206,8 @@ async function updateRiderProfile(riderId, userId, patch) {
         patch.phone ?? current.phone,
         patch.residentialAddress ?? current.residential_address,
         patch.operatingArea ?? current.operating_area,
-        patch.plateNumber ? patch.plateNumber.toUpperCase() : current.plate_number,
-        patch.vehicleModel ?? current.vehicle_model,
+        nextPlateNumber,
+        nextVehicleModel,
         patch.emergencyContactName ?? current.emergency_contact_name,
         patch.emergencyContactPhone ?? current.emergency_contact_phone,
         nextStatus,
@@ -12996,6 +12998,15 @@ var OSOGBO_AREAS = [
   "Ring Road / Lameco",
   "Osunjela"
 ];
+var OSOGBO_OPERATING_AREAS = [
+  "Oke-Fia",
+  "Olaiya",
+  "Oja Oba",
+  "Alekuwodo",
+  "Dada Estate",
+  "Ring Road / Lameco",
+  "Osunjela"
+];
 var ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 var entityIdSchema = z.string().trim().min(1, "Identifier is required").max(128, "Identifier is too long").regex(ENTITY_ID_REGEX, "Invalid identifier format");
 var optionalEntityIdSchema = z.preprocess(
@@ -13027,10 +13038,48 @@ var registerMerchantSchema = z.object({
   pcnLicenseRef: z.string().trim().max(80).optional().default(""),
   superintendentPharmacist: z.string().trim().max(100).optional().default("")
 });
+function normalizeCollapsedWhitespace(value) {
+  return value.trim().replace(/\s+/g, " ");
+}
+function isValidNigerianPhoneNumber(value) {
+  const normalized = normalizeCollapsedWhitespace(value);
+  const digits = normalized.replace(/[^\d]/g, "");
+  return normalized.length <= 24 && digits.length >= 10 && digits.length <= 15;
+}
+function optionalTrimmedStringWhenPresent(schema) {
+  return z.preprocess(
+    (val) => {
+      if (val === void 0 || val === null) return void 0;
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        return trimmed === "" ? void 0 : trimmed;
+      }
+      return val;
+    },
+    schema.optional()
+  );
+}
+var optionalRiderPhoneWhenPresent = z.preprocess(
+  (val) => {
+    if (val === void 0 || val === null) return void 0;
+    if (typeof val === "string") {
+      const normalized = normalizeCollapsedWhitespace(val);
+      return normalized === "" ? void 0 : normalized;
+    }
+    return val;
+  },
+  z.string().refine(isValidNigerianPhoneNumber, {
+    message: "Enter a valid 10\u201315 digit emergency contact phone number."
+  }).optional()
+);
 var registerRiderSchema = z.object({
   fullName: z.string().trim().min(2, "Enter your full legal name").max(100),
   email: z.string().trim().email("Enter a valid email address").max(160),
-  phone: z.string().trim().transform((v) => v.replace(/\s+/g, " ")).pipe(z.string().min(10, "Enter a valid Nigerian phone number").max(24, "Phone number is too long (max 24 characters).")),
+  phone: z.string().trim().transform((v) => v.replace(/\s+/g, " ")).pipe(
+    z.string().refine(isValidNigerianPhoneNumber, {
+      message: "Enter a valid Nigerian phone number (10\u201315 digits)."
+    })
+  ),
   password: z.string().min(8, "Password must be at least 8 characters").max(128).optional(),
   residentialAddress: z.string().trim().max(240).optional().default(""),
   operatingArea: z.string().trim().min(2, "Select your preferred Osogbo operating area").max(60).optional().default("Oke-Fia"),
@@ -13038,17 +13087,30 @@ var registerRiderSchema = z.object({
   plateNumber: z.string().trim().max(24).optional().default(""),
   vehicleModel: z.string().trim().max(80).optional().default("Motorcycle"),
   emergencyContactName: z.string().trim().max(100).optional().default(""),
-  emergencyContactPhone: z.string().trim().max(20).optional().default("")
+  emergencyContactPhone: z.string().trim().max(24).optional().default("")
 });
 var updateRiderProfileSchema = z.object({
-  fullName: z.string().trim().min(2).max(100).optional(),
-  phone: z.string().trim().min(10).max(20).optional(),
-  residentialAddress: z.string().trim().min(5).max(240).optional(),
-  operatingArea: z.string().trim().min(2).max(60).optional(),
-  plateNumber: z.string().trim().min(4).max(24).optional(),
-  vehicleModel: z.string().trim().min(2).max(80).optional(),
-  emergencyContactName: z.string().trim().min(2).max(100).optional(),
-  emergencyContactPhone: z.string().trim().min(10).max(20).optional()
+  fullName: z.string().trim().min(2, "Enter your full legal name (at least 2 characters).").max(100, "Full name must be 100 characters or fewer.").optional(),
+  phone: z.string().trim().transform(normalizeCollapsedWhitespace).pipe(
+    z.string().refine(isValidNigerianPhoneNumber, {
+      message: "Enter a valid Nigerian phone number (10\u201315 digits)."
+    })
+  ).optional(),
+  residentialAddress: optionalTrimmedStringWhenPresent(
+    z.string().min(5, "Residential address must be at least 5 characters.").max(240, "Residential address must be 240 characters or fewer.")
+  ),
+  operatingArea: z.string().trim().refine(
+    (val) => OSOGBO_OPERATING_AREAS.includes(val),
+    { message: "Select a valid Osogbo operating area." }
+  ).optional(),
+  plateNumber: optionalTrimmedStringWhenPresent(
+    z.string().min(4, "Plate number must be at least 4 characters.").max(24, "Plate number must be 24 characters or fewer.")
+  ),
+  vehicleModel: z.string().trim().min(2, "Enter your motorcycle model (at least 2 characters).").max(80, "Motorcycle model must be 80 characters or fewer.").optional(),
+  emergencyContactName: optionalTrimmedStringWhenPresent(
+    z.string().min(2, "Emergency contact name must be at least 2 characters.").max(100, "Emergency contact name must be 100 characters or fewer.")
+  ),
+  emergencyContactPhone: optionalRiderPhoneWhenPresent
 });
 var riderLocationUpdateSchema = z.object({
   latitude: z.number().min(-90).max(90),

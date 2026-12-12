@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  BackHandler,
   ScrollView,
   StyleSheet,
   Text,
@@ -11,6 +10,7 @@ import {
 import { AlertTriangle, ArrowLeft, LogOut, ShieldCheck } from 'lucide-react-native';
 import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
 import { riderApi } from '../lib/api';
+import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBack';
 import { useNotify } from '../notifications';
 import { NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { VehiclePhotoUploader, type SelectedVehiclePhoto } from '../components/VehiclePhotoUploader';
@@ -57,15 +57,17 @@ export function VehicleVerificationScreen({
     };
   }, [latestDoc?.id]);
 
-  useEffect(() => {
-    if (!onBack) return;
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+  useHardwareBackHandler(
+    () => {
       if (uploading) return true;
-      onBack();
-      return true;
-    });
-    return () => sub.remove();
-  }, [onBack, uploading]);
+      if (onBack) {
+        onBack();
+        return true;
+      }
+      return false;
+    },
+    { enabled: uploading || Boolean(onBack), priority: BACK_PRIORITY.SCREEN },
+  );
 
   const needsVerificationSubmit =
     rider.verificationStatus === 'NOT_SUBMITTED' || rider.verificationStatus === 'REJECTED';
@@ -87,46 +89,52 @@ export function VehicleVerificationScreen({
     setUploading(true);
     setUploadProgress(0.12);
     try {
-      if (selectedPhoto && uploadedPhotoUriRef.current !== selectedPhoto.uri) {
-        await riderApi.uploadVehiclePhotoFromUri(
-          selectedPhoto.uri,
-          selectedPhoto.mimeType,
-          selectedPhoto.filename,
-          (fraction) => setUploadProgress(Math.max(0.18, Math.min(0.92, fraction))),
-          uploadIdempotencyKeyRef.current,
-        );
-        uploadedPhotoUriRef.current = selectedPhoto.uri;
-        setUploadedConfirmed(true);
-      }
+      await notify.promise(
+        async () => {
+          if (selectedPhoto && uploadedPhotoUriRef.current !== selectedPhoto.uri) {
+            await riderApi.uploadVehiclePhotoFromUri(
+              selectedPhoto.uri,
+              selectedPhoto.mimeType,
+              selectedPhoto.filename,
+              (fraction) => setUploadProgress(Math.max(0.18, Math.min(0.92, fraction))),
+              uploadIdempotencyKeyRef.current,
+            );
+            uploadedPhotoUriRef.current = selectedPhoto.uri;
+            setUploadedConfirmed(true);
+          }
 
-      if (needsVerificationSubmit || selectedPhoto) {
-        if (rider.verificationStatus !== 'APPROVED') {
-          await riderApi.submitVerification();
-        }
-      }
+          if (needsVerificationSubmit || selectedPhoto) {
+            if (rider.verificationStatus !== 'APPROVED') {
+              await riderApi.submitVerification();
+            }
+          }
 
-      setUploadProgress(1);
-      notify.success('Vehicle photograph submitted for review.', {
-        dedupeKey: 'vehicle-submit-success',
-        haptic: true,
-      });
-      await onRefresh();
-    } catch (err) {
-      setUploadFailed(true);
-      notify.error(
-        err instanceof Error ? err.message : 'Could not upload motorcycle photograph. Please try again.',
+          setUploadProgress(1);
+          await onRefresh();
+        },
         {
-          title: 'Upload failed',
-          dedupeKey: 'vehicle-upload-error',
-          haptic: true,
-          action: {
-            label: 'Retry',
-            onPress: () => {
-              handleSubmit().catch(() => {});
+          loading: 'Uploading vehicle photograph…',
+          success: 'Vehicle photograph submitted for review.',
+          error: (err) => ({
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Could not upload motorcycle photograph. Please try again.',
+            action: {
+              label: 'Retry',
+              onPress: () => {
+                handleSubmit().catch(() => {});
+              },
             },
-          },
+          }),
+        },
+        {
+          dedupeKey: 'vehicle-submit',
+          fallbackErrorMessage: 'Could not upload motorcycle photograph. Please try again.',
         },
       );
+    } catch {
+      setUploadFailed(true);
     } finally {
       setUploading(false);
     }

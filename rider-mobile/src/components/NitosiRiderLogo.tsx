@@ -1,7 +1,7 @@
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Path, Rect } from 'react-native-svg';
-import { NITOSI_COLORS } from '../theme/tokens';
+import { NITOSI_COLORS, NITOSI_FONTS } from '../theme/tokens';
 
 interface NitosiRiderMarkProps {
   size?: number;
@@ -51,25 +51,42 @@ export function NitosiRiderMark({ size = 44, variant = 'dark' }: NitosiRiderMark
 
 interface NitosiRiderLogoProps {
   size?: 'sm' | 'md' | 'lg';
+  layout?: 'horizontal' | 'vertical';
   showSubtitle?: boolean;
 }
 
-export function NitosiRiderLogo({ size = 'md', showSubtitle = false }: NitosiRiderLogoProps) {
-  const markSize = size === 'sm' ? 36 : size === 'lg' ? 52 : 44;
-  const wordSize = size === 'sm' ? 20 : size === 'lg' ? 28 : 24;
+export function NitosiRiderLogo({
+  size = 'md',
+  layout = 'horizontal',
+  showSubtitle = false,
+}: NitosiRiderLogoProps) {
+  const isVertical = layout === 'vertical';
+  const markSize = size === 'sm' ? 36 : size === 'lg' ? (isVertical ? 64 : 50) : 44;
+  const wordSize = size === 'sm' ? 20 : size === 'lg' ? 27 : 24;
+  const wordLineHeight = Math.round(wordSize * 1.15);
+  const ruleHeight = Math.round(wordSize * 0.68);
 
   return (
-    <View style={styles.lockup}>
+    <View style={[styles.lockup, isVertical && styles.lockupVertical]}>
       <NitosiRiderMark size={markSize} />
-      <View style={styles.wordStack}>
-        <View style={styles.wordRow}>
-          <Text style={[styles.wordmark, { fontSize: wordSize }]}>Nítòsí</Text>
-          <View style={styles.riderRule}>
+      <View style={[styles.wordStack, isVertical && styles.wordStackVertical]}>
+        <View style={[styles.wordRow, isVertical && styles.wordRowVertical]}>
+          <Text
+            style={[
+              styles.wordmark,
+              { fontSize: wordSize, lineHeight: wordLineHeight },
+            ]}
+          >
+            Nítòsí
+          </Text>
+          <View style={[styles.riderRule, { height: ruleHeight }]}>
             <Text style={styles.riderLabel}>RIDER</Text>
           </View>
         </View>
         {showSubtitle ? (
-          <Text style={styles.subtitle}>Osogbo Courier Network</Text>
+          <Text style={[styles.subtitle, isVertical && styles.subtitleVertical]}>
+            Osogbo Courier Network
+          </Text>
         ) : null}
       </View>
     </View>
@@ -102,41 +119,67 @@ export function GoogleMarkIcon({ size = 18 }: { size?: number }) {
   );
 }
 
+const androidTextFix = Platform.OS === 'android' ? { includeFontPadding: false } : {};
+
 const styles = StyleSheet.create({
   lockup: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
   },
+  lockupVertical: {
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 14,
+  },
   wordStack: {
     justifyContent: 'center',
+  },
+  wordStackVertical: {
+    alignItems: 'center',
   },
   wordRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 9,
+  },
+  wordRowVertical: {
+    justifyContent: 'center',
   },
   wordmark: {
-    fontWeight: '800',
+    ...androidTextFix,
+    fontFamily: NITOSI_FONTS.bold,
+    fontWeight: '700',
     color: NITOSI_COLORS.obsidian,
-    letterSpacing: -0.6,
+    letterSpacing: -0.5,
   },
   riderRule: {
     borderLeftWidth: 1.5,
     borderLeftColor: NITOSI_COLORS.terracotta,
-    paddingLeft: 8,
-    paddingVertical: 1,
+    paddingLeft: 9,
+    justifyContent: 'center',
+    marginTop: Platform.OS === 'android' ? 1 : 0,
   },
   riderLabel: {
+    ...androidTextFix,
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 11,
-    fontWeight: '800',
+    lineHeight: 14,
+    fontWeight: '700',
     letterSpacing: 1.8,
     color: NITOSI_COLORS.terracottaDark,
   },
   subtitle: {
-    fontSize: 12,
-    fontWeight: '500',
+    ...androidTextFix,
+    fontFamily: NITOSI_FONTS.regular,
+    fontSize: 12.5,
+    lineHeight: 16,
+    fontWeight: '400',
     color: NITOSI_COLORS.muted,
-    marginTop: 2,
+    marginTop: 4,
+  },
+  subtitleVertical: {
+    textAlign: 'center',
   },
 });

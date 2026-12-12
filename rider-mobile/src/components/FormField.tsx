@@ -1,5 +1,6 @@
 import React, { forwardRef, useState } from 'react';
 import {
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -8,7 +9,7 @@ import {
   type TextInputProps,
 } from 'react-native';
 import { Eye, EyeOff } from 'lucide-react-native';
-import { NITOSI_COLORS, NITOSI_RADII, NITOSI_TYPOGRAPHY } from '../theme/tokens';
+import { NITOSI_COLORS, NITOSI_FONTS, NITOSI_RADII, NITOSI_TYPOGRAPHY } from '../theme/tokens';
 
 interface FormFieldProps extends TextInputProps {
   label: string;
@@ -62,9 +63,9 @@ export const FormField = forwardRef<TextInput, FormFieldProps>(function FormFiel
             accessibilityLabel={revealed ? 'Hide password' : 'Show password'}
           >
             {revealed ? (
-              <EyeOff size={19} color={NITOSI_COLORS.charcoal} />
+              <EyeOff size={18} color={NITOSI_COLORS.charcoal} strokeWidth={1.9} />
             ) : (
-              <Eye size={19} color={NITOSI_COLORS.charcoal} />
+              <Eye size={18} color={NITOSI_COLORS.charcoal} strokeWidth={1.9} />
             )}
           </TouchableOpacity>
         ) : null}
@@ -80,7 +81,7 @@ export const FormField = forwardRef<TextInput, FormFieldProps>(function FormFiel
 
 const styles = StyleSheet.create({
   wrapper: {
-    marginBottom: 15,
+    marginBottom: 14,
   },
   label: {
     ...NITOSI_TYPOGRAPHY.label,
@@ -111,6 +112,8 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
+    ...(Platform.OS === 'android' ? { includeFontPadding: false } : {}),
+    fontFamily: NITOSI_FONTS.regular,
     fontSize: 15,
     fontWeight: '500',
     color: NITOSI_COLORS.obsidian,
@@ -124,6 +127,8 @@ const styles = StyleSheet.create({
   },
   errorText: {
     marginTop: 5,
+    ...(Platform.OS === 'android' ? { includeFontPadding: false } : {}),
+    fontFamily: NITOSI_FONTS.medium,
     fontSize: 12,
     fontWeight: '600',
     lineHeight: 16,
