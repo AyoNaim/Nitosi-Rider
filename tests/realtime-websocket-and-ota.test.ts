@@ -300,7 +300,7 @@ describe('Mobile RiderRealtimeClient & Honest OTA Diagnostics', () => {
 
         build.onLoad({ filter: /stub-auth/, namespace: 'stub-app' }, () => ({
           contents: `
-            export const API_BASE_URL = 'https://nitosi-rider.vercel.app';
+            export const API_BASE_URL = 'https://rider.nitosi.ng';
             export async function getStoredRiderToken() {
               return await globalThis.__NITOSI_TEST_GET_AUTH_TOKEN__();
             }
@@ -416,6 +416,10 @@ describe('Mobile RiderRealtimeClient & Honest OTA Diagnostics', () => {
       ),
     ).toBeNull();
     expect(realtimeMod.deriveLocalWsUrl('', 'https://nitosi-rider.vercel.app')).toBeNull();
+    expect(realtimeMod.deriveLocalWsUrl('', 'https://rider.nitosi.ng')).toBeNull();
+    expect(
+      realtimeMod.deriveLocalWsUrl('wss://rider.nitosi.ng/ws/realtime', 'https://rider.nitosi.ng'),
+    ).toBe('wss://rider.nitosi.ng/ws/realtime');
     expect(realtimeMod.deriveLocalWsUrl('', 'http://192.168.1.42:3000')).toBe(
       'ws://192.168.1.42:3000/ws/realtime',
     );

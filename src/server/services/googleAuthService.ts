@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
+import { getAppBaseUrl, isStrictProductionRuntime, isTrustedOriginHost } from '../config/env';
 import { getDb, toBool, withTransaction } from '../db/client';
 import { loadAuthUserById, signAuthToken } from '../middleware/auth';
 import { AppError, ConflictError, ForbiddenError, UnauthorizedError } from '../middleware/errorHandler';
@@ -96,7 +97,7 @@ export function isGoogleOAuthConfigured(): boolean {
 export function logGoogleOAuthStartupDiagnostics(): void {
   const diag = getGoogleOAuthDiagnostics();
   const isProd = process.env.NODE_ENV === 'production';
-  const appUrl = process.env.APP_URL?.trim();
+  const resolvedBaseUrl = getAppBaseUrl();
   if (!diag.configured) {
     const level = isProd ? console.warn : console.info;
     level(
@@ -106,7 +107,7 @@ export function logGoogleOAuthStartupDiagnostics(): void {
   } else {
     console.info(
       `[Nitosi Auth] Google Sign-In configured (callback path: /api/auth/google/callback${
-        appUrl && appUrl !== 'MY_APP_URL' ? `, APP_URL: ${appUrl}` : ''
+        resolvedBaseUrl ? `, baseUrl: ${resolvedBaseUrl}` : ''
       }).`,
     );
   }
@@ -115,49 +116,20 @@ export function logGoogleOAuthStartupDiagnostics(): void {
   }
 }
 
-function isTrustedRequestHost(host: string): boolean {
-  const hostname = host.split(':')[0]?.toLowerCase() || '';
-  if (!hostname || hostname === '0.0.0.0') return false;
-  if (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname.endsWith('.run.app') ||
-    hostname.endsWith('.vercel.app')
-  ) {
-    return true;
-  }
-  const vercelHosts = [
-    process.env.VERCEL_URL?.trim(),
-    process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim(),
-  ].filter(Boolean) as string[];
-  for (const vh of vercelHosts) {
-    if (vh.toLowerCase() === hostname) {
-      return true;
-    }
-  }
-  const envAppUrl = process.env.APP_URL?.trim();
-  if (envAppUrl && envAppUrl !== 'MY_APP_URL') {
-    try {
-      if (new URL(envAppUrl).hostname.toLowerCase() === hostname) {
-        return true;
-      }
-    } catch {
-      // Ignore malformed APP_URL
-    }
-  }
-  return false;
-}
-
 export function getGoogleRedirectUri(req: Request): string {
+  const strictProd = isStrictProductionRuntime();
   const explicitRedirect = process.env.GOOGLE_REDIRECT_URI?.trim();
   if (explicitRedirect) {
     try {
       const parsed = new URL(explicitRedirect);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        if (!parsed.pathname || parsed.pathname === '/') {
-          return `${parsed.origin}/api/auth/google/callback`;
+        const isLegacyVercelRedirect = strictProd && parsed.hostname.toLowerCase().endsWith('.vercel.app');
+        if (!isLegacyVercelRedirect) {
+          if (!parsed.pathname || parsed.pathname === '/') {
+            return `${parsed.origin}/api/auth/google/callback`;
+          }
+          return parsed.toString();
         }
-        return parsed.toString();
       }
     } catch {
       // Ignore invalid override and fall back
@@ -168,22 +140,34 @@ export function getGoogleRedirectUri(req: Request): string {
   const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
   const host = forwardedHost || req.get('host') || '';
 
-  if (host && isTrustedRequestHost(host)) {
-    const isLocal = host.startsWith('127.0.0.1') || host.startsWith('localhost');
+  if (strictProd) {
+    // In strict production, always anchor Google OAuth to the canonical production origin
+    // (or a non-vercel trusted custom host if explicitly configured), never an alias .vercel.app host.
+    if (host && isTrustedOriginHost(host)) {
+      const hostname = host.split(':')[0]?.toLowerCase() || '';
+      if (!hostname.endsWith('.vercel.app')) {
+        const canonicalBase = getAppBaseUrl();
+        if (canonicalBase) {
+          return `${canonicalBase}/api/auth/google/callback`;
+        }
+        return `https://${host}/api/auth/google/callback`;
+      }
+    }
+    const canonicalBase = getAppBaseUrl();
+    if (canonicalBase) {
+      return `${canonicalBase}/api/auth/google/callback`;
+    }
+  }
+
+  if (host && isTrustedOriginHost(host)) {
+    const isLocal = host.startsWith('127.0.0.1') || host.startsWith('localhost') || host.startsWith('10.0.2.2');
     const proto = forwardedProto || (isLocal ? req.protocol || 'http' : 'https');
     return `${proto}://${host}/api/auth/google/callback`;
   }
 
-  const envAppUrl = process.env.APP_URL?.trim();
-  if (envAppUrl && envAppUrl !== 'MY_APP_URL') {
-    try {
-      const parsed = new URL(envAppUrl);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return `${parsed.origin}/api/auth/google/callback`;
-      }
-    } catch {
-      // Fall back to local host
-    }
+  const resolvedBaseUrl = getAppBaseUrl();
+  if (resolvedBaseUrl) {
+    return `${resolvedBaseUrl}/api/auth/google/callback`;
   }
 
   return 'http://127.0.0.1:3000/api/auth/google/callback';

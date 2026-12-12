@@ -6,8 +6,30 @@ import { expoClient } from '@better-auth/expo/client';
 
 WebBrowser.maybeCompleteAuthSession();
 
-export const API_BASE_URL =
-  process.env.EXPO_PUBLIC_API_URL?.replace(/\/$/, '') || 'http://10.0.2.2:3000';
+export const CANONICAL_PRODUCTION_API_URL = 'https://rider.nitosi.ng';
+
+const RAW_EXPO_PUBLIC_API_URL = process.env.EXPO_PUBLIC_API_URL;
+
+function isLegacyProductionUrl(rawUrl: string): boolean {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase() === 'nitosi-rider.vercel.app';
+  } catch {
+    return rawUrl.toLowerCase().includes('nitosi-rider.vercel.app');
+  }
+}
+
+export function resolveMobileApiBaseUrl(
+  rawEnvUrl = RAW_EXPO_PUBLIC_API_URL,
+  isDev = typeof __DEV__ === 'boolean' && __DEV__,
+): string {
+  const cleaned = typeof rawEnvUrl === 'string' ? rawEnvUrl.trim().replace(/\/+$/, '') : '';
+  if (cleaned && !isLegacyProductionUrl(cleaned)) {
+    return cleaned;
+  }
+  return isDev ? 'http://10.0.2.2:3000' : CANONICAL_PRODUCTION_API_URL;
+}
+
+export const API_BASE_URL = resolveMobileApiBaseUrl();
 
 const TOKEN_STORE_KEY = 'nitosi_rider_session_token';
 

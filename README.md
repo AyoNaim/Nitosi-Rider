@@ -25,7 +25,11 @@ Production rider courier operations platform and React Native (Expo SDK 53) Andr
 
 Changing a local `.env` file does **not** update Vercel. Set these in **Vercel Project Settings -> Environment Variables**:
 
-1. **Production** (`https://nitosi-rider.vercel.app`):
+1. **Production** (`https://rider.nitosi.ng`):
+   - `APP_URL=https://rider.nitosi.ng`
+   - `BETTER_AUTH_URL=https://rider.nitosi.ng`
+   - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` *(Web OAuth 2.0 credentials; callback `https://rider.nitosi.ng/api/auth/google/callback`)*
+   - `GOOGLE_REDIRECT_URI=https://rider.nitosi.ng/api/auth/google/callback` *(optional — defaults automatically to `https://rider.nitosi.ng/api/auth/google/callback`)*
    - `ENABLE_DEMO_DATA=false` *(strictly `false`)*
    - `DATABASE_URL` *(Supabase Transaction Pooler URI)*
    - `DIRECT_DATABASE_URL` *(Supabase Direct URI for migrations)*
@@ -68,7 +72,7 @@ ENABLE_DEMO_DATA=true ALLOW_PRODUCTION_SEED=true npx tsx scripts/migrate-postgre
 ```bash
 cd rider-mobile
 cp .env.example .env
-# Edit .env so EXPO_PUBLIC_API_URL=https://nitosi-rider.vercel.app
+# Edit .env so EXPO_PUBLIC_API_URL=https://rider.nitosi.ng
 npm ci --legacy-peer-deps
 npx expo install --check
 npx tsc --noEmit

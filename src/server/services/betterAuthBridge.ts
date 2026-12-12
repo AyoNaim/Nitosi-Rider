@@ -5,11 +5,11 @@ import crypto from 'node:crypto';
 import { Pool } from 'pg';
 import {
   getAllowedCorsOrigins,
-  getAppBaseUrl,
   getAppEnvironment,
   getDatabaseConnectionConfig,
   getRequiredSessionSecret,
   isServerlessRuntime,
+  resolveBetterAuthBaseUrl,
 } from '../config/env';
 import { getDb, toBool, withTransaction, type DbExecutor } from '../db/client';
 import { asyncHandler } from '../middleware/errorHandler';
@@ -34,6 +34,20 @@ function getBetterAuthPool(databaseUrl: string): Pool {
   return betterAuthPool;
 }
 
+export function getBetterAuthConfigSummary(): {
+  baseURL: string;
+  basePath: '/api/better-auth';
+  trustedOrigins: string[];
+} {
+  const baseURL = resolveBetterAuthBaseUrl();
+  const trustedOrigins = Array.from(new Set(['nitosi-rider://', baseURL, ...getAllowedCorsOrigins()]));
+  return {
+    baseURL,
+    basePath: '/api/better-auth',
+    trustedOrigins,
+  };
+}
+
 /**
  * Better Auth + Existing Nítòsí PostgreSQL Identity Bridge.
  *
@@ -46,8 +60,7 @@ function getBetterAuthPool(databaseUrl: string): Pool {
 export function mountBetterAuthBridge(app: Express): void {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   const secret = getRequiredSessionSecret();
-  const baseURL = process.env.BETTER_AUTH_URL?.trim() || getAppBaseUrl() || 'http://localhost:3000';
-  const trustedOrigins = Array.from(new Set(['nitosi-rider://', baseURL, ...getAllowedCorsOrigins()]));
+  const { baseURL, basePath, trustedOrigins } = getBetterAuthConfigSummary();
 
   if (databaseUrl) {
     try {
@@ -56,7 +69,7 @@ export function mountBetterAuthBridge(app: Express): void {
         database: pool,
         secret,
         baseURL,
-        basePath: '/api/better-auth',
+        basePath,
         emailAndPassword: {
           enabled: true,
           autoSignIn: true,

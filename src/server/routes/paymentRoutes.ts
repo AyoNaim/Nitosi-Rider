@@ -1,6 +1,7 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { entityIdSchema, optionalEntityIdSchema } from '../../shared/validation';
+import { isTrustedOriginHost } from '../config/env';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler, AppError, UnauthorizedError } from '../middleware/errorHandler';
 import { rateLimit } from '../middleware/rateLimit';
@@ -19,26 +20,10 @@ function resolveTrustedRequestOrigin(req: Request): string | undefined {
   const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
   const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
   const host = forwardedHost || req.get('host') || '';
-  if (!host) return undefined;
+  if (!host || !isTrustedOriginHost(host)) return undefined;
 
   const hostname = host.split(':')[0]?.toLowerCase() || '';
   const isLocal = hostname === 'localhost' || hostname === '127.0.0.1';
-  const isAllowedHost =
-    isLocal ||
-    hostname.endsWith('.vercel.app') ||
-    hostname.endsWith('.run.app') ||
-    hostname === process.env.VERCEL_URL?.trim().toLowerCase() ||
-    hostname === process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim().toLowerCase() ||
-    (() => {
-      try {
-        const appUrl = process.env.APP_URL?.trim();
-        return appUrl ? new URL(appUrl).hostname.toLowerCase() === hostname : false;
-      } catch {
-        return false;
-      }
-    })();
-
-  if (!isAllowedHost) return undefined;
   const proto = forwardedProto === 'https' || forwardedProto === 'http'
     ? forwardedProto
     : isLocal

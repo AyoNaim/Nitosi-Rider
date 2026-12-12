@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Server as HttpServer } from 'node:http';
 import type { Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
+import { getAllowedCorsOrigins, isTrustedOriginHost } from '../config/env';
 import { getDb } from '../db/client';
 import { loadAuthUserById, verifyAuthToken } from '../middleware/auth';
 import { emitStructuredLog } from '../middleware/requestLogger';
@@ -499,12 +500,63 @@ export function attachRealtimeWebSocketServer(httpServer: HttpServer): WebSocket
     });
 
     try {
+      const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      if (originHeader) {
+        let originAllowed = false;
+        try {
+          const parsedOrigin = new URL(originHeader);
+          const allowed = new Set(getAllowedCorsOrigins());
+          if (allowed.has(parsedOrigin.origin)) {
+            originAllowed = true;
+          } else {
+            const reqHost = (
+              (typeof req.headers['x-forwarded-host'] === 'string'
+                ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
+                : null) ||
+              req.headers.host ||
+              ''
+            ).toLowerCase();
+            if (reqHost && parsedOrigin.host.toLowerCase() === reqHost && isTrustedOriginHost(reqHost)) {
+              originAllowed = true;
+            }
+          }
+        } catch {
+          originAllowed = false;
+        }
+        if (!originAllowed) {
+          emitStructuredLog('warn', 'ws_untrusted_origin', {
+            tag: '[WS]',
+            message: `[WS] Rejected connection ${connectionId}: untrusted Origin (4403)`,
+            connectionId,
+            origin: originHeader,
+            closeCode: 4403,
+          });
+          ws.close(4403, 'Untrusted origin');
+          return;
+        }
+      }
+
       const url = new URL(req.url || '/ws/realtime', 'http://localhost');
+      let cookieToken = '';
+      if (typeof req.headers.cookie === 'string' && req.headers.cookie.includes('nitosi_session=')) {
+        for (const part of req.headers.cookie.split(';')) {
+          const idx = part.indexOf('=');
+          if (idx > 0 && part.slice(0, idx).trim() === 'nitosi_session') {
+            try {
+              cookieToken = decodeURIComponent(part.slice(idx + 1).trim());
+            } catch {
+              cookieToken = part.slice(idx + 1).trim();
+            }
+            break;
+          }
+        }
+      }
       const token =
         url.searchParams.get('token')?.trim() ||
         (req.headers.authorization?.startsWith('Bearer ')
           ? req.headers.authorization.slice('Bearer '.length).trim()
-          : '');
+          : '') ||
+        cookieToken;
 
       emitStructuredLog('info', 'ws_connection_attempt', {
         tag: '[WS]',

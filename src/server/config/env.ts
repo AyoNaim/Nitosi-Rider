@@ -365,24 +365,153 @@ export function getDatabaseConnectionConfig(overrideUrl?: string): DatabaseConne
   };
 }
 
-export function getAppBaseUrl(): string | null {
-  const explicit = sanitizeEnvScalar(process.env.APP_URL);
-  if (explicit && !isPlaceholder(explicit)) {
-    return explicit.replace(/\/+$/, '');
+export const CANONICAL_PRODUCTION_ORIGIN = 'https://rider.nitosi.ng';
+export const CANONICAL_PRODUCTION_HOST = 'rider.nitosi.ng';
+
+function isVercelDomainHost(hostname: string): boolean {
+  return hostname.trim().toLowerCase().endsWith('.vercel.app');
+}
+
+function parseHttpOrigin(raw: string | undefined): { origin: string; hostname: string } | null {
+  const clean = sanitizeEnvScalar(raw);
+  if (!clean || isPlaceholder(clean)) return null;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return { origin: parsed.origin, hostname: parsed.hostname.toLowerCase() };
+  } catch {
+    return null;
   }
-  const vercelUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() || process.env.VERCEL_URL?.trim();
+}
+
+export function getAppBaseUrl(): string | null {
+  const env = getAppEnvironment();
+  const appOrigin = parseHttpOrigin(process.env.APP_URL);
+  const betterAuthOrigin = parseHttpOrigin(process.env.BETTER_AUTH_URL);
+
+  if (env === 'production') {
+    if (appOrigin && !isVercelDomainHost(appOrigin.hostname)) {
+      return appOrigin.origin;
+    }
+    if (betterAuthOrigin && !isVercelDomainHost(betterAuthOrigin.hostname)) {
+      return betterAuthOrigin.origin;
+    }
+    const prodVercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+    if (prodVercelHost) {
+      const candidate = parseHttpOrigin(
+        /^https?:\/\//i.test(prodVercelHost) ? prodVercelHost : `https://${prodVercelHost}`,
+      );
+      if (candidate && !isVercelDomainHost(candidate.hostname)) {
+        return candidate.origin;
+      }
+    }
+    return CANONICAL_PRODUCTION_ORIGIN;
+  }
+
+  if (appOrigin) {
+    return appOrigin.origin;
+  }
+  if (betterAuthOrigin) {
+    return betterAuthOrigin.origin;
+  }
+
+  const vercelUrl = process.env.VERCEL_URL?.trim() || process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
   if (vercelUrl) {
     const withScheme = /^https?:\/\//i.test(vercelUrl) ? vercelUrl : `https://${vercelUrl}`;
-    return withScheme.replace(/\/+$/, '');
+    const parsed = parseHttpOrigin(withScheme);
+    if (parsed) {
+      return parsed.origin;
+    }
   }
+
   if (!isProductionLikeRuntime()) {
     return 'http://localhost:3000';
   }
   return null;
 }
 
+export function resolveBetterAuthBaseUrl(): string {
+  const env = getAppEnvironment();
+  const betterAuthOrigin = parseHttpOrigin(process.env.BETTER_AUTH_URL);
+  if (betterAuthOrigin && (env !== 'production' || !isVercelDomainHost(betterAuthOrigin.hostname))) {
+    return betterAuthOrigin.origin;
+  }
+  return getAppBaseUrl() || 'http://localhost:3000';
+}
+
+export function isTrustedOriginHost(host: string): boolean {
+  const raw = host.trim().toLowerCase();
+  if (!raw) return false;
+  let hostname = raw;
+  try {
+    hostname = new URL(`http://${raw}`).hostname.toLowerCase();
+  } catch {
+    hostname = raw.split(':')[0]?.toLowerCase() || '';
+  }
+  if (!hostname || hostname === '0.0.0.0') return false;
+
+  if (hostname === CANONICAL_PRODUCTION_HOST) {
+    return true;
+  }
+
+  const env = getAppEnvironment();
+  const allowVercelHosts = env !== 'production';
+
+  const appOrigin = parseHttpOrigin(process.env.APP_URL);
+  if (appOrigin && appOrigin.hostname === hostname && (allowVercelHosts || !isVercelDomainHost(hostname))) {
+    return true;
+  }
+  const betterAuthOrigin = parseHttpOrigin(process.env.BETTER_AUTH_URL);
+  if (betterAuthOrigin && betterAuthOrigin.hostname === hostname && (allowVercelHosts || !isVercelDomainHost(hostname))) {
+    return true;
+  }
+
+  const rawCors = process.env.ALLOWED_CORS_ORIGINS?.trim();
+  if (rawCors) {
+    for (const part of rawCors.split(',')) {
+      const parsed = parseHttpOrigin(part);
+      if (parsed && parsed.hostname === hostname && (allowVercelHosts || !isVercelDomainHost(hostname))) {
+        return true;
+      }
+    }
+  }
+
+  // Cloud Run / preview / local dev hosts
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '10.0.2.2') {
+    return env !== 'production';
+  }
+  if (hostname.endsWith('.run.app')) {
+    return !process.env.VERCEL_ENV || env !== 'production';
+  }
+
+  if (allowVercelHosts) {
+    if (hostname.endsWith('.vercel.app')) {
+      return true;
+    }
+    const vercelHosts = [
+      process.env.VERCEL_URL?.trim(),
+      process.env.VERCEL_BRANCH_URL?.trim(),
+      process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim(),
+    ].filter(Boolean) as string[];
+    for (const vh of vercelHosts) {
+      if (vh.toLowerCase() === hostname) {
+        return true;
+      }
+    }
+  } else if (process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()) {
+    const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL.trim().toLowerCase();
+    if (!isVercelDomainHost(prodHost) && prodHost === hostname) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function getAllowedCorsOrigins(): string[] {
   const origins = new Set<string>();
+  const strictProd = isStrictProductionRuntime();
+
   const rawList = process.env.ALLOWED_CORS_ORIGINS?.trim();
   if (rawList) {
     for (const part of rawList.split(',')) {
@@ -409,25 +538,44 @@ export function getAllowedCorsOrigins(): string[] {
     }
   }
 
-  if (process.env.VERCEL_URL?.trim()) {
-    try {
-      origins.add(new URL(`https://${process.env.VERCEL_URL.trim()}`).origin);
-    } catch {
-      // Ignore invalid platform var
-    }
+  const betterAuthOrigin = parseHttpOrigin(process.env.BETTER_AUTH_URL);
+  if (betterAuthOrigin && (!strictProd || !isVercelDomainHost(betterAuthOrigin.hostname))) {
+    origins.add(betterAuthOrigin.origin);
   }
-  if (process.env.VERCEL_BRANCH_URL?.trim()) {
-    try {
-      origins.add(new URL(`https://${process.env.VERCEL_BRANCH_URL.trim()}`).origin);
-    } catch {
-      // Ignore
+
+  if (strictProd) {
+    origins.add(CANONICAL_PRODUCTION_ORIGIN);
+    if (process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()) {
+      const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL.trim().toLowerCase();
+      if (!isVercelDomainHost(prodHost)) {
+        try {
+          origins.add(new URL(`https://${prodHost}`).origin);
+        } catch {
+          // Ignore invalid platform var
+        }
+      }
     }
-  }
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()) {
-    try {
-      origins.add(new URL(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`).origin);
-    } catch {
-      // Ignore
+  } else {
+    if (process.env.VERCEL_URL?.trim()) {
+      try {
+        origins.add(new URL(`https://${process.env.VERCEL_URL.trim()}`).origin);
+      } catch {
+        // Ignore invalid platform var
+      }
+    }
+    if (process.env.VERCEL_BRANCH_URL?.trim()) {
+      try {
+        origins.add(new URL(`https://${process.env.VERCEL_BRANCH_URL.trim()}`).origin);
+      } catch {
+        // Ignore
+      }
+    }
+    if (process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()) {
+      try {
+        origins.add(new URL(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`).origin);
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -468,20 +616,29 @@ export function validateServerEnv(options?: { requireDatabase?: boolean }): Serv
     process.env.DIRECT_DATABASE_URL = cleanDirectUrl;
   }
 
-  // 3. Validate APP_URL if explicitly provided
-  const rawAppUrl = sanitizeEnvScalar(process.env.APP_URL);
-  if (rawAppUrl && !isPlaceholder(rawAppUrl)) {
-    try {
-      const parsed = new URL(rawAppUrl);
-      if (environment === 'production' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
-        throw new EnvConfigurationError(
-          'Invalid APP_URL configuration: localhost URLs are not allowed in production.',
-          ['APP_URL'],
-        );
+  // 3. Validate APP_URL and BETTER_AUTH_URL if explicitly provided
+  for (const [envKey, rawVal] of [
+    ['APP_URL', sanitizeEnvScalar(process.env.APP_URL)],
+    ['BETTER_AUTH_URL', sanitizeEnvScalar(process.env.BETTER_AUTH_URL)],
+  ] as const) {
+    if (rawVal && !isPlaceholder(rawVal)) {
+      try {
+        const parsed = new URL(rawVal);
+        if (environment === 'production' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+          throw new EnvConfigurationError(
+            `Invalid ${envKey} configuration: localhost URLs are not allowed in production.`,
+            [envKey],
+          );
+        }
+        if (environment === 'production' && isVercelDomainHost(parsed.hostname)) {
+          console.warn(
+            `[Nitosi Config] ${envKey} is still set to legacy Vercel host (${parsed.hostname}) in production; using canonical ${CANONICAL_PRODUCTION_ORIGIN} instead. Update ${envKey}=${CANONICAL_PRODUCTION_ORIGIN} in Vercel.`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof EnvConfigurationError) throw err;
+        throw new EnvConfigurationError(`Invalid ${envKey} configuration: must be a valid http(s) URL.`, [envKey]);
       }
-    } catch (err) {
-      if (err instanceof EnvConfigurationError) throw err;
-      throw new EnvConfigurationError('Invalid APP_URL configuration: must be a valid http(s) URL.', ['APP_URL']);
     }
   }
 
@@ -508,6 +665,11 @@ export function validateServerEnv(options?: { requireDatabase?: boolean }): Serv
         throw new EnvConfigurationError(
           'Invalid GOOGLE_REDIRECT_URI configuration: HTTPS is required in production.',
           ['GOOGLE_REDIRECT_URI'],
+        );
+      }
+      if (environment === 'production' && isVercelDomainHost(parsed.hostname)) {
+        console.warn(
+          `[Nitosi Config] GOOGLE_REDIRECT_URI is still set to legacy Vercel host (${parsed.hostname}) in production; using ${CANONICAL_PRODUCTION_ORIGIN}/api/auth/google/callback instead. Update or remove GOOGLE_REDIRECT_URI in Vercel.`,
         );
       }
     } catch (err) {

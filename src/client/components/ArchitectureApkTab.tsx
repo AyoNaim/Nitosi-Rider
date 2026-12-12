@@ -13,7 +13,7 @@ export function ArchitectureApkTab() {
 
         <div className="bg-[#22221F] text-[#EDE9DF] rounded-lg p-4 font-mono text-xs space-y-1.5 overflow-x-auto">
           <div>cd rider-mobile</div>
-          <div>cp .env.example .env  # Set EXPO_PUBLIC_API_URL & EXPO_PUBLIC_WS_URL to https://nitosi-rider.vercel.app</div>
+          <div>cp .env.example .env  # Set EXPO_PUBLIC_API_URL=https://rider.nitosi.ng (leave EXPO_PUBLIC_WS_URL blank on Vercel/Supabase Realtime)</div>
           <div>npm ci --legacy-peer-deps</div>
           <div>npx expo install --check</div>
           <div>eas build --platform android --profile preview   # Produces optimized Release APK</div>
