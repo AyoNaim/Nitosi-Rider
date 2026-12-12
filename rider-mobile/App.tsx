@@ -6,6 +6,7 @@ import NetInfo from '@react-native-community/netinfo';
 import * as Location from 'expo-location';
 import * as Updates from 'expo-updates';
 import { NITOSI_COLORS } from './src/theme/tokens';
+import { SHOW_DEVELOPER_TOOLS } from './src/config/env';
 import { clearStoredRiderToken, getStoredRiderToken } from './src/lib/authClient';
 import { ApiRequestError, flushOfflineDeliveryActions, getOfflineQueueCount, riderApi } from './src/lib/api';
 import { setupAndroidNotificationChannels, triggerLocalOfferNotification } from './src/services/notifications';
@@ -895,8 +896,10 @@ export default function App() {
                   onBack={() => setSubScreen('MAIN')}
                   onUpdated={refreshWorkspace}
                   onUpdatePhoto={() => setSubScreen('UPDATE_PHOTO')}
-                  onOpenDevTools={() => setDevToolsOpen(true)}
-                  onCheckOtaUpdate={() => checkForOtaUpdate(true)}
+                  onOpenDevTools={() => {
+                    if (SHOW_DEVELOPER_TOOLS) setDevToolsOpen(true);
+                  }}
+                  onCheckOtaUpdate={SHOW_DEVELOPER_TOOLS ? () => checkForOtaUpdate(true) : undefined}
                   onLogout={handleLogout}
                 />
               ) : activeDelivery ? (
@@ -925,7 +928,9 @@ export default function App() {
                   }}
                   onOpenOffer={(offer) => setActiveOfferModal(offer)}
                   onOpenSos={() => setSosOpen(true)}
-                  onOpenDevTools={() => setDevToolsOpen(true)}
+                  onOpenDevTools={() => {
+                    if (SHOW_DEVELOPER_TOOLS) setDevToolsOpen(true);
+                  }}
                   onOpenHistory={() => setSubScreen('HISTORY')}
                   onOpenProfile={() => setSubScreen('PROFILE')}
                 />
@@ -963,25 +968,27 @@ export default function App() {
                 onTriggered={refreshWorkspace}
               />
 
-              <RiderDevToolsModal
-                visible={devToolsOpen}
-                onClose={() => setDevToolsOpen(false)}
-                rider={rider}
-                pendingOffers={pendingOffers}
-                networkConnected={networkConnected}
-                realtimeConnected={realtimeConnected}
-                permissionsReady={permissionsReady}
-                gpsAvailable={gpsAvailable}
-                gpsWarning={gpsWarning}
-                lastGpsSyncAt={lastGpsSyncAt}
-                syncedGpsCoords={syncedGpsCoords}
-                onRunSyncTest={async () => {
-                  realtimeRef.current?.reconnectIfNeeded({ manual: true });
-                  await pushLiveGpsHeartbeat('manual');
-                  await refreshWorkspace();
-                }}
-                onCheckOtaUpdate={() => checkForOtaUpdate(true)}
-              />
+              {SHOW_DEVELOPER_TOOLS ? (
+                <RiderDevToolsModal
+                  visible={devToolsOpen}
+                  onClose={() => setDevToolsOpen(false)}
+                  rider={rider}
+                  pendingOffers={pendingOffers}
+                  networkConnected={networkConnected}
+                  realtimeConnected={realtimeConnected}
+                  permissionsReady={permissionsReady}
+                  gpsAvailable={gpsAvailable}
+                  gpsWarning={gpsWarning}
+                  lastGpsSyncAt={lastGpsSyncAt}
+                  syncedGpsCoords={syncedGpsCoords}
+                  onRunSyncTest={async () => {
+                    realtimeRef.current?.reconnectIfNeeded({ manual: true });
+                    await pushLiveGpsHeartbeat('manual');
+                    await refreshWorkspace();
+                  }}
+                  onCheckOtaUpdate={() => checkForOtaUpdate(true)}
+                />
+              ) : null}
             </SafeAreaView>
           )}
           <NotificationViewport />

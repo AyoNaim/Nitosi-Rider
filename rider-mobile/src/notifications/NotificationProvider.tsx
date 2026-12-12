@@ -30,6 +30,7 @@ const DEFAULT_DURATIONS: Record<NotificationVariant, number> = {
   info: 3400,
   warning: 4600,
   error: 5400,
+  loading: 0,
 };
 
 interface TimerEntry {
@@ -174,7 +175,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       const now = Date.now();
 
       const existingVisible = visibleRef.current.find((item) => item.dedupeKey === dedupeKey);
-      const persistent = Boolean(options?.persistent || options?.duration === 0);
+      const persistent = Boolean(
+        options?.persistent || options?.duration === 0 || variant === 'loading',
+      );
       const duration = persistent
         ? 0
         : Math.max(1500, options?.duration ?? DEFAULT_DURATIONS[variant]);
@@ -188,7 +191,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
           title,
           duration,
           persistent,
-          dismissible: options?.dismissible ?? true,
+          dismissible: options?.dismissible ?? variant !== 'loading',
           action: options?.action,
           updatedAt: now,
         };
@@ -215,7 +218,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
           title,
           duration,
           persistent,
-          dismissible: options?.dismissible ?? true,
+          dismissible: options?.dismissible ?? variant !== 'loading',
           action: options?.action,
           updatedAt: now,
         };
@@ -230,7 +233,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         title,
         duration,
         persistent,
-        dismissible: options?.dismissible ?? true,
+        dismissible: options?.dismissible ?? variant !== 'loading',
         dedupeKey,
         action: options?.action,
         haptic: Boolean(options?.haptic),
@@ -393,6 +396,12 @@ export function useNotify() {
         actions.show('info', message, options),
       warning: (message: string, options?: NotificationOptions) =>
         actions.show('warning', message, options),
+      loading: (message: string, options?: NotificationOptions) =>
+        actions.show('loading', message, {
+          persistent: true,
+          dismissible: false,
+          ...options,
+        }),
       dismiss: actions.dismiss,
       dismissByKey: actions.dismissByKey,
       dismissAll: actions.dismissAll,

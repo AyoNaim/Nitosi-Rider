@@ -67,6 +67,47 @@ export const registerMerchantSchema = z.object({
 // Rider Validation Schemas
 // ============================================================================
 
+function normalizeCollapsedWhitespace(value: string): string {
+  return value.trim().replace(/\s+/g, ' ');
+}
+
+export function isValidNigerianPhoneNumber(value: string): boolean {
+  const normalized = normalizeCollapsedWhitespace(value);
+  const digits = normalized.replace(/[^\d]/g, '');
+  return normalized.length <= 24 && digits.length >= 10 && digits.length <= 15;
+}
+
+function optionalTrimmedStringWhenPresent(schema: z.ZodString): z.ZodOptional<z.ZodString> {
+  return z.preprocess(
+    (val) => {
+      if (val === undefined || val === null) return undefined;
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        return trimmed === '' ? undefined : trimmed;
+      }
+      return val;
+    },
+    schema.optional(),
+  ) as unknown as z.ZodOptional<z.ZodString>;
+}
+
+const optionalRiderPhoneWhenPresent = z.preprocess(
+  (val) => {
+    if (val === undefined || val === null) return undefined;
+    if (typeof val === 'string') {
+      const normalized = normalizeCollapsedWhitespace(val);
+      return normalized === '' ? undefined : normalized;
+    }
+    return val;
+  },
+  z
+    .string()
+    .refine(isValidNigerianPhoneNumber, {
+      message: 'Enter a valid 10–15 digit emergency contact phone number.',
+    })
+    .optional(),
+) as unknown as z.ZodOptional<z.ZodString>;
+
 export const registerRiderSchema = z.object({
   fullName: z.string().trim().min(2, 'Enter your full legal name').max(100),
   email: z.string().trim().email('Enter a valid email address').max(160),
@@ -74,7 +115,13 @@ export const registerRiderSchema = z.object({
     .string()
     .trim()
     .transform((v) => v.replace(/\s+/g, ' '))
-    .pipe(z.string().min(10, 'Enter a valid Nigerian phone number').max(24, 'Phone number is too long (max 24 characters).')),
+    .pipe(
+      z
+        .string()
+        .refine(isValidNigerianPhoneNumber, {
+          message: 'Enter a valid Nigerian phone number (10–15 digits).',
+        }),
+    ),
   password: z.string().min(8, 'Password must be at least 8 characters').max(128).optional(),
   residentialAddress: z.string().trim().max(240).optional().default(''),
   operatingArea: z.string().trim().min(2, 'Select your preferred Osogbo operating area').max(60).optional().default('Oke-Fia'),
@@ -82,18 +129,59 @@ export const registerRiderSchema = z.object({
   plateNumber: z.string().trim().max(24).optional().default(''),
   vehicleModel: z.string().trim().max(80).optional().default('Motorcycle'),
   emergencyContactName: z.string().trim().max(100).optional().default(''),
-  emergencyContactPhone: z.string().trim().max(20).optional().default(''),
+  emergencyContactPhone: z.string().trim().max(24).optional().default(''),
 });
 
 export const updateRiderProfileSchema = z.object({
-  fullName: z.string().trim().min(2).max(100).optional(),
-  phone: z.string().trim().min(10).max(20).optional(),
-  residentialAddress: z.string().trim().min(5).max(240).optional(),
-  operatingArea: z.string().trim().min(2).max(60).optional(),
-  plateNumber: z.string().trim().min(4).max(24).optional(),
-  vehicleModel: z.string().trim().min(2).max(80).optional(),
-  emergencyContactName: z.string().trim().min(2).max(100).optional(),
-  emergencyContactPhone: z.string().trim().min(10).max(20).optional(),
+  fullName: z
+    .string()
+    .trim()
+    .min(2, 'Enter your full legal name (at least 2 characters).')
+    .max(100, 'Full name must be 100 characters or fewer.')
+    .optional(),
+  phone: z
+    .string()
+    .trim()
+    .transform(normalizeCollapsedWhitespace)
+    .pipe(
+      z.string().refine(isValidNigerianPhoneNumber, {
+        message: 'Enter a valid Nigerian phone number (10–15 digits).',
+      }),
+    )
+    .optional(),
+  residentialAddress: optionalTrimmedStringWhenPresent(
+    z
+      .string()
+      .min(5, 'Residential address must be at least 5 characters.')
+      .max(240, 'Residential address must be 240 characters or fewer.'),
+  ),
+  operatingArea: z
+    .string()
+    .trim()
+    .refine(
+      (val) => (OSOGBO_OPERATING_AREAS as readonly string[]).includes(val),
+      { message: 'Select a valid Osogbo operating area.' },
+    )
+    .optional(),
+  plateNumber: optionalTrimmedStringWhenPresent(
+    z
+      .string()
+      .min(4, 'Plate number must be at least 4 characters.')
+      .max(24, 'Plate number must be 24 characters or fewer.'),
+  ),
+  vehicleModel: z
+    .string()
+    .trim()
+    .min(2, 'Enter your motorcycle model (at least 2 characters).')
+    .max(80, 'Motorcycle model must be 80 characters or fewer.')
+    .optional(),
+  emergencyContactName: optionalTrimmedStringWhenPresent(
+    z
+      .string()
+      .min(2, 'Emergency contact name must be at least 2 characters.')
+      .max(100, 'Emergency contact name must be 100 characters or fewer.'),
+  ),
+  emergencyContactPhone: optionalRiderPhoneWhenPresent,
 });
 
 export const riderLocationUpdateSchema = z.object({

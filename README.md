@@ -73,6 +73,7 @@ ENABLE_DEMO_DATA=true ALLOW_PRODUCTION_SEED=true npx tsx scripts/migrate-postgre
 cd rider-mobile
 cp .env.example .env
 # Edit .env so EXPO_PUBLIC_API_URL=https://rider.nitosi.ng
+# Optional: set EXPO_PUBLIC_SHOW_DEV_TOOLS=true only for internal diagnostic builds (defaults to false)
 npm ci --legacy-peer-deps
 npx expo install --check
 npx tsc --noEmit

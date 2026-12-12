@@ -1,9 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Linking, StyleSheet, Text, View } from 'react-native';
 import * as Location from 'expo-location';
 import * as Notifications from 'expo-notifications';
-import { NITOSI_COLORS } from '../theme/tokens';
+import { CheckCircle2, Circle } from 'lucide-react-native';
+import {
+  NITOSI_COLORS,
+  NITOSI_SPACING,
+  NITOSI_TYPOGRAPHY,
+} from '../theme/tokens';
 import { useNotify } from '../notifications';
+import { ActionButton, HairlineSurface } from '../components/ui';
 
 interface PermissionOnboardingScreenProps {
   onPermissionsReady: () => void;
@@ -80,68 +86,118 @@ export function PermissionOnboardingScreen({ onPermissionsReady }: PermissionOnb
     }
   };
 
+  const rows = [
+    {
+      granted: fgGranted,
+      title: 'Foreground Location',
+      desc: 'Navigates you to Osogbo pharmacies, kitchens, and customers.',
+    },
+    {
+      granted: bgGranted,
+      title: 'Background Location (Always Allow)',
+      desc: 'Keeps live customer tracking and SOS coordinates active when your screen locks.',
+    },
+    {
+      granted: notifGranted,
+      title: 'Dispatch Notifications',
+      desc: 'Alerts you immediately when a delivery offer or rescue dispatch arrives.',
+    },
+  ];
+
   return (
     <View style={styles.root}>
-      <View style={styles.card}>
-        <Text style={styles.kicker}>OPERATIONAL SAFETY & DISPATCH</Text>
-        <Text style={styles.title}>Location & Alert Access</Text>
-        <Text style={styles.body}>
-          Nítòsí only tracks your GPS while you are Online or fulfilling an active delivery. Going Offline stops background location updates immediately.
+      <HairlineSurface style={styles.card}>
+        <Text style={NITOSI_TYPOGRAPHY.eyebrow}>OPERATIONAL SAFETY & DISPATCH</Text>
+        <Text style={[NITOSI_TYPOGRAPHY.titleHero, styles.title]}>Location & Alert Access</Text>
+        <Text style={[NITOSI_TYPOGRAPHY.body, styles.body]}>
+          Nítòsí only tracks your GPS while you are Online or fulfilling an active delivery. Going Offline stops background updates immediately.
         </Text>
 
         <View style={styles.permList}>
-          <Text style={styles.permItem}>
-            {fgGranted ? '✓' : '○'} Foreground Location — navigates you to Osogbo pharmacies, kitchens, and customers.
-          </Text>
-          <Text style={styles.permItem}>
-            {bgGranted ? '✓' : '○'} Background Location (Always Allow) — keeps live customer tracking & SOS coordinates active when your screen locks on the bike.
-          </Text>
-          <Text style={styles.permItem}>
-            {notifGranted ? '✓' : '○'} Notifications — alerts you immediately when a delivery offer or rescue dispatch arrives.
-          </Text>
+          {rows.map((item) => (
+            <View key={item.title} style={styles.permRow}>
+              <View style={styles.permIcon}>
+                {item.granted ? (
+                  <CheckCircle2 size={18} color={NITOSI_COLORS.sageDark} strokeWidth={2.2} />
+                ) : (
+                  <Circle size={18} color={NITOSI_COLORS.muted} strokeWidth={2} />
+                )}
+              </View>
+              <View style={styles.permTextCol}>
+                <Text style={NITOSI_TYPOGRAPHY.bodyStrong}>{item.title}</Text>
+                <Text style={NITOSI_TYPOGRAPHY.helper}>{item.desc}</Text>
+              </View>
+            </View>
+          ))}
         </View>
 
-        {permanentlyDenied ? (
-          <TouchableOpacity style={styles.primaryBtn} onPress={() => Linking.openSettings()}>
-            <Text style={styles.primaryBtnText}>Open Android App Settings</Text>
-          </TouchableOpacity>
-        ) : (
-          <TouchableOpacity style={styles.primaryBtn} onPress={requestSequence}>
-            <Text style={styles.primaryBtnText}>Grant Required Permissions</Text>
-          </TouchableOpacity>
-        )}
+        <View style={styles.actions}>
+          {permanentlyDenied ? (
+            <ActionButton
+              label="Open Android App Settings"
+              onPress={() => {
+                Linking.openSettings().catch(() => {});
+              }}
+              variant="primary"
+            />
+          ) : (
+            <ActionButton
+              label="Grant Required Permissions"
+              onPress={() => {
+                requestSequence().catch(() => {});
+              }}
+              variant="primary"
+            />
+          )}
 
-        <TouchableOpacity style={styles.secondaryBtn} onPress={() => checkAll(true)}>
-          <Text style={styles.secondaryBtnText}>Re-check Permission Status</Text>
-        </TouchableOpacity>
-      </View>
+          <ActionButton
+            label="Re-check Permission Status"
+            onPress={() => {
+              checkAll(true).catch(() => {});
+            }}
+            variant="secondary"
+            size="sm"
+          />
+        </View>
+      </HairlineSurface>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: NITOSI_COLORS.bone, justifyContent: 'center', padding: 20 },
+  root: {
+    flex: 1,
+    backgroundColor: NITOSI_COLORS.bone,
+    justifyContent: 'center',
+    padding: NITOSI_SPACING.xl,
+  },
   card: {
-    backgroundColor: NITOSI_COLORS.boneElevated,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 10,
-    padding: 20,
+    padding: NITOSI_SPACING.xl,
   },
-  kicker: { fontSize: 11, fontWeight: '700', letterSpacing: 1.2, color: NITOSI_COLORS.terracotta, marginBottom: 6 },
-  title: { fontSize: 24, fontWeight: '700', color: NITOSI_COLORS.obsidian, marginBottom: 8 },
-  body: { fontSize: 14, lineHeight: 20, color: NITOSI_COLORS.charcoal, marginBottom: 16 },
-  permList: { gap: 10, marginBottom: 20 },
-  permItem: { fontSize: 13, lineHeight: 19, color: NITOSI_COLORS.obsidian },
-  primaryBtn: { backgroundColor: NITOSI_COLORS.obsidian, borderRadius: 8, paddingVertical: 15, alignItems: 'center' },
-  primaryBtnText: { color: NITOSI_COLORS.bone, fontSize: 14, fontWeight: '700' },
-  secondaryBtn: {
-    marginTop: 10,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 8,
-    paddingVertical: 13,
-    alignItems: 'center',
+  title: {
+    marginTop: 6,
+    marginBottom: 8,
   },
-  secondaryBtnText: { color: NITOSI_COLORS.charcoal, fontSize: 14, fontWeight: '600' },
+  body: {
+    marginBottom: 18,
+  },
+  permList: {
+    gap: 14,
+    marginBottom: 22,
+  },
+  permRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 11,
+  },
+  permIcon: {
+    paddingTop: 2,
+  },
+  permTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  actions: {
+    gap: 10,
+  },
 });

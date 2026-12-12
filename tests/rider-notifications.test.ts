@@ -100,4 +100,28 @@ describe('Rider Mobile Global Notification Dispatcher (notify.ts)', () => {
     mod.notify.dismissAll();
     expect(controller.dismissAll).toHaveBeenCalledTimes(1);
   });
+
+  it('dispatches loading notifications as persistent and non-dismissible unless overridden', () => {
+    const controller: NotificationController = {
+      show: vi.fn().mockReturnValue('loading-1'),
+      dismiss: vi.fn(),
+      dismissByKey: vi.fn(),
+      dismissAll: vi.fn(),
+    };
+    mod.bindNotificationController(controller);
+
+    const id = mod.notify.loading('Saving rider profile...', { dedupeKey: 'profile-save' });
+    expect(id).toBe('loading-1');
+    expect(controller.show).toHaveBeenCalledWith('loading', 'Saving rider profile...', {
+      persistent: true,
+      dismissible: false,
+      dedupeKey: 'profile-save',
+    });
+
+    mod.notify.success('Profile updated successfully.', { dedupeKey: 'profile-save', haptic: true });
+    expect(controller.show).toHaveBeenLastCalledWith('success', 'Profile updated successfully.', {
+      dedupeKey: 'profile-save',
+      haptic: true,
+    });
+  });
 });

@@ -9,11 +9,30 @@ import {
 } from 'react-native';
 import MapLibreGL from '@maplibre/maplibre-react-native';
 import * as Location from 'expo-location';
-import { AlertTriangle, WifiOff, Navigation2, Clock, RefreshCw, User, Terminal } from 'lucide-react-native';
-import { MAPLIBRE_STYLE_URL, NITOSI_COLORS, OSOGBO_DEFAULT_CENTER } from '../theme/tokens';
+import {
+  AlertTriangle,
+  ChevronRight,
+  Clock,
+  Navigation2,
+  RefreshCw,
+  Terminal,
+  User,
+  WifiOff,
+} from 'lucide-react-native';
+import {
+  MAPLIBRE_STYLE_URL,
+  NITOSI_COLORS,
+  NITOSI_RADII,
+  NITOSI_SHADOWS,
+  NITOSI_SPACING,
+  NITOSI_TYPOGRAPHY,
+  OSOGBO_DEFAULT_CENTER,
+} from '../theme/tokens';
+import { SHOW_DEVELOPER_TOOLS } from '../config/env';
 import { riderApi } from '../lib/api';
 import { logMobileDiagnostic, recordMobileGpsTelemetry } from '../lib/diagnostics';
 import { useNotify } from '../notifications';
+import { ActionButton } from '../components/ui';
 import type { DeliveryOffer, RiderProfile } from '../types';
 
 MapLibreGL.setAccessToken(null);
@@ -219,7 +238,7 @@ export function HomeMapScreen({
   const subtitleText = [
     rider.fullName,
     rider.plateNumber?.trim() || null,
-    realtimeConnected ? 'Live Dispatch Connected' : 'Polling Mode (6s)',
+    realtimeConnected ? 'Live dispatch active' : 'Auto-sync active',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -250,41 +269,68 @@ export function HomeMapScreen({
       </MapLibreGL.MapView>
 
       {/* Top Operational Status Header */}
-      <View style={styles.topOverlay}>
-        <View style={styles.statusHeaderCard}>
+      <View style={styles.topOverlay} pointerEvents="box-none">
+        <View style={[styles.statusHeaderCard, NITOSI_SHADOWS.floating]}>
           <View style={styles.headerRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.kicker}>OSOGBO DISPATCH · {rider.operatingArea.toUpperCase()}</Text>
-              <Text style={styles.stateTitle}>
-                {isOnline ? 'Online & Listening for Orders' : 'Currently Offline'}
+            <View style={styles.headerInfoCol}>
+              <View style={styles.kickerRow}>
+                <View
+                  style={[
+                    styles.statusDot,
+                    isOnline ? styles.statusDotOnline : styles.statusDotOffline,
+                  ]}
+                />
+                <Text style={styles.kicker} numberOfLines={1}>
+                  OSOGBO · {rider.operatingArea.toUpperCase()}
+                </Text>
+              </View>
+
+              <Text style={styles.stateTitle} numberOfLines={1}>
+                {isOnline ? 'Online & Listening' : 'Currently Offline'}
               </Text>
-              <Text style={styles.metaText}>{subtitleText}</Text>
+
+              <Text style={styles.metaText} numberOfLines={1}>
+                {subtitleText}
+              </Text>
+
               {isOnline && lastSyncLabel ? (
-                <Text style={styles.gpsSyncText}>
-                  GPS synced at {lastSyncLabel}
+                <Text style={styles.gpsSyncText} numberOfLines={1}>
+                  GPS synced {lastSyncLabel}
                   {realGpsFix ? ` · ±${Math.round(realGpsFix.accuracy)}m` : ''}
                 </Text>
               ) : null}
             </View>
+
             <View style={styles.headerActionsCol}>
-              <TouchableOpacity style={styles.sosBtn} onPress={onOpenSos} accessibilityLabel="Emergency SOS Beacon">
-                <AlertTriangle size={18} color={NITOSI_COLORS.white} />
+              <TouchableOpacity
+                style={styles.sosBtn}
+                onPress={onOpenSos}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel="Emergency SOS Beacon"
+              >
+                <AlertTriangle size={16} color={NITOSI_COLORS.white} strokeWidth={2.3} />
                 <Text style={styles.sosBtnText}>SOS</Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.logsBtn}
-                onPress={onOpenDevTools}
-                accessibilityLabel="Open Rider DevTools Logs"
-              >
-                <Terminal size={13} color={NITOSI_COLORS.obsidian} />
-                <Text style={styles.logsBtnText}>DevTools</Text>
-              </TouchableOpacity>
+
+              {SHOW_DEVELOPER_TOOLS ? (
+                <TouchableOpacity
+                  style={styles.logsBtn}
+                  onPress={onOpenDevTools}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Open Rider DevTools Logs"
+                >
+                  <Terminal size={13} color={NITOSI_COLORS.obsidian} />
+                  <Text style={styles.logsBtnText}>DevTools</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
           </View>
 
           {(!networkConnected || !gpsAvailable || Boolean(gpsWarning) || queuedActionCount > 0) && (
             <View style={styles.alertStrip}>
-              <WifiOff size={15} color={NITOSI_COLORS.red} />
+              <WifiOff size={15} color={NITOSI_COLORS.red} strokeWidth={2.2} />
               <Text style={styles.alertStripText}>
                 {!networkConnected
                   ? 'No mobile data — preserving rider state for automatic reconnect.'
@@ -300,104 +346,136 @@ export function HomeMapScreen({
       </View>
 
       {/* Bottom Operational Control Sheet */}
-      <View style={styles.bottomSheet}>
+      <View style={[styles.bottomSheet, NITOSI_SHADOWS.sheet]}>
+        <View style={styles.sheetHandle} />
+
         {pendingOffers.length > 0 ? (
           <View style={styles.offersStackWrap}>
             <View style={styles.offersHeaderRow}>
               <Text style={styles.offersHeaderText}>
-                {pendingOffers.length} Pending Delivery Offer{pendingOffers.length > 1 ? 's' : ''}
+                {pendingOffers.length} Pending Offer{pendingOffers.length > 1 ? 's' : ''}
               </Text>
               <TouchableOpacity
-                style={styles.syncChipBtn}
+                style={styles.syncInlineBtn}
                 onPress={() => onSyncGpsAndJobs().catch(() => {})}
                 disabled={syncingGps}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel="Sync GPS and Jobs"
               >
-                <RefreshCw size={12} color={NITOSI_COLORS.obsidian} />
-                <Text style={styles.syncChipText}>{syncingGps ? 'Syncing…' : 'Sync GPS & Jobs'}</Text>
+                {syncingGps ? (
+                  <ActivityIndicator size="small" color={NITOSI_COLORS.obsidian} />
+                ) : (
+                  <RefreshCw size={13} color={NITOSI_COLORS.obsidian} />
+                )}
+                <Text style={styles.syncInlineText}>
+                  {syncingGps ? 'Syncing…' : 'Sync GPS & Jobs'}
+                </Text>
               </TouchableOpacity>
             </View>
+
             <ScrollView style={styles.offersListScroll} contentContainerStyle={styles.offersListContent}>
-              {pendingOffers.map((offer) => (
-                <TouchableOpacity
-                  key={offer.id}
-                  style={[styles.offerBanner, offer.isEmergencyRescue && styles.offerBannerRescue]}
-                  onPress={() => onOpenOffer(offer)}
-                >
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.offerBannerKicker}>
-                      {offer.isEmergencyRescue
-                        ? 'EMERGENCY RESCUE OFFER'
-                        : offer.dispatchSource === 'MANUAL_ADMIN'
-                          ? `${offer.orderNumber} · MANUAL ADMIN DISPATCH`
-                          : `${offer.orderNumber} · WAVE ${offer.dispatchWave}`}
-                    </Text>
-                    <Text style={styles.offerBannerTitle}>
-                      {offer.pickupBusinessName} → {offer.dropoffArea}
-                    </Text>
-                    <Text style={styles.offerBannerMeta}>
-                      {Math.max(1, Math.round(offer.estimatedPickupSeconds / 60))} min pickup · ₦
-                      {Math.round(offer.estimatedEarningsKobo / 100).toLocaleString()}
-                    </Text>
-                  </View>
-                  <Text style={styles.offerReviewCta}>Review</Text>
-                </TouchableOpacity>
-              ))}
+              {pendingOffers.map((offer) => {
+                const pickupMins = Math.max(1, Math.round(offer.estimatedPickupSeconds / 60));
+                const earnings = Math.round(offer.estimatedEarningsKobo / 100).toLocaleString();
+                return (
+                  <TouchableOpacity
+                    key={offer.id}
+                    activeOpacity={0.88}
+                    style={[styles.offerCard, offer.isEmergencyRescue && styles.offerCardRescue]}
+                    onPress={() => onOpenOffer(offer)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Review offer from ${offer.pickupBusinessName}`}
+                  >
+                    <View style={styles.offerCardBody}>
+                      <Text
+                        style={[
+                          styles.offerCardKicker,
+                          offer.isEmergencyRescue && styles.offerCardKickerRescue,
+                        ]}
+                      >
+                        {offer.isEmergencyRescue
+                          ? 'EMERGENCY RESCUE OFFER'
+                          : offer.dispatchSource === 'MANUAL_ADMIN'
+                            ? `${offer.orderNumber} · ASSIGNED DISPATCH`
+                            : `${offer.orderNumber} · WAVE ${offer.dispatchWave}`}
+                      </Text>
+                      <Text style={styles.offerCardTitle} numberOfLines={1}>
+                        {offer.pickupBusinessName} → {offer.dropoffArea}
+                      </Text>
+                      <Text style={styles.offerCardMeta}>
+                        {pickupMins} min pickup · ₦{earnings}
+                      </Text>
+                    </View>
+                    <View style={styles.offerReviewCta}>
+                      <Text style={styles.offerReviewText}>Review</Text>
+                      <ChevronRight size={15} color={NITOSI_COLORS.white} strokeWidth={2.4} />
+                    </View>
+                  </TouchableOpacity>
+                );
+              })}
             </ScrollView>
           </View>
         ) : (
-          <View style={styles.waitingCard}>
-            <Navigation2 size={16} color={NITOSI_COLORS.charcoal} style={{ marginTop: 2 }} />
-            <View style={{ flex: 1, gap: 8 }}>
+          <View style={styles.waitingBlock}>
+            <View style={styles.waitingHeaderRow}>
+              <Navigation2 size={16} color={isOnline ? NITOSI_COLORS.sageDark : NITOSI_COLORS.muted} />
               <Text style={styles.waitingText}>
                 {isOnline
-                  ? 'Road-ETA dispatch active across Osogbo. Offers appear automatically when a kitchen or verified pharmacy releases an order.'
-                  : 'Go online when ready to share live GPS and receive nearby Osogbo delivery offers.'}
+                  ? 'Dispatch is active across Osogbo. New kitchen & pharmacy jobs appear automatically.'
+                  : 'Go online when ready to share live GPS and accept delivery requests in Osogbo.'}
               </Text>
-              {isOnline ? (
-                <TouchableOpacity
-                  style={styles.refreshGpsBtn}
-                  onPress={() => onSyncGpsAndJobs().catch(() => {})}
-                  disabled={syncingGps}
-                >
-                  {syncingGps ? (
-                    <ActivityIndicator size="small" color={NITOSI_COLORS.obsidian} />
-                  ) : (
-                    <>
-                      <RefreshCw size={13} color={NITOSI_COLORS.obsidian} />
-                      <Text style={styles.refreshGpsBtnText}>Refresh GPS & Check Jobs</Text>
-                    </>
-                  )}
-                </TouchableOpacity>
-              ) : null}
             </View>
+
+            {isOnline ? (
+              <TouchableOpacity
+                style={styles.refreshGpsBtn}
+                onPress={() => onSyncGpsAndJobs().catch(() => {})}
+                disabled={syncingGps}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel="Refresh GPS and check available jobs"
+              >
+                {syncingGps ? (
+                  <ActivityIndicator size="small" color={NITOSI_COLORS.obsidian} />
+                ) : (
+                  <RefreshCw size={14} color={NITOSI_COLORS.obsidian} />
+                )}
+                <Text style={styles.refreshGpsBtnText}>
+                  {syncingGps ? 'Refreshing GPS…' : 'Refresh GPS & Check Jobs'}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
         )}
 
-        <TouchableOpacity
-          style={[
-            styles.toggleBtn,
-            isOnline ? styles.toggleBtnOffline : styles.toggleBtnOnline,
-            toggling && { opacity: 0.65 },
-          ]}
+        <ActionButton
+          label={isOnline ? 'Go Offline (Pause Shift)' : 'Go Online & Start Shift'}
           onPress={handleToggleAvailability}
-          disabled={toggling}
-        >
-          {toggling ? (
-            <ActivityIndicator color={NITOSI_COLORS.bone} />
-          ) : (
-            <Text style={styles.toggleBtnText}>
-              {isOnline ? 'Go Offline (Pause Location & Offers)' : 'Go Online & Start Shift'}
-            </Text>
-          )}
-        </TouchableOpacity>
+          variant={isOnline ? 'accent' : 'primary'}
+          loading={toggling}
+        />
 
         <View style={styles.quickNavRow}>
-          <TouchableOpacity style={styles.quickNavBtn} onPress={onOpenHistory}>
-            <Clock size={16} color={NITOSI_COLORS.obsidian} />
+          <TouchableOpacity
+            style={styles.quickNavBtn}
+            onPress={onOpenHistory}
+            activeOpacity={0.8}
+            accessibilityRole="button"
+            accessibilityLabel="Deliveries and Earnings"
+          >
+            <Clock size={16} color={NITOSI_COLORS.obsidian} strokeWidth={2.1} />
             <Text style={styles.quickNavText}>Deliveries & Earnings</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.quickNavBtn} onPress={onOpenProfile}>
-            <User size={16} color={NITOSI_COLORS.obsidian} />
+
+          <TouchableOpacity
+            style={styles.quickNavBtn}
+            onPress={onOpenProfile}
+            activeOpacity={0.8}
+            accessibilityRole="button"
+            accessibilityLabel="Rider Profile"
+          >
+            <User size={16} color={NITOSI_COLORS.obsidian} strokeWidth={2.1} />
             <Text style={styles.quickNavText}>Rider Profile</Text>
           </TouchableOpacity>
         </View>
@@ -418,149 +496,281 @@ const styles = StyleSheet.create({
   },
   riderMarkerOnline: { backgroundColor: NITOSI_COLORS.sageDark },
   riderMarkerOffline: { backgroundColor: NITOSI_COLORS.charcoal },
-  topOverlay: { position: 'absolute', top: 12, left: 14, right: 14 },
+
+  topOverlay: {
+    position: 'absolute',
+    top: 12,
+    left: 14,
+    right: 14,
+  },
   statusHeaderCard: {
-    backgroundColor: NITOSI_COLORS.boneElevated,
+    backgroundColor: 'rgba(255, 255, 255, 0.96)',
     borderWidth: 1,
     borderColor: NITOSI_COLORS.border,
-    borderRadius: 10,
-    padding: 14,
+    borderRadius: NITOSI_RADII.lg,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
   },
-  headerRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  kicker: { fontSize: 10, fontWeight: '700', letterSpacing: 1.1, color: NITOSI_COLORS.terracotta },
-  stateTitle: { fontSize: 18, fontWeight: '700', color: NITOSI_COLORS.obsidian, marginTop: 2 },
-  metaText: { fontSize: 12, color: NITOSI_COLORS.charcoal, marginTop: 2 },
-  gpsSyncText: { fontSize: 11, color: NITOSI_COLORS.sageDark, fontWeight: '600', marginTop: 3 },
-  headerActionsCol: { gap: 6, alignItems: 'flex-end' },
-  sosBtn: {
-    backgroundColor: NITOSI_COLORS.red,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  headerInfoCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  kickerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
-  sosBtnText: { color: NITOSI_COLORS.white, fontWeight: '800', fontSize: 13 },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  statusDotOnline: { backgroundColor: NITOSI_COLORS.sageDark },
+  statusDotOffline: { backgroundColor: NITOSI_COLORS.muted },
+  kicker: {
+    ...NITOSI_TYPOGRAPHY.eyebrow,
+    fontSize: 10.5,
+  },
+  stateTitle: {
+    ...NITOSI_TYPOGRAPHY.titleSection,
+    marginTop: 2,
+  },
+  metaText: {
+    ...NITOSI_TYPOGRAPHY.helper,
+    color: NITOSI_COLORS.charcoal,
+    marginTop: 2,
+  },
+  gpsSyncText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    color: NITOSI_COLORS.sageDark,
+    marginTop: 3,
+  },
+  headerActionsCol: {
+    gap: 6,
+    alignItems: 'flex-end',
+    flexShrink: 0,
+  },
+  sosBtn: {
+    minHeight: 44,
+    minWidth: 74,
+    backgroundColor: NITOSI_COLORS.red,
+    borderRadius: NITOSI_RADII.md,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  sosBtnText: {
+    color: NITOSI_COLORS.white,
+    fontWeight: '800',
+    fontSize: 13,
+    letterSpacing: 0.4,
+  },
   logsBtn: {
-    backgroundColor: NITOSI_COLORS.white,
+    minHeight: 34,
+    backgroundColor: NITOSI_COLORS.boneElevated,
     borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.sm,
+    paddingHorizontal: 10,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
   },
-  logsBtnText: { color: NITOSI_COLORS.obsidian, fontWeight: '700', fontSize: 11 },
+  logsBtnText: {
+    color: NITOSI_COLORS.obsidian,
+    fontWeight: '700',
+    fontSize: 11.5,
+  },
   alertStrip: {
     marginTop: 10,
     backgroundColor: NITOSI_COLORS.redBg,
     borderWidth: 1,
-    borderColor: NITOSI_COLORS.red,
-    borderRadius: 6,
+    borderColor: 'rgba(184, 51, 42, 0.3)',
+    borderRadius: NITOSI_RADII.sm,
     paddingHorizontal: 10,
     paddingVertical: 8,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
-  alertStripText: { flex: 1, fontSize: 12, color: NITOSI_COLORS.red, fontWeight: '600' },
+  alertStripText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 16,
+    color: NITOSI_COLORS.red,
+    fontWeight: '600',
+  },
+
   bottomSheet: {
     backgroundColor: NITOSI_COLORS.boneElevated,
     borderTopWidth: 1,
     borderTopColor: NITOSI_COLORS.border,
-    paddingHorizontal: 16,
-    paddingTop: 14,
+    borderTopLeftRadius: NITOSI_RADII.xl,
+    borderTopRightRadius: NITOSI_RADII.xl,
+    paddingHorizontal: NITOSI_SPACING.lg,
+    paddingTop: 10,
     paddingBottom: 18,
+    gap: 11,
+  },
+  sheetHandle: {
+    alignSelf: 'center',
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: NITOSI_COLORS.borderStrong,
+    marginBottom: 2,
+  },
+  waitingBlock: {
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.border,
+    borderRadius: NITOSI_RADII.md,
+    padding: 13,
     gap: 10,
   },
-  waitingCard: {
+  waitingHeaderRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 10,
-    backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 8,
-    padding: 12,
   },
-  waitingText: { fontSize: 12, lineHeight: 18, color: NITOSI_COLORS.charcoal },
+  waitingText: {
+    flex: 1,
+    ...NITOSI_TYPOGRAPHY.body,
+    fontSize: 13,
+    lineHeight: 18,
+  },
   refreshGpsBtn: {
     alignSelf: 'flex-start',
+    minHeight: 40,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: NITOSI_COLORS.bone,
+    backgroundColor: NITOSI_COLORS.boneElevated,
     borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 6,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  refreshGpsBtnText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: NITOSI_COLORS.obsidian,
+  },
+
+  offersStackWrap: { gap: 8 },
+  offersHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  offersHeaderText: {
+    ...NITOSI_TYPOGRAPHY.label,
+    fontSize: 13,
+  },
+  syncInlineBtn: {
+    minHeight: 36,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: NITOSI_COLORS.white,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.sm,
     paddingHorizontal: 10,
     paddingVertical: 6,
   },
-  refreshGpsBtnText: { fontSize: 12, fontWeight: '700', color: NITOSI_COLORS.obsidian },
-  offersStackWrap: { gap: 8 },
-  offersHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  offersHeaderText: { fontSize: 12, fontWeight: '700', color: NITOSI_COLORS.obsidian },
-  syncChipBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
+  syncInlineText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: NITOSI_COLORS.obsidian,
   },
-  syncChipText: { fontSize: 11, fontWeight: '700', color: NITOSI_COLORS.obsidian },
-  offersListScroll: { maxHeight: 205 },
+  offersListScroll: { maxHeight: 204 },
   offersListContent: { gap: 8 },
-  offerBanner: {
+  offerCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 12,
     backgroundColor: NITOSI_COLORS.obsidian,
-    borderRadius: 8,
+    borderRadius: NITOSI_RADII.md,
     padding: 14,
   },
-  offerBannerRescue: {
+  offerCardRescue: {
     backgroundColor: NITOSI_COLORS.red,
   },
-  offerBannerKicker: { fontSize: 10, fontWeight: '700', letterSpacing: 1, color: NITOSI_COLORS.sage },
-  offerBannerTitle: { fontSize: 15, fontWeight: '700', color: NITOSI_COLORS.bone, marginTop: 2 },
-  offerBannerMeta: { fontSize: 12, color: NITOSI_COLORS.boneElevated, marginTop: 2 },
+  offerCardBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  offerCardKicker: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.9,
+    color: NITOSI_COLORS.sage,
+  },
+  offerCardKickerRescue: {
+    color: NITOSI_COLORS.white,
+  },
+  offerCardTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: NITOSI_COLORS.boneElevated,
+    marginTop: 2,
+  },
+  offerCardMeta: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    color: 'rgba(245, 242, 234, 0.85)',
+    marginTop: 3,
+  },
   offerReviewCta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
     backgroundColor: NITOSI_COLORS.terracotta,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: NITOSI_RADII.sm,
+  },
+  offerReviewText: {
     color: NITOSI_COLORS.white,
     fontWeight: '700',
     fontSize: 13,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 6,
-    overflow: 'hidden',
   },
-  toggleBtn: {
-    borderRadius: 8,
-    paddingVertical: 15,
-    alignItems: 'center',
+
+  quickNavRow: {
+    flexDirection: 'row',
+    gap: 10,
   },
-  toggleBtnOnline: { backgroundColor: NITOSI_COLORS.obsidian },
-  toggleBtnOffline: { backgroundColor: NITOSI_COLORS.terracotta },
-  toggleBtnText: { color: NITOSI_COLORS.bone, fontSize: 15, fontWeight: '700' },
-  quickNavRow: { flexDirection: 'row', gap: 10 },
   quickNavBtn: {
     flex: 1,
+    minHeight: 46,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     backgroundColor: NITOSI_COLORS.white,
     borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 8,
-    paddingVertical: 12,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.md,
+    paddingVertical: 11,
+    paddingHorizontal: 10,
   },
-  quickNavText: { fontSize: 13, fontWeight: '700', color: NITOSI_COLORS.obsidian },
+  quickNavText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: NITOSI_COLORS.obsidian,
+  },
 });

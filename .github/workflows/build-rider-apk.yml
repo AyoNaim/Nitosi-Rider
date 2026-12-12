@@ -79,6 +79,7 @@ jobs:
           EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL || 'https://rider.nitosi.ng' }}
           EXPO_PUBLIC_WS_URL: ${{ vars.EXPO_PUBLIC_WS_URL || secrets.EXPO_PUBLIC_WS_URL || '' }}
           EXPO_PUBLIC_MAPLIBRE_STYLE_URL: ${{ vars.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || secrets.EXPO_PUBLIC_MAPLIBRE_STYLE_URL || 'https://tiles.openfreemap.org/styles/liberty' }}
+          EXPO_PUBLIC_SHOW_DEV_TOOLS: ${{ vars.EXPO_PUBLIC_SHOW_DEV_TOOLS || 'false' }}
         run: |
           if echo "$EXPO_PUBLIC_API_URL $EXPO_PUBLIC_WS_URL" | grep -qi 'nitosi-rider\.vercel\.app'; then
             echo "::error::Legacy nitosi-rider.vercel.app URL detected in EXPO_PUBLIC_API_URL or EXPO_PUBLIC_WS_URL. Update repository variables/secrets to https://rider.nitosi.ng."
@@ -88,6 +89,7 @@ jobs:
           EXPO_PUBLIC_API_URL=$EXPO_PUBLIC_API_URL
           EXPO_PUBLIC_WS_URL=$EXPO_PUBLIC_WS_URL
           EXPO_PUBLIC_MAPLIBRE_STYLE_URL=$EXPO_PUBLIC_MAPLIBRE_STYLE_URL
+          EXPO_PUBLIC_SHOW_DEV_TOOLS=$EXPO_PUBLIC_SHOW_DEV_TOOLS
           EOF
 
       - name: Generate native Android project

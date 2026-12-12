@@ -1,4 +1,4 @@
-export type NotificationVariant = 'success' | 'error' | 'info' | 'warning';
+export type NotificationVariant = 'success' | 'error' | 'info' | 'warning' | 'loading';
 
 export interface NotificationAction {
   label: string;
@@ -16,7 +16,7 @@ export interface NotificationOptions {
   duration?: number;
   /** Keep visible until dismissed manually or replaced via dedupeKey. */
   persistent?: boolean;
-  /** Allow swipe/close dismissal. Defaults to true. */
+  /** Allow swipe/close dismissal. Defaults to true (false while loading unless explicitly overridden). */
   dismissible?: boolean;
   /** Prevent duplicate stacking; updates the active notification in-place when matched. */
   dedupeKey?: string;

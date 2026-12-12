@@ -310,9 +310,14 @@ export async function updateRiderProfile(
     }>('SELECT * FROM rider_profiles WHERE id = $1 LIMIT 1', [riderId]);
     if (!current) throw new NotFoundError('Rider profile not found.');
 
+    const nextPlateNumber =
+      patch.plateNumber !== undefined ? patch.plateNumber.trim().toUpperCase() : current.plate_number;
+    const nextVehicleModel =
+      patch.vehicleModel !== undefined ? patch.vehicleModel.trim() : current.vehicle_model;
+
     const vehicleChanged =
-      (patch.plateNumber && patch.plateNumber.toUpperCase() !== current.plate_number) ||
-      (patch.vehicleModel && patch.vehicleModel !== current.vehicle_model);
+      nextPlateNumber !== (current.plate_number || '').trim().toUpperCase() ||
+      nextVehicleModel !== (current.vehicle_model || '').trim();
 
     // Changing motorcycle details on an already approved account requires reapproval
     const nextStatus =
@@ -340,8 +345,8 @@ export async function updateRiderProfile(
         patch.phone ?? current.phone,
         patch.residentialAddress ?? current.residential_address,
         patch.operatingArea ?? current.operating_area,
-        patch.plateNumber ? patch.plateNumber.toUpperCase() : current.plate_number,
-        patch.vehicleModel ?? current.vehicle_model,
+        nextPlateNumber,
+        nextVehicleModel,
         patch.emergencyContactName ?? current.emergency_contact_name,
         patch.emergencyContactPhone ?? current.emergency_contact_phone,
         nextStatus,

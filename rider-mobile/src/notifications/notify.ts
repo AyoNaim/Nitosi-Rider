@@ -63,6 +63,13 @@ export const notify = {
   warning: (message: string, options?: NotificationOptions): string =>
     dispatch('warning', message, options),
 
+  loading: (message: string, options?: NotificationOptions): string =>
+    dispatch('loading', message, {
+      persistent: true,
+      dismissible: false,
+      ...options,
+    }),
+
   dismiss: (id: string): void => {
     activeController?.dismiss(id);
   },

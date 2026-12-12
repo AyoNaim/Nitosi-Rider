@@ -10,7 +10,13 @@ import {
 } from 'react-native';
 import * as Location from 'expo-location';
 import { AlertTriangle, ShieldAlert } from 'lucide-react-native';
-import { NITOSI_COLORS, OSOGBO_DEFAULT_CENTER } from '../theme/tokens';
+import {
+  NITOSI_COLORS,
+  NITOSI_RADII,
+  NITOSI_SHADOWS,
+  NITOSI_TYPOGRAPHY,
+  OSOGBO_DEFAULT_CENTER,
+} from '../theme/tokens';
 import { riderApi } from '../lib/api';
 import { NotificationViewport, useNotify } from '../notifications';
 import type { EmergencyIncidentType } from '../types';
@@ -116,7 +122,7 @@ export function EmergencySosModal({
     <Modal visible={visible} animationType="slide" transparent statusBarTranslucent>
       <View style={styles.backdrop}>
         <NotificationViewport modalId="emergency-sos-modal" active={visible} />
-        <View style={styles.card}>
+        <View style={[styles.card, NITOSI_SHADOWS.floating]}>
           <View style={styles.header}>
             <ShieldAlert size={22} color={NITOSI_COLORS.red} />
             <Text style={styles.title}>Emergency Dispatch & SOS</Text>
@@ -163,6 +169,7 @@ export function EmergencySosModal({
                 style={styles.input}
                 multiline
                 placeholder="Landmark, parcel status, or assistance needed..."
+                placeholderTextColor={NITOSI_COLORS.muted}
                 value={description}
                 onChangeText={setDescription}
               />
@@ -198,60 +205,73 @@ export function EmergencySosModal({
 }
 
 const styles = StyleSheet.create({
-  backdrop: { flex: 1, backgroundColor: 'rgba(34,34,31,0.75)', justifyContent: 'center', padding: 18 },
+  backdrop: { flex: 1, backgroundColor: NITOSI_COLORS.scrim, justifyContent: 'center', padding: 18 },
   card: {
     backgroundColor: NITOSI_COLORS.boneElevated,
-    borderRadius: 12,
-    borderWidth: 2,
+    borderRadius: NITOSI_RADII.lg,
+    borderWidth: 1.5,
     borderColor: NITOSI_COLORS.red,
-    padding: 18,
+    padding: 20,
   },
   header: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 8 },
-  title: { fontSize: 20, fontWeight: '800', color: NITOSI_COLORS.obsidian },
-  subtitle: { fontSize: 13, lineHeight: 19, color: NITOSI_COLORS.charcoal, marginBottom: 12 },
-  label: { fontSize: 12, fontWeight: '700', color: NITOSI_COLORS.obsidian, marginTop: 8, marginBottom: 6 },
+  title: { ...NITOSI_TYPOGRAPHY.titleSection, fontSize: 20 },
+  subtitle: { ...NITOSI_TYPOGRAPHY.body, fontSize: 13.5, marginBottom: 12 },
+  label: { ...NITOSI_TYPOGRAPHY.label, fontSize: 12.5, marginTop: 8, marginBottom: 6 },
   typeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   typeBtn: {
+    minHeight: 40,
+    justifyContent: 'center',
     backgroundColor: NITOSI_COLORS.white,
     borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 6,
-    paddingHorizontal: 10,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.sm,
+    paddingHorizontal: 12,
     paddingVertical: 8,
   },
   typeBtnActive: { backgroundColor: NITOSI_COLORS.red, borderColor: NITOSI_COLORS.red },
-  typeText: { fontSize: 12, fontWeight: '700', color: NITOSI_COLORS.obsidian },
+  typeText: { fontSize: 12.5, fontWeight: '700', color: NITOSI_COLORS.obsidian },
   typeTextActive: { color: NITOSI_COLORS.white },
   input: {
     backgroundColor: NITOSI_COLORS.white,
     borderWidth: 1,
-    borderColor: NITOSI_COLORS.border,
-    borderRadius: 8,
-    minHeight: 72,
-    padding: 10,
-    fontSize: 13,
+    borderColor: NITOSI_COLORS.borderStrong,
+    borderRadius: NITOSI_RADII.md,
+    minHeight: 78,
+    padding: 12,
+    fontSize: 14,
+    color: NITOSI_COLORS.obsidian,
     textAlignVertical: 'top',
   },
   holdSosBtn: {
     marginTop: 16,
+    minHeight: 52,
     backgroundColor: NITOSI_COLORS.red,
-    borderRadius: 10,
-    paddingVertical: 16,
+    borderRadius: NITOSI_RADII.md,
+    paddingVertical: 15,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   holdSosBtnActive: { backgroundColor: '#8B1E17' },
   holdInner: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   holdText: { color: NITOSI_COLORS.white, fontSize: 15, fontWeight: '800' },
-  cancelBtn: { marginTop: 12, alignItems: 'center', paddingVertical: 10 },
+  cancelBtn: {
+    marginTop: 10,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+  },
   cancelText: { color: NITOSI_COLORS.charcoal, fontWeight: '600', fontSize: 14 },
   confirmBox: { gap: 12, marginTop: 6 },
   confirmTitle: { fontSize: 16, fontWeight: '800', color: NITOSI_COLORS.red },
-  confirmBody: { fontSize: 14, lineHeight: 20, color: NITOSI_COLORS.obsidian },
+  confirmBody: { ...NITOSI_TYPOGRAPHY.body, color: NITOSI_COLORS.obsidian },
   closeDoneBtn: {
+    minHeight: 50,
     backgroundColor: NITOSI_COLORS.obsidian,
-    borderRadius: 8,
+    borderRadius: NITOSI_RADII.md,
     paddingVertical: 14,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   closeDoneText: { color: NITOSI_COLORS.bone, fontWeight: '700', fontSize: 14 },
 });

@@ -8,7 +8,7 @@ import {
   type TextInputProps,
 } from 'react-native';
 import { Eye, EyeOff } from 'lucide-react-native';
-import { NITOSI_COLORS, NITOSI_RADII } from '../theme/tokens';
+import { NITOSI_COLORS, NITOSI_RADII, NITOSI_TYPOGRAPHY } from '../theme/tokens';
 
 interface FormFieldProps extends TextInputProps {
   label: string;
@@ -80,32 +80,31 @@ export const FormField = forwardRef<TextInput, FormFieldProps>(function FormFiel
 
 const styles = StyleSheet.create({
   wrapper: {
-    marginBottom: 16,
+    marginBottom: 15,
   },
   label: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: NITOSI_COLORS.obsidian,
-    marginBottom: 7,
-    letterSpacing: 0.1,
+    ...NITOSI_TYPOGRAPHY.label,
+    marginBottom: 6,
   },
   inputBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 52,
+    minHeight: 50,
     backgroundColor: NITOSI_COLORS.white,
-    borderWidth: 1.5,
-    borderColor: NITOSI_COLORS.boneBorder,
+    borderWidth: 1,
+    borderColor: NITOSI_COLORS.borderStrong,
     borderRadius: NITOSI_RADII.md,
     paddingHorizontal: 14,
   },
   inputBoxFocused: {
+    borderWidth: 1.5,
     borderColor: NITOSI_COLORS.obsidian,
     backgroundColor: NITOSI_COLORS.white,
   },
   inputBoxError: {
+    borderWidth: 1.5,
     borderColor: NITOSI_COLORS.red,
-    backgroundColor: '#FFFDFD',
+    backgroundColor: '#FFFDFC',
   },
   leftIcon: {
     marginRight: 10,
@@ -115,7 +114,7 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '500',
     color: NITOSI_COLORS.obsidian,
-    paddingVertical: 13,
+    paddingVertical: 12,
   },
   eyeButton: {
     minWidth: 44,
@@ -124,14 +123,14 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
   },
   errorText: {
-    marginTop: 6,
+    marginTop: 5,
     fontSize: 12,
     fontWeight: '600',
+    lineHeight: 16,
     color: NITOSI_COLORS.red,
   },
   helperText: {
-    marginTop: 6,
-    fontSize: 12,
-    color: NITOSI_COLORS.muted,
+    marginTop: 5,
+    ...NITOSI_TYPOGRAPHY.helper,
   },
 });

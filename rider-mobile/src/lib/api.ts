@@ -23,15 +23,38 @@ export type UploadImageMimeType =
   | 'image/webp'
   | 'application/octet-stream';
 
+export interface ApiValidationIssue {
+  path: string;
+  message: string;
+}
+
 export class ApiRequestError extends Error {
   status: number;
   code: string;
   requestId?: string;
-  constructor(status: number, code: string, message: string, requestId?: string) {
+  issues?: ApiValidationIssue[];
+  fieldErrors?: Record<string, string>;
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    requestId?: string,
+    issues?: ApiValidationIssue[],
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    if (issues && issues.length > 0) {
+      this.issues = issues;
+      const mapped: Record<string, string> = {};
+      for (const issue of issues) {
+        if (issue.path && !mapped[issue.path]) {
+          mapped[issue.path] = issue.message;
+        }
+      }
+      this.fieldErrors = mapped;
+    }
   }
 }
 
@@ -47,7 +70,8 @@ function formatClassifiedError(
   code: string,
   rawMessage: string,
   requestId?: string,
-): { code: string; message: string; requestId?: string } {
+  issues?: ApiValidationIssue[],
+): { code: string; message: string; requestId?: string; issues?: ApiValidationIssue[] } {
   if (__DEV__ && (status >= 500 || /PG_\d+/i.test(rawMessage))) {
     console.warn('[riderApi]', { status, code, requestId, rawMessage });
   }
@@ -120,13 +144,32 @@ function formatClassifiedError(
         ? 'Something went wrong while processing your request. Please try again.'
         : cleanedRaw,
       requestId,
+      issues,
     };
   }
   return {
     code,
     message: cleanedRaw || 'Unable to complete your request. Please try again.',
     requestId,
+    issues,
   };
+}
+
+function parseIssuesList(rawIssues: unknown): ApiValidationIssue[] | undefined {
+  if (!Array.isArray(rawIssues)) return undefined;
+  const parsed: ApiValidationIssue[] = [];
+  for (const item of rawIssues) {
+    if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.message === 'string' && rec.message.trim()) {
+        parsed.push({
+          path: typeof rec.path === 'string' ? rec.path : '',
+          message: rec.message.trim(),
+        });
+      }
+    }
+  }
+  return parsed.length > 0 ? parsed : undefined;
 }
 
 function extractMobileApiError(
@@ -135,7 +178,7 @@ function extractMobileApiError(
   fallbackCode: string,
   fallbackMessage: string,
   rawText?: string,
-): { code: string; message: string; requestId?: string } {
+): { code: string; message: string; requestId?: string; issues?: ApiValidationIssue[] } {
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
     if (typeof obj.error === 'string' && obj.error.trim()) {
@@ -144,6 +187,7 @@ function extractMobileApiError(
         typeof obj.code === 'string' ? obj.code : fallbackCode,
         obj.error.trim(),
         typeof obj.requestId === 'string' ? obj.requestId : undefined,
+        parseIssuesList(obj.issues),
       );
     }
     if (obj.error && typeof obj.error === 'object') {
@@ -157,7 +201,7 @@ function extractMobileApiError(
         typeof nested.requestId === 'string' && nested.requestId.trim()
           ? nested.requestId.trim()
           : undefined;
-      return formatClassifiedError(status, code, msg, requestId);
+      return formatClassifiedError(status, code, msg, requestId, parseIssuesList(nested.issues));
     }
   }
 
@@ -255,7 +299,13 @@ export async function riderFetch<T>(
             },
           });
         }
-        throw new ApiRequestError(res.status, parsedErr.code, parsedErr.message, parsedErr.requestId);
+        throw new ApiRequestError(
+          res.status,
+          parsedErr.code,
+          parsedErr.message,
+          parsedErr.requestId,
+          parsedErr.issues,
+        );
       }
 
       if (!isTelemetryPath) {
@@ -427,7 +477,16 @@ export const riderApi = {
     });
   },
 
-  updateProfile(patch: Partial<RiderProfile>) {
+  updateProfile(patch: {
+    fullName?: string;
+    phone?: string;
+    residentialAddress?: string;
+    operatingArea?: string;
+    plateNumber?: string;
+    vehicleModel?: string;
+    emergencyContactName?: string;
+    emergencyContactPhone?: string;
+  }) {
     return riderFetch<{ rider: RiderProfile }>('/api/rider/profile', {
       method: 'PATCH',
       body: JSON.stringify(patch),

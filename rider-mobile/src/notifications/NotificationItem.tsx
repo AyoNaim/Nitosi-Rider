@@ -1,16 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import {
+  ActivityIndicator,
   Animated,
   Easing,
   PanResponder,
-  Platform,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react-native';
-import { NITOSI_COLORS, NITOSI_RADII, NITOSI_SPACING } from '../theme/tokens';
+import {
+  NITOSI_COLORS,
+  NITOSI_RADII,
+  NITOSI_SHADOWS,
+  NITOSI_SPACING,
+  NITOSI_TYPOGRAPHY,
+} from '../theme/tokens';
 import type { NotificationRecord, NotificationVariant } from './types';
 
 interface NotificationItemProps {
@@ -27,6 +33,7 @@ interface VariantTheme {
   titleColor: string;
   messageColor: string;
   actionBg: string;
+  actionBorder: string;
   actionTextColor: string;
   closeColor: string;
 }
@@ -34,61 +41,79 @@ interface VariantTheme {
 const VARIANT_THEMES: Record<NotificationVariant, VariantTheme> = {
   success: {
     surfaceBg: NITOSI_COLORS.white,
-    borderColor: 'rgba(63, 98, 50, 0.28)',
+    borderColor: 'rgba(63, 98, 50, 0.24)',
     iconBg: NITOSI_COLORS.sageBg,
     iconColor: NITOSI_COLORS.sageDark,
     titleColor: NITOSI_COLORS.obsidian,
     messageColor: NITOSI_COLORS.charcoal,
     actionBg: NITOSI_COLORS.sageBg,
+    actionBorder: 'rgba(63, 98, 50, 0.22)',
     actionTextColor: NITOSI_COLORS.sageDark,
     closeColor: NITOSI_COLORS.muted,
   },
   error: {
     surfaceBg: NITOSI_COLORS.white,
-    borderColor: 'rgba(184, 51, 42, 0.34)',
+    borderColor: 'rgba(184, 51, 42, 0.32)',
     iconBg: NITOSI_COLORS.redBg,
     iconColor: NITOSI_COLORS.red,
     titleColor: NITOSI_COLORS.obsidian,
     messageColor: NITOSI_COLORS.charcoal,
     actionBg: NITOSI_COLORS.redBg,
+    actionBorder: 'rgba(184, 51, 42, 0.26)',
     actionTextColor: NITOSI_COLORS.red,
     closeColor: NITOSI_COLORS.muted,
   },
   warning: {
     surfaceBg: NITOSI_COLORS.white,
-    borderColor: 'rgba(196, 138, 45, 0.38)',
+    borderColor: 'rgba(196, 138, 45, 0.34)',
     iconBg: NITOSI_COLORS.amberBg,
-    iconColor: '#8F5E10',
+    iconColor: NITOSI_COLORS.amberDark,
     titleColor: NITOSI_COLORS.obsidian,
     messageColor: NITOSI_COLORS.charcoal,
     actionBg: NITOSI_COLORS.amberBg,
+    actionBorder: 'rgba(196, 138, 45, 0.28)',
     actionTextColor: '#7C510B',
     closeColor: NITOSI_COLORS.muted,
   },
   info: {
-    surfaceBg: NITOSI_COLORS.white,
-    borderColor: 'rgba(34, 34, 31, 0.16)',
-    iconBg: NITOSI_COLORS.boneElevated,
-    iconColor: NITOSI_COLORS.obsidian,
-    titleColor: NITOSI_COLORS.obsidian,
-    messageColor: NITOSI_COLORS.charcoal,
-    actionBg: NITOSI_COLORS.boneElevated,
-    actionTextColor: NITOSI_COLORS.obsidian,
-    closeColor: NITOSI_COLORS.muted,
+    surfaceBg: NITOSI_COLORS.obsidian,
+    borderColor: 'rgba(245, 242, 234, 0.14)',
+    iconBg: 'rgba(245, 242, 234, 0.12)',
+    iconColor: NITOSI_COLORS.boneElevated,
+    titleColor: NITOSI_COLORS.boneElevated,
+    messageColor: 'rgba(245, 242, 234, 0.88)',
+    actionBg: 'rgba(245, 242, 234, 0.16)',
+    actionBorder: 'rgba(245, 242, 234, 0.2)',
+    actionTextColor: NITOSI_COLORS.boneElevated,
+    closeColor: 'rgba(245, 242, 234, 0.65)',
+  },
+  loading: {
+    surfaceBg: NITOSI_COLORS.obsidian,
+    borderColor: 'rgba(245, 242, 234, 0.14)',
+    iconBg: 'rgba(245, 242, 234, 0.12)',
+    iconColor: NITOSI_COLORS.boneElevated,
+    titleColor: NITOSI_COLORS.boneElevated,
+    messageColor: 'rgba(245, 242, 234, 0.9)',
+    actionBg: 'rgba(245, 242, 234, 0.16)',
+    actionBorder: 'rgba(245, 242, 234, 0.2)',
+    actionTextColor: NITOSI_COLORS.boneElevated,
+    closeColor: 'rgba(245, 242, 234, 0.65)',
   },
 };
 
 function renderVariantIcon(variant: NotificationVariant, color: string) {
   switch (variant) {
     case 'success':
-      return <CheckCircle2 size={17} color={color} strokeWidth={2.2} />;
+      return <CheckCircle2 size={16} color={color} strokeWidth={2.2} />;
     case 'error':
-      return <AlertCircle size={17} color={color} strokeWidth={2.2} />;
+      return <AlertCircle size={16} color={color} strokeWidth={2.2} />;
     case 'warning':
-      return <AlertTriangle size={17} color={color} strokeWidth={2.2} />;
+      return <AlertTriangle size={16} color={color} strokeWidth={2.2} />;
+    case 'loading':
+      return <ActivityIndicator size="small" color={color} />;
     case 'info':
     default:
-      return <Info size={17} color={color} strokeWidth={2.2} />;
+      return <Info size={16} color={color} strokeWidth={2.2} />;
   }
 }
 
@@ -100,27 +125,27 @@ export const NotificationItem = React.memo(function NotificationItem({
   const theme = VARIANT_THEMES[item.variant];
   const opacity = useRef(new Animated.Value(0)).current;
   const translateY = useRef(new Animated.Value(reducedMotion ? 0 : -18)).current;
-  const scale = useRef(new Animated.Value(reducedMotion ? 1 : 0.96)).current;
+  const scale = useRef(new Animated.Value(reducedMotion ? 1 : 0.97)).current;
   const dismissingRef = useRef(false);
 
   useEffect(() => {
     const anim = Animated.parallel([
       Animated.timing(opacity, {
         toValue: 1,
-        duration: reducedMotion ? 110 : 210,
+        duration: reducedMotion ? 110 : 200,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
       Animated.spring(translateY, {
         toValue: 0,
-        tension: 210,
-        friction: 22,
+        tension: 220,
+        friction: 24,
         useNativeDriver: true,
       }),
       Animated.spring(scale, {
         toValue: 1,
         tension: 220,
-        friction: 22,
+        friction: 24,
         useNativeDriver: true,
       }),
     ]);
@@ -136,13 +161,13 @@ export const NotificationItem = React.memo(function NotificationItem({
     Animated.parallel([
       Animated.timing(opacity, {
         toValue: 0,
-        duration: reducedMotion ? 90 : 155,
+        duration: reducedMotion ? 90 : 145,
         easing: Easing.in(Easing.cubic),
         useNativeDriver: true,
       }),
       Animated.timing(translateY, {
-        toValue: reducedMotion ? 0 : -16,
-        duration: reducedMotion ? 90 : 155,
+        toValue: reducedMotion ? 0 : -14,
+        duration: reducedMotion ? 90 : 145,
         easing: Easing.in(Easing.cubic),
         useNativeDriver: true,
       }),
@@ -185,15 +210,19 @@ export const NotificationItem = React.memo(function NotificationItem({
     Promise.resolve(action.onPress()).catch(() => {});
   };
 
-  const showCloseButton = item.dismissible && (item.persistent || item.variant === 'error' || Boolean(item.action));
+  const showCloseButton =
+    item.dismissible && (item.persistent || item.variant === 'error' || Boolean(item.action));
 
   return (
     <Animated.View
       {...panResponder.panHandlers}
       accessibilityRole="alert"
-      accessibilityLiveRegion={item.variant === 'error' || item.variant === 'warning' ? 'assertive' : 'polite'}
+      accessibilityLiveRegion={
+        item.variant === 'error' || item.variant === 'warning' ? 'assertive' : 'polite'
+      }
       style={[
         styles.card,
+        NITOSI_SHADOWS.floating,
         {
           backgroundColor: theme.surfaceBg,
           borderColor: theme.borderColor,
@@ -227,7 +256,14 @@ export const NotificationItem = React.memo(function NotificationItem({
       {item.action ? (
         <TouchableOpacity
           onPress={handleActionPress}
-          style={[styles.actionBtn, { backgroundColor: theme.actionBg }]}
+          activeOpacity={0.8}
+          style={[
+            styles.actionBtn,
+            {
+              backgroundColor: theme.actionBg,
+              borderColor: theme.actionBorder,
+            },
+          ]}
           hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
           accessibilityRole="button"
           accessibilityLabel={item.action.label}
@@ -241,8 +277,9 @@ export const NotificationItem = React.memo(function NotificationItem({
       {showCloseButton ? (
         <TouchableOpacity
           onPress={animateOutAndDismiss}
+          activeOpacity={0.7}
           style={styles.closeBtn}
-          hitSlop={{ top: 10, bottom: 10, left: 8, right: 10 }}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           accessibilityRole="button"
           accessibilityLabel="Dismiss notification"
         >
@@ -257,28 +294,11 @@ const styles = StyleSheet.create({
   card: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: NITOSI_SPACING.sm + 2,
+    gap: NITOSI_SPACING.sm + 3,
     borderWidth: 1,
-    borderRadius: NITOSI_RADII.md + 2,
+    borderRadius: NITOSI_RADII.lg,
     paddingVertical: 11,
-    paddingHorizontal: 13,
-    ...Platform.select({
-      ios: {
-        shadowColor: '#141412',
-        shadowOffset: { width: 0, height: 6 },
-        shadowOpacity: 0.12,
-        shadowRadius: 14,
-      },
-      android: {
-        elevation: 9,
-      },
-      default: {
-        shadowColor: '#141412',
-        shadowOffset: { width: 0, height: 6 },
-        shadowOpacity: 0.12,
-        shadowRadius: 14,
-      },
-    }),
+    paddingHorizontal: 14,
   },
   iconBadge: {
     width: 30,
@@ -293,11 +313,10 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   title: {
+    ...NITOSI_TYPOGRAPHY.cardTitle,
     fontSize: 13.5,
-    fontWeight: '700',
     lineHeight: 18,
     marginBottom: 1,
-    letterSpacing: -0.1,
   },
   message: {
     fontSize: 13,
@@ -306,13 +325,13 @@ const styles = StyleSheet.create({
   },
   messageStandalone: {
     fontWeight: '600',
-    color: NITOSI_COLORS.obsidian,
   },
   actionBtn: {
-    minHeight: 32,
+    minHeight: 34,
     paddingHorizontal: 11,
     paddingVertical: 6,
     borderRadius: NITOSI_RADII.sm,
+    borderWidth: 1,
     justifyContent: 'center',
     alignItems: 'center',
     flexShrink: 0,
@@ -322,8 +341,8 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   closeBtn: {
-    width: 28,
-    height: 28,
+    width: 32,
+    height: 32,
     borderRadius: 8,
     justifyContent: 'center',
     alignItems: 'center',
