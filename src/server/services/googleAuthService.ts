@@ -647,6 +647,14 @@ export async function handleGoogleCallback(
           }
           userId = existingUser.id;
           linkedExistingAccount = true;
+          await tx.execute(
+            `UPDATE users
+             SET email_verified = TRUE,
+                 email_verified_at = COALESCE(email_verified_at, $1),
+                 updated_at = $1
+             WHERE id = $2`,
+            [txNow, existingUser.id],
+          );
           if (!boundGoogle) {
             await tx.execute(
               `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
@@ -667,8 +675,9 @@ export async function handleGoogleCallback(
           isNewAccount = true;
           await tx.execute(
             `INSERT INTO users (
-              id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
-            ) VALUES ($1, $2, '!OAUTH_GOOGLE_ONLY!', $3, '', 'CUSTOMER', 'Oke-Fia', '', $4, $5)`,
+              id, email, password_hash, full_name, phone, role, default_area, saved_address,
+              email_verified, email_verified_at, created_at, updated_at
+            ) VALUES ($1, $2, '!OAUTH_GOOGLE_ONLY!', $3, '', 'CUSTOMER', 'Oke-Fia', '', TRUE, $4, $4, $5)`,
             [userId, identity.email, identity.name, txNow, txNow],
           );
 

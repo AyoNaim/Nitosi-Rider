@@ -12,6 +12,7 @@ import type {
   RiderProfile,
   RiderRealtimeTokenResponse,
   RouteEstimate,
+  SignupVerificationPendingResponse,
 } from '../types';
 
 // Vercel Serverless Functions enforce a 4.5 MB request body ceiling; keep mobile binary uploads safely below it.
@@ -34,17 +35,20 @@ export class ApiRequestError extends Error {
   requestId?: string;
   issues?: ApiValidationIssue[];
   fieldErrors?: Record<string, string>;
+  meta?: Record<string, unknown>;
   constructor(
     status: number,
     code: string,
     message: string,
     requestId?: string,
     issues?: ApiValidationIssue[],
+    meta?: Record<string, unknown>,
   ) {
     super(message);
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    this.meta = meta;
     if (issues && issues.length > 0) {
       this.issues = issues;
       const mapped: Record<string, string> = {};
@@ -178,7 +182,13 @@ function extractMobileApiError(
   fallbackCode: string,
   fallbackMessage: string,
   rawText?: string,
-): { code: string; message: string; requestId?: string; issues?: ApiValidationIssue[] } {
+): {
+  code: string;
+  message: string;
+  requestId?: string;
+  issues?: ApiValidationIssue[];
+  meta?: Record<string, unknown>;
+} {
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
     if (typeof obj.error === 'string' && obj.error.trim()) {
@@ -201,7 +211,12 @@ function extractMobileApiError(
         typeof nested.requestId === 'string' && nested.requestId.trim()
           ? nested.requestId.trim()
           : undefined;
-      return formatClassifiedError(status, code, msg, requestId, parseIssuesList(nested.issues));
+      const { code: _c, message: _m, requestId: _r, issues: _i, ...restMeta } = nested;
+      const meta = Object.keys(restMeta).length > 0 ? restMeta : undefined;
+      return {
+        ...formatClassifiedError(status, code, msg, requestId, parseIssuesList(nested.issues)),
+        meta,
+      };
     }
   }
 
@@ -305,6 +320,7 @@ export async function riderFetch<T>(
           parsedErr.message,
           parsedErr.requestId,
           parsedErr.issues,
+          parsedErr.meta,
         );
       }
 
@@ -438,7 +454,9 @@ export const riderApi = {
     emergencyContactName?: string;
     emergencyContactPhone?: string;
   }) {
-    const res = await riderFetch<{ token: string; rider: RiderProfile }>('/api/rider/register', {
+    const res = await riderFetch<
+      SignupVerificationPendingResponse | { token: string; rider: RiderProfile }
+    >('/api/rider/register', {
       method: 'POST',
       skipAuth: true,
       body: JSON.stringify({
@@ -455,8 +473,63 @@ export const riderApi = {
         ...(input.emergencyContactPhone?.trim() ? { emergencyContactPhone: input.emergencyContactPhone.trim() } : {}),
       }),
     });
+    if ('token' in res && typeof res.token === 'string' && res.token) {
+      await setStoredRiderToken(res.token);
+    }
+    return res;
+  },
+
+  async verifyEmailOtp(email: string, code: string) {
+    const res = await riderFetch<{ token: string; user: { id: string; role: string; email: string } }>(
+      '/api/auth/verify-email-otp',
+      {
+        method: 'POST',
+        skipAuth: true,
+        body: JSON.stringify({ email: email.trim(), code: code.trim() }),
+      },
+    );
     await setStoredRiderToken(res.token);
     return res;
+  },
+
+  resendVerificationOtp(email: string) {
+    return riderFetch<{ ok: boolean; resendCooldownSeconds?: number; message?: string }>(
+      '/api/auth/resend-verification-otp',
+      {
+        method: 'POST',
+        skipAuth: true,
+        body: JSON.stringify({ email: email.trim() }),
+      },
+    );
+  },
+
+  requestPasswordReset(email: string) {
+    return riderFetch<{
+      ok: boolean;
+      resendCooldownSeconds?: number;
+      expiresInSeconds?: number;
+      message?: string;
+    }>('/api/auth/forgot-password/request', {
+      method: 'POST',
+      skipAuth: true,
+      body: JSON.stringify({ email: email.trim() }),
+    });
+  },
+
+  verifyPasswordResetOtp(email: string, code: string) {
+    return riderFetch<{ valid: boolean; message?: string }>('/api/auth/forgot-password/verify', {
+      method: 'POST',
+      skipAuth: true,
+      body: JSON.stringify({ email: email.trim(), code: code.trim() }),
+    });
+  },
+
+  resetPassword(email: string, code: string, newPassword: string) {
+    return riderFetch<{ ok: boolean; message?: string }>('/api/auth/forgot-password/reset', {
+      method: 'POST',
+      skipAuth: true,
+      body: JSON.stringify({ email: email.trim(), code: code.trim(), newPassword }),
+    });
   },
 
   getMe() {

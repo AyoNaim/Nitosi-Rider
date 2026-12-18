@@ -441,6 +441,16 @@ export interface AuthUser {
   savedAddress: string;
   notifySms: boolean;
   notifyEmail: boolean;
+  emailVerified?: boolean;
+}
+
+export interface SignupVerificationPendingResponse {
+  requiresEmailVerification: true;
+  email: string;
+  role: UserRole;
+  expiresInSeconds: number;
+  resendCooldownSeconds: number;
+  message: string;
 }
 
 export interface BusinessHour {

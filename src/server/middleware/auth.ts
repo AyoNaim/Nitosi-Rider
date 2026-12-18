@@ -287,7 +287,11 @@ function isSafeCookieMutationRequest(req: Request): boolean {
   return Boolean(originHeader && hostHeader);
 }
 
-export async function loadAuthUserById(userId: string, executor?: DbExecutor): Promise<AuthUser | null> {
+export async function loadAuthUserById(
+  userId: string,
+  executor?: DbExecutor,
+  options?: { allowUnverified?: boolean },
+): Promise<AuthUser | null> {
   const db = executor ?? getDb();
   const row = await db.queryOne<{
     id: string;
@@ -299,13 +303,14 @@ export async function loadAuthUserById(userId: string, executor?: DbExecutor): P
     saved_address: string;
     notify_sms: boolean | number;
     notify_email: boolean | number;
+    email_verified: boolean | number;
     is_suspended: boolean | number;
     is_ussd_guest: boolean | number;
     organisation_id: string | null;
     organisation_name: string | null;
   }>(
     `SELECT u.id, u.email, u.full_name, u.phone, u.role, u.default_area, u.saved_address,
-            u.notify_sms, u.notify_email, u.is_suspended, u.is_ussd_guest,
+            u.notify_sms, u.notify_email, u.email_verified, u.is_suspended, u.is_ussd_guest,
             m.organisation_id, o.name AS organisation_name
      FROM users u
      LEFT JOIN organisation_memberships m ON m.user_id = u.id
@@ -316,6 +321,11 @@ export async function loadAuthUserById(userId: string, executor?: DbExecutor): P
   );
 
   if (!row || toBool(row.is_suspended) || toBool(row.is_ussd_guest)) {
+    return null;
+  }
+
+  const emailVerified = toBool(row.email_verified);
+  if (!options?.allowUnverified && !emailVerified) {
     return null;
   }
 
@@ -331,6 +341,7 @@ export async function loadAuthUserById(userId: string, executor?: DbExecutor): P
     savedAddress: row.saved_address,
     notifySms: toBool(row.notify_sms),
     notifyEmail: toBool(row.notify_email),
+    emailVerified,
   };
 }
 

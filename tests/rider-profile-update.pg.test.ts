@@ -8,6 +8,7 @@ import { createLocalDevPgExecutor } from '../src/server/db/localDevPg';
 import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
 import type { RiderProfile } from '../rider-mobile/src/types';
+import { fetchRiderMeForTest, installTestOtpCapture, verifyTestEmailOtp } from './helpers/otpTestHelper';
 
 type ProfileValidationModule = typeof import('../rider-mobile/src/lib/profileValidation');
 
@@ -96,22 +97,28 @@ describe('Rider Profile Save Validation & Persistence Regression Suite', () => {
     expect(adminClaim.status).toBe(200);
     adminToken = adminClaim.data.token;
 
-    // Register rider with simplified registration (omitting optional plateNumber / address / emergency contact)
-    const reg = await api<{ token: string; rider: RiderProfile }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Ayo Mide',
-        email: 'ayo.profile-regression@nitosi.ng',
-        phone: '09032139771',
-        password: 'RiderPassword2026!',
-        operatingArea: 'Oke-Fia',
-        vehicleModel: 'Motorcycle',
-      },
-    });
-    expect(reg.status).toBe(201);
-    riderToken = reg.data.token;
-    riderId = reg.data.rider.id;
-    expect(reg.data.rider.plateNumber).toBe('');
+    const restoreOtp = installTestOtpCapture();
+    try {
+      // Register rider with simplified registration (omitting optional plateNumber / address / emergency contact)
+      const reg = await api<{ requiresEmailVerification: boolean }>('/api/rider/register', {
+        method: 'POST',
+        body: {
+          fullName: 'Ayo Mide',
+          email: 'ayo.profile-regression@nitosi.ng',
+          phone: '09032139771',
+          password: 'RiderPassword2026!',
+          operatingArea: 'Oke-Fia',
+          vehicleModel: 'Motorcycle',
+        },
+      });
+      expect(reg.status).toBe(201);
+      riderToken = (await verifyTestEmailOtp(baseUrl, 'ayo.profile-regression@nitosi.ng')).token;
+      const me = await fetchRiderMeForTest(baseUrl, riderToken);
+      riderId = me.rider.id;
+      expect(me.rider.plateNumber).toBe('');
+    } finally {
+      restoreOtp();
+    }
 
     const photoUpload = await api('/api/rider/verification/vehicle-photo', {
       method: 'POST',

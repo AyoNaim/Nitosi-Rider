@@ -30,6 +30,7 @@ import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBac
 import { useNotify } from '../notifications';
 import { NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { FormField } from '../components/FormField';
+import { EmailOtpVerificationCard } from '../components/AuthOtpFlows';
 import { VehiclePhotoUploader, type SelectedVehiclePhoto } from '../components/VehiclePhotoUploader';
 
 interface RegistrationScreenProps {
@@ -41,7 +42,7 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function RegistrationScreen({ onRegistered, onBackToLogin }: RegistrationScreenProps) {
   const notify = useNotify();
-  const [step, setStep] = useState<1 | 2>(1);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
 
   // Minimal required onboarding details
   const [fullName, setFullName] = useState('');
@@ -64,21 +65,24 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
   const [submitting, setSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [phaseLabel, setPhaseLabel] = useState('');
+  const [verifyEmail, setVerifyEmail] = useState('');
+  const [verifyCooldown, setVerifyCooldown] = useState(45);
 
   // Tracks completed steps so retries resume without duplicating account creation or photo uploads
   const accountCreatedRef = useRef(false);
   const [accountCreated, setAccountCreated] = useState(false);
+  const emailVerifiedRef = useRef(false);
   const uploadedPhotoUriRef = useRef<string | null>(null);
   const uploadIdempotencyKeyRef = useRef<string>(`upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
 
   const phoneRef = useRef<TextInput>(null);
   const emailRef = useRef<TextInput>(null);
   const passwordRef = useRef<TextInput>(null);
-  const progressAnim = useRef(new Animated.Value(0.5)).current;
+  const progressAnim = useRef(new Animated.Value(0.33)).current;
 
   useEffect(() => {
     Animated.timing(progressAnim, {
-      toValue: step === 1 ? 0.5 : 1,
+      toValue: step === 1 ? 0.33 : step === 2 ? 0.66 : 1,
       duration: 220,
       useNativeDriver: false,
     }).start();
@@ -86,6 +90,10 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
 
   const handleBackNavigation = () => {
     if (submitting) return true;
+    if (step === 3) {
+      onBackToLogin();
+      return true;
+    }
     if (step === 2 && !accountCreated) {
       notify.dismissByKey('reg-submit-error');
       setStep(1);
@@ -132,37 +140,17 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
     setStep(2);
   };
 
-  const handleSubmitApplication = async () => {
-    if (submitting) return;
-    Keyboard.dismiss();
-    notify.dismissByKey('reg-submit-error');
-    notify.dismissByKey('reg-photo-error');
-
+  const finalizePhotoUploadAndSubmit = async () => {
     if (!selectedPhoto) {
-      notify.warning('Add a clear photograph of your delivery motorcycle before submitting.', {
-        dedupeKey: 'reg-photo-error',
-      });
+      await onRegistered();
       return;
     }
     setUploadFailed(false);
-
     setSubmitting(true);
-    setUploadProgress(0.08);
+    setUploadProgress(0.2);
     try {
       await notify.promise(
         async () => {
-          if (!accountCreatedRef.current) {
-            setPhaseLabel('Creating your courier profile...');
-            await riderApi.registerRider({
-              fullName: fullName.trim(),
-              email: email.trim(),
-              phone: phone.trim().replace(/\s+/g, ' '),
-              password,
-            });
-            accountCreatedRef.current = true;
-            setAccountCreated(true);
-          }
-
           if (uploadedPhotoUriRef.current !== selectedPhoto.uri) {
             setPhaseLabel('Uploading vehicle photograph...');
             setUploadProgress(0.22);
@@ -183,8 +171,73 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
           await onRegistered();
         },
         {
-          loading: 'Submitting rider application…',
+          loading: 'Uploading motorcycle photo…',
           success: 'Application submitted for verification.',
+          error: (err) => ({
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Could not upload your motorcycle photo. Check your connection and retry.',
+            action: {
+              label: 'Retry',
+              onPress: () => {
+                finalizePhotoUploadAndSubmit().catch(() => {});
+              },
+            },
+          }),
+        },
+        {
+          dedupeKey: 'reg-submit',
+          fallbackErrorMessage: 'Could not complete your application. Check your connection and try again.',
+        },
+      );
+    } catch {
+      setUploadFailed(true);
+      setStep(2);
+    } finally {
+      setSubmitting(false);
+      setPhaseLabel('');
+    }
+  };
+
+  const handleSubmitApplication = async () => {
+    if (submitting) return;
+    Keyboard.dismiss();
+    notify.dismissByKey('reg-submit-error');
+    notify.dismissByKey('reg-photo-error');
+
+    if (!selectedPhoto) {
+      notify.warning('Add a clear photograph of your delivery motorcycle before submitting.', {
+        dedupeKey: 'reg-photo-error',
+      });
+      return;
+    }
+
+    if (accountCreatedRef.current && emailVerifiedRef.current) {
+      await finalizePhotoUploadAndSubmit();
+      return;
+    }
+
+    setUploadFailed(false);
+    setSubmitting(true);
+    setUploadProgress(0.08);
+    try {
+      const registerOutcome = await notify.promise(
+        async () => {
+          setPhaseLabel('Creating your courier profile...');
+          return riderApi.registerRider({
+            fullName: fullName.trim(),
+            email: email.trim(),
+            phone: phone.trim().replace(/\s+/g, ' '),
+            password,
+          });
+        },
+        {
+          loading: 'Creating your rider account…',
+          success: (res) =>
+            'requiresEmailVerification' in res && res.requiresEmailVerification
+              ? 'Verification code sent to your email.'
+              : 'Rider account created.',
           error: (err) => {
             if (err instanceof ApiRequestError) {
               if (err.status === 409) {
@@ -223,6 +276,22 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
           fallbackErrorMessage: 'Could not complete your application. Check your connection and try again.',
         },
       );
+
+      accountCreatedRef.current = true;
+      setAccountCreated(true);
+
+      if (
+        'requiresEmailVerification' in registerOutcome &&
+        registerOutcome.requiresEmailVerification
+      ) {
+        setVerifyEmail(registerOutcome.email || email.trim().toLowerCase());
+        setVerifyCooldown(registerOutcome.resendCooldownSeconds ?? 45);
+        setStep(3);
+        return;
+      }
+
+      emailVerifiedRef.current = true;
+      await finalizePhotoUploadAndSubmit();
     } catch {
       setUploadFailed(true);
     } finally {
@@ -257,7 +326,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
           </Text>
         </TouchableOpacity>
 
-        <Text style={styles.stepLabel}>Step {step} of 2</Text>
+        <Text style={styles.stepLabel}>Step {step} of 3</Text>
       </View>
 
       <View style={styles.progressTrack}>
@@ -394,7 +463,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
                   </TouchableOpacity>
                 </View>
               </View>
-            ) : (
+            ) : step === 2 ? (
               <View>
                 <View style={styles.headerBlock}>
                   <Text style={styles.heading}>Your delivery vehicle</Text>
@@ -451,7 +520,7 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
                   disabled={!selectedPhoto || submitting}
                   activeOpacity={0.86}
                   accessibilityRole="button"
-                  accessibilityLabel="Submit rider application"
+                  accessibilityLabel="Continue and verify email"
                 >
                   {submitting ? (
                     <View style={styles.btnContent}>
@@ -461,15 +530,32 @@ export function RegistrationScreen({ onRegistered, onBackToLogin }: Registration
                       </Text>
                     </View>
                   ) : (
-                    <Text style={styles.primaryBtnText}>Submit Application</Text>
+                    <Text style={styles.primaryBtnText}>
+                      {accountCreated && emailVerifiedRef.current
+                        ? 'Retry Upload & Submit'
+                        : 'Continue & Verify Email'}
+                    </Text>
                   )}
                 </TouchableOpacity>
 
                 {!selectedPhoto ? (
                   <Text style={styles.photoRequiredHint}>
-                    Select or capture a motorcycle photo above to submit.
+                    Select or capture a motorcycle photo above to continue.
                   </Text>
                 ) : null}
+              </View>
+            ) : (
+              <View style={styles.formSurface}>
+                <EmailOtpVerificationCard
+                  email={verifyEmail}
+                  initialCooldownSeconds={verifyCooldown}
+                  subtitle={`Enter the 6-digit code sent to ${verifyEmail} to verify your account and submit your motorcycle photo.`}
+                  onVerified={async () => {
+                    emailVerifiedRef.current = true;
+                    await finalizePhotoUploadAndSubmit();
+                  }}
+                  onBack={onBackToLogin}
+                />
               </View>
             )}
 

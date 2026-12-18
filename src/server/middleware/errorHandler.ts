@@ -5,11 +5,13 @@ import { emitStructuredLog, getRequestId } from './requestLogger';
 export class AppError extends Error {
   statusCode: number;
   code: string;
+  meta?: Record<string, unknown>;
 
-  constructor(statusCode: number, code: string, message: string) {
+  constructor(statusCode: number, code: string, message: string, meta?: Record<string, unknown>) {
     super(message);
     this.statusCode = statusCode;
     this.code = code;
+    this.meta = meta;
   }
 }
 
@@ -460,6 +462,7 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
         code: err.code,
         message: err.message,
         requestId,
+        ...(err.meta ? err.meta : {}),
       },
     });
     return;

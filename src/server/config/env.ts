@@ -439,6 +439,31 @@ export function resolveBetterAuthBaseUrl(): string {
   return getAppBaseUrl() || 'http://localhost:3000';
 }
 
+export function getOtpPepper(): string {
+  const configured = sanitizeEnvScalar(process.env.OTP_PEPPER);
+  if (configured && !isPlaceholder(configured)) {
+    return configured;
+  }
+  return crypto
+    .createHmac('sha256', getRequiredSessionSecret())
+    .update('nitosi-email-otp-pepper-v1')
+    .digest('hex');
+}
+
+export function getResendConfig(): {
+  apiKey: string | null;
+  fromEmail: string;
+  configured: boolean;
+} {
+  const apiKey = sanitizeGatewaySecret(process.env.RESEND_API_KEY);
+  const fromEmail = sanitizeEnvScalar(process.env.RESEND_FROM_EMAIL) || 'Nítòsí <no-reply@nitosi.ng>';
+  return {
+    apiKey: apiKey && !isPlaceholder(apiKey) ? apiKey : null,
+    fromEmail,
+    configured: Boolean(apiKey && !isPlaceholder(apiKey)),
+  };
+}
+
 export function isTrustedOriginHost(host: string): boolean {
   const raw = host.trim().toLowerCase();
   if (!raw) return false;

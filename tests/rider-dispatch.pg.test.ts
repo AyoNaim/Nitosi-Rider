@@ -7,6 +7,7 @@ import { createLocalDevPgExecutor } from '../src/server/db/localDevPg';
 import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
 import { processExpiredDispatchOffers, dispatchOrderWave } from '../src/server/services/dispatchService';
+import { fetchRiderMeForTest, installTestOtpCapture, verifyTestEmailOtp } from './helpers/otpTestHelper';
 
 const VALID_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -152,29 +153,33 @@ describe('Nítòsí Rider Dispatch, Geospatial Routing & Emergency SOS Integrati
   });
 
   it('2. Validates vehicle ownership photo uploads, private blob access, and re-verification on bike change', async () => {
-    const regRes = await api<{
-      token: string;
-      rider: { id: string; verificationStatus: string };
-    }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Segun Ogunbiyi',
-        email: 'rider.segun@nitosi.ng',
-        phone: '+234 803 555 1212',
-        password: 'RiderPassword2026!',
-        residentialAddress: '22 Station Road, Olaiya, Osogbo',
-        operatingArea: 'Olaiya',
-        vehicleType: 'MOTORCYCLE',
-        plateNumber: 'OSG-512-AB',
-        vehicleModel: 'TVS HLX 125',
-        emergencyContactName: 'Funke Ogunbiyi',
-        emergencyContactPhone: '+234 805 222 3333',
-      },
-    });
-    expect(regRes.status).toBe(201);
-    expect(regRes.data.rider.verificationStatus).toBe('NOT_SUBMITTED');
-    const riderToken = regRes.data.token;
-    const riderId = regRes.data.rider.id;
+    const restoreOtp = installTestOtpCapture();
+    let riderToken = '';
+    try {
+      const regRes = await api<{ requiresEmailVerification: boolean }>('/api/rider/register', {
+        method: 'POST',
+        body: {
+          fullName: 'Segun Ogunbiyi',
+          email: 'rider.segun@nitosi.ng',
+          phone: '+234 803 555 1212',
+          password: 'RiderPassword2026!',
+          residentialAddress: '22 Station Road, Olaiya, Osogbo',
+          operatingArea: 'Olaiya',
+          vehicleType: 'MOTORCYCLE',
+          plateNumber: 'OSG-512-AB',
+          vehicleModel: 'TVS HLX 125',
+          emergencyContactName: 'Funke Ogunbiyi',
+          emergencyContactPhone: '+234 805 222 3333',
+        },
+      });
+      expect(regRes.status).toBe(201);
+      riderToken = (await verifyTestEmailOtp(baseUrl, 'rider.segun@nitosi.ng')).token;
+    } finally {
+      restoreOtp();
+    }
+    const me = await fetchRiderMeForTest(baseUrl, riderToken);
+    expect(me.rider.verificationStatus).toBe('NOT_SUBMITTED');
+    const riderId = me.rider.id;
 
     // Submit before upload must fail
     const prematureSubmit = await api('/api/rider/verification/submit', {
@@ -865,32 +870,29 @@ describe('Nítòsí Rider Dispatch, Geospatial Routing & Emergency SOS Integrati
   });
 
   it('9. Supports simplified rider signup (name, phone, email, password + binary vehicle photo) through admin approval', async () => {
-    // Register with minimal personal fields only (omitting residentialAddress, plateNumber, emergency contact)
-    const simpleReg = await api<{
-      token: string;
-      rider: {
-        id: string;
-        fullName: string;
-        phone: string;
-        vehicleType: string;
-        verificationStatus: string;
-      };
-    }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Tobi Adebisi',
-        email: 'rider.tobi.simple@nitosi.ng',
-        phone: '+234 807 611 2094',
-        password: 'SimpleRider2026!',
-        vehicleType: 'MOTORCYCLE',
-      },
-    });
-    expect(simpleReg.status).toBe(201);
-    expect(simpleReg.data.rider.verificationStatus).toBe('NOT_SUBMITTED');
-    expect(simpleReg.data.rider.vehicleType).toBe('MOTORCYCLE');
-
-    const tobiToken = simpleReg.data.token;
-    const tobiRiderId = simpleReg.data.rider.id;
+    const restoreOtp = installTestOtpCapture();
+    let tobiToken = '';
+    try {
+      // Register with minimal personal fields only (omitting residentialAddress, plateNumber, emergency contact)
+      const simpleReg = await api<{ requiresEmailVerification: boolean }>('/api/rider/register', {
+        method: 'POST',
+        body: {
+          fullName: 'Tobi Adebisi',
+          email: 'rider.tobi.simple@nitosi.ng',
+          phone: '+234 807 611 2094',
+          password: 'SimpleRider2026!',
+          vehicleType: 'MOTORCYCLE',
+        },
+      });
+      expect(simpleReg.status).toBe(201);
+      tobiToken = (await verifyTestEmailOtp(baseUrl, 'rider.tobi.simple@nitosi.ng')).token;
+    } finally {
+      restoreOtp();
+    }
+    const me = await fetchRiderMeForTest(baseUrl, tobiToken);
+    expect(me.rider.verificationStatus).toBe('NOT_SUBMITTED');
+    expect(me.rider.vehicleType).toBe('MOTORCYCLE');
+    const tobiRiderId = me.rider.id;
 
     // Cannot submit verification or go online without a vehicle photograph
     const noPhotoSubmit = await api('/api/rider/verification/submit', {

@@ -165,3 +165,13 @@ export interface RiderRealtimeTokenResponse {
   accessToken?: string;
   rlsStatus?: 'READY' | 'POLICY_MISSING' | 'RLS_DISABLED' | 'NOT_APPLICABLE' | 'UNVERIFIED';
 }
+
+export interface SignupVerificationPendingResponse {
+  requiresEmailVerification: true;
+  email: string;
+  role: string;
+  expiresInSeconds: number;
+  resendCooldownSeconds: number;
+  message: string;
+}
+

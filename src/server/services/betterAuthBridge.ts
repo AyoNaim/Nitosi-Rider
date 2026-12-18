@@ -49,6 +49,31 @@ export function getBetterAuthConfigSummary(): {
 }
 
 /**
+ * Invalidates both custom Nítòsí PostgreSQL user_sessions and any Better Auth session
+ * records linked to the user upon password reset or security lockout.
+ */
+export async function invalidateBetterAuthSessionsForUser(userId: string): Promise<void> {
+  try {
+    const db = getDb();
+    await db.execute('UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1', [userId]);
+    const baSessionExists = await db.queryOne<{ exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name = 'session'
+       ) AS exists`,
+    );
+    if (baSessionExists?.exists) {
+      await db.execute('DELETE FROM "session" WHERE "userId" = $1', [userId]);
+    }
+  } catch (err) {
+    emitStructuredLog('warn', 'better_auth_session_invalidation_warning', {
+      userId,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
  * Better Auth + Existing Nítòsí PostgreSQL Identity Bridge.
  *
  * When DATABASE_URL is configured (Supabase PostgreSQL), Better Auth mounts synchronously
@@ -151,19 +176,22 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
   passwordHash: string;
   defaultArea: string;
   residentialAddress: string;
+  requireEmailVerification?: boolean;
   txExecutor?: DbExecutor;
-}): Promise<{ user: AuthUser; token: string; linkedExisting: boolean }> {
+}): Promise<{ user: AuthUser; token: string | null; linkedExisting: boolean }> {
   const normalizedEmail = params.email.trim().toLowerCase();
   const nowIso = new Date().toISOString();
+  const requireVerification = params.requireEmailVerification ?? false;
 
   const runWithTx = async (tx: DbExecutor) => {
     const existing = await tx.queryOne<{
       id: string;
       role: string;
+      email_verified: boolean | number;
       is_suspended: boolean | number;
       password_hash: string | null;
     }>(
-      'SELECT id, role, is_suspended, password_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      'SELECT id, role, email_verified, is_suspended, password_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
       [normalizedEmail],
     );
 
@@ -186,6 +214,11 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
         [existing.id],
       );
       if (existingRider) {
+        if (!toBool(existing.email_verified)) {
+          throw new Error(
+            'CONFLICT:This email is already registered and awaiting email verification. Sign in to request a new verification code.',
+          );
+        }
         throw new Error('CONFLICT:A rider profile already exists for this email address.');
       }
 
@@ -202,8 +235,9 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
            WHERE id = $1`,
           [existing.id, params.fullName, params.phone, params.defaultArea, params.residentialAddress, nowIso],
         );
-        const user = (await loadAuthUserById(existing.id, tx))!;
-        const token = await signAuthToken(user.id, user.role, tx);
+        const allowUnverified = requireVerification || !toBool(existing.email_verified);
+        const user = (await loadAuthUserById(existing.id, tx, { allowUnverified }))!;
+        const token = user.emailVerified && !requireVerification ? await signAuthToken(user.id, user.role, tx) : null;
         return { user, token, linkedExisting: true };
       }
 
@@ -215,8 +249,9 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
     const newId = crypto.randomUUID();
     await tx.execute(
       `INSERT INTO users (
-         id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, 'RIDER', $6, $7, $8, $9)`,
+         id, email, password_hash, full_name, phone, role, default_area, saved_address,
+         email_verified, email_verified_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, 'RIDER', $6, $7, $8, $9, $10, $11)`,
       [
         newId,
         normalizedEmail,
@@ -225,13 +260,15 @@ export async function resolveOrLinkUserForRiderRegistration(params: {
         params.phone,
         params.defaultArea,
         params.residentialAddress,
+        !requireVerification,
+        requireVerification ? null : nowIso,
         nowIso,
         nowIso,
       ],
     );
 
-    const user = (await loadAuthUserById(newId, tx))!;
-    const token = await signAuthToken(user.id, user.role, tx);
+    const user = (await loadAuthUserById(newId, tx, { allowUnverified: requireVerification }))!;
+    const token = requireVerification ? null : await signAuthToken(user.id, user.role, tx);
     return { user, token, linkedExisting: false };
   };
 

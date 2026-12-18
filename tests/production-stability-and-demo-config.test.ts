@@ -12,6 +12,7 @@ import { seedInitialData } from '../src/server/db/seed';
 import { getAnalyticsSummary } from '../src/server/services/analyticsService';
 import { resetVercelAppCacheForTest } from '../src/server/vercelHandler';
 import vercelHandler from '../src/server/vercelHandler';
+import { installTestOtpCapture, verifyTestEmailOtp } from './helpers/otpTestHelper';
 
 let server: http.Server;
 let baseUrl = '';
@@ -247,39 +248,44 @@ describe('Centralized ENABLE_DEMO_DATA Isolation, Claim Console & Serverless Sta
     process.env.ENABLE_DEMO_DATA = 'true';
     await seedInitialData(executor);
 
-    // Create a genuine live customer, merchant business, and approved rider (is_demo = FALSE)
-    const custReg = await api<{ token: string }>('/api/auth/register', {
-      method: 'POST',
-      body: {
-        email: 'live.customer@osogbo.ng',
-        fullName: 'Live Customer',
-        phone: '+234 803 777 1111',
-        password: 'LiveCustomer2026!',
-        defaultArea: 'Oke-Fia',
-        savedAddress: '12 Gbongan Road, Oke-Fia',
-      },
-    });
-    expect(custReg.status).toBe(201);
-    realCustomerToken = custReg.data.token;
+    const restoreOtp = installTestOtpCapture();
+    try {
+      // Create a genuine live customer, merchant business, and approved rider (is_demo = FALSE)
+      const custReg = await api<{ requiresEmailVerification: boolean }>('/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: 'live.customer@osogbo.ng',
+          fullName: 'Live Customer',
+          phone: '+234 803 777 1111',
+          password: 'LiveCustomer2026!',
+          defaultArea: 'Oke-Fia',
+          savedAddress: '12 Gbongan Road, Oke-Fia',
+        },
+      });
+      expect(custReg.status).toBe(201);
+      realCustomerToken = (await verifyTestEmailOtp(baseUrl, 'live.customer@osogbo.ng')).token;
 
-    const riderReg = await api<{ token: string; rider: { id: string } }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Live Courier',
-        email: 'live.courier@osogbo.ng',
-        phone: '+234 803 777 2222',
-        password: 'LiveCourier2026!',
-        residentialAddress: '45 Ring Road, Osogbo',
-        operatingArea: 'Ring Road / Lameco',
-        vehicleType: 'MOTORCYCLE',
-        plateNumber: 'OSG-901-LIVE',
-        vehicleModel: 'Bajaj Boxer 100',
-        emergencyContactName: 'Tunde Live',
-        emergencyContactPhone: '+234 803 777 3333',
-      },
-    });
-    expect(riderReg.status).toBe(201);
-    realRiderToken = riderReg.data.token;
+      const riderReg = await api<{ requiresEmailVerification: boolean }>('/api/rider/register', {
+        method: 'POST',
+        body: {
+          fullName: 'Live Courier',
+          email: 'live.courier@osogbo.ng',
+          phone: '+234 803 777 2222',
+          password: 'LiveCourier2026!',
+          residentialAddress: '45 Ring Road, Osogbo',
+          operatingArea: 'Ring Road / Lameco',
+          vehicleType: 'MOTORCYCLE',
+          plateNumber: 'OSG-901-LIVE',
+          vehicleModel: 'Bajaj Boxer 100',
+          emergencyContactName: 'Tunde Live',
+          emergencyContactPhone: '+234 803 777 3333',
+        },
+      });
+      expect(riderReg.status).toBe(201);
+      realRiderToken = (await verifyTestEmailOtp(baseUrl, 'live.courier@osogbo.ng')).token;
+    } finally {
+      restoreOtp();
+    }
 
     // Customer cannot claim admin or call admin overview even in demo mode
     const custAdminOverview = await api('/api/admin/dispatch/overview', { token: realCustomerToken });

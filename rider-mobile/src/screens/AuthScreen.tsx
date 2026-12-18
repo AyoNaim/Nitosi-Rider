@@ -21,6 +21,7 @@ import { BACK_PRIORITY, useHardwareBackHandler } from '../navigation/hardwareBac
 import { useNotify } from '../notifications';
 import { GoogleMarkIcon, NitosiRiderLogo } from '../components/NitosiRiderLogo';
 import { FormField } from '../components/FormField';
+import { EmailOtpVerificationCard, PasswordResetFlow } from '../components/AuthOtpFlows';
 
 interface AuthScreenProps {
   onSignedIn: () => Promise<void>;
@@ -39,7 +40,9 @@ export function AuthScreen({
   const [emailError, setEmailError] = useState<string | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [loadingMode, setLoadingMode] = useState<'EMAIL' | 'GOOGLE' | null>(null);
-  const [troubleOpen, setTroubleOpen] = useState(false);
+  const [authView, setAuthView] = useState<'LOGIN' | 'FORGOT_PASSWORD' | 'VERIFY_EMAIL'>('LOGIN');
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState('');
+  const [pendingVerifyCooldown, setPendingVerifyCooldown] = useState(45);
 
   const passwordRef = useRef<TextInput>(null);
   const fadeAnim = useRef(new Animated.Value(0.94)).current;
@@ -54,13 +57,13 @@ export function AuthScreen({
 
   useHardwareBackHandler(
     () => {
-      if (troubleOpen) {
-        setTroubleOpen(false);
+      if (authView !== 'LOGIN') {
+        setAuthView('LOGIN');
         return true;
       }
       return false;
     },
-    { enabled: troubleOpen, priority: BACK_PRIORITY.INLINE_PANEL },
+    { enabled: authView !== 'LOGIN', priority: BACK_PRIORITY.SCREEN },
   );
 
   const busy = loadingMode !== null;
@@ -106,6 +109,11 @@ export function AuthScreen({
           loading: 'Signing in…',
           success: 'Signed in to Nítòsí Rider.',
           error: (err) => {
+            if (err instanceof ApiRequestError && err.code === 'EMAIL_NOT_VERIFIED') {
+              return {
+                message: 'Verify your email address to activate your rider account.',
+              };
+            }
             const isNetworkErr =
               err instanceof ApiRequestError &&
               (err.status === 0 || err.status === 408 || err.status >= 500);
@@ -130,8 +138,23 @@ export function AuthScreen({
           fallbackErrorMessage: 'Unable to sign in. Check your credentials and try again.',
         },
       );
-    } catch {
-      // Handled visually via notify.promise
+    } catch (err) {
+      if (
+        err instanceof ApiRequestError &&
+        (err.code === 'EMAIL_NOT_VERIFIED' || err.meta?.requiresEmailVerification)
+      ) {
+        const targetEmail =
+          typeof err.meta?.email === 'string' && err.meta.email.trim()
+            ? err.meta.email.trim()
+            : email.trim().toLowerCase();
+        const cooldownSec =
+          typeof err.meta?.resendCooldownSeconds === 'number'
+            ? err.meta.resendCooldownSeconds
+            : 45;
+        setPendingVerifyEmail(targetEmail);
+        setPendingVerifyCooldown(cooldownSec);
+        setAuthView('VERIFY_EMAIL');
+      }
     } finally {
       setLoadingMode(null);
     }
@@ -216,6 +239,26 @@ export function AuthScreen({
             </View>
 
             <View style={styles.formSurface}>
+              {authView === 'FORGOT_PASSWORD' ? (
+                <PasswordResetFlow
+                  initialEmail={email.trim()}
+                  onBackToLogin={() => setAuthView('LOGIN')}
+                />
+              ) : authView === 'VERIFY_EMAIL' ? (
+                <EmailOtpVerificationCard
+                  email={pendingVerifyEmail}
+                  initialCooldownSeconds={pendingVerifyCooldown}
+                  subtitle={`Enter the 6-digit verification code sent to ${pendingVerifyEmail} to activate your rider account.`}
+                  onVerified={async () => {
+                    notify.success('Email verified. Signing you in…', {
+                      dedupeKey: 'auth-login',
+                    });
+                    await onSignedIn();
+                  }}
+                  onBack={() => setAuthView('LOGIN')}
+                />
+              ) : (
+                <>
               <FormField
                 label="Email Address"
                 placeholder="rider@nitosi.ng"
@@ -260,23 +303,20 @@ export function AuthScreen({
 
               <View style={styles.supportRow}>
                 <TouchableOpacity
-                  onPress={() => setTroubleOpen((prev) => !prev)}
+                  onPress={() => {
+                    notify.dismissByKey('auth-login-error');
+                    setAuthView('FORGOT_PASSWORD');
+                  }}
+                  disabled={busy}
                   style={styles.troubleTrigger}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                   accessibilityRole="button"
+                  accessibilityLabel="Reset forgotten password"
                 >
                   <HelpCircle size={15} color={NITOSI_COLORS.terracottaDark} strokeWidth={1.9} />
-                  <Text style={styles.troubleText}>Having trouble signing in?</Text>
+                  <Text style={styles.troubleText}>Forgot password?</Text>
                 </TouchableOpacity>
               </View>
-
-              {troubleOpen ? (
-                <View style={styles.troubleBox}>
-                  <Text style={styles.troubleBody}>
-                    Password resets for active courier accounts are verified directly by Nítòsí Osogbo Dispatch Operations. Contact your station coordinator or sign in with the Google account linked to your rider profile.
-                  </Text>
-                </View>
-              ) : null}
 
               <TouchableOpacity
                 style={[styles.primaryBtn, busy && styles.btnDisabled]}
@@ -319,6 +359,8 @@ export function AuthScreen({
                   </View>
                 )}
               </TouchableOpacity>
+                </>
+              )}
             </View>
 
             <View style={styles.footer}>

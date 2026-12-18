@@ -18,6 +18,14 @@ import { validateVerificationImageBuffer } from './storageService';
 import { createNotificationSafe } from './jobScheduler';
 import { recordAuditLogSafe } from './adminService';
 import { resolveOrLinkUserForRiderRegistration } from './betterAuthBridge';
+import { sendEmailVerificationOtp } from './emailService';
+import {
+  formatRoleAccountLabel,
+  issueOtpCodeRecord,
+  OTP_RESEND_COOLDOWN_SECONDS,
+  OTP_TTL_MINUTES,
+  OTP_TTL_SECONDS,
+} from './otpAuthService';
 import { validateIncomingGpsPoint } from './locationService';
 import { flushRealtimeBroadcasts, publishRealtimeEvent } from './realtimeService';
 import { emitStructuredLog } from '../middleware/requestLogger';
@@ -161,10 +169,20 @@ export async function registerRiderAccount(input: {
   vehicleModel?: string;
   emergencyContactName?: string;
   emergencyContactPhone?: string;
-}): Promise<{ user: AuthUser; token: string; rider: RiderProfileRecord }> {
+  requestIp?: string | null;
+  requestId?: string;
+}): Promise<{
+  user: AuthUser;
+  rider: RiderProfileRecord;
+  requiresEmailVerification: true;
+  expiresInSeconds: number;
+  resendCooldownSeconds: number;
+  message: string;
+}> {
   const passwordHash = input.password
     ? hashPassword(input.password)
     : `!OAUTH_OR_MOBILE_${crypto.randomBytes(16).toString('hex')}`;
+  const normalizedEmail = input.email.trim().toLowerCase();
   const residentialAddress = (input.residentialAddress || '').trim();
   const operatingArea = (input.operatingArea || 'Oke-Fia').trim() || 'Oke-Fia';
   const plateNumber = (input.plateNumber || '').trim().toUpperCase();
@@ -176,20 +194,21 @@ export async function registerRiderAccount(input: {
   const nowIso = new Date().toISOString();
   const riderId = crypto.randomUUID();
 
-  let txResult: { user: AuthUser; token: string; riderRow: Record<string, unknown> };
+  let txResult: { user: AuthUser; riderRow: Record<string, unknown> };
   try {
     txResult = await runWithConstraintRecovery(() =>
       withTransaction(async (tx) => {
-        let bridgeResult: { user: AuthUser; token: string; linkedExisting: boolean };
+        let bridgeResult: { user: AuthUser; token: string | null; linkedExisting: boolean };
         try {
           bridgeResult = await resolveOrLinkUserForRiderRegistration({
-            email: input.email,
+            email: normalizedEmail,
             fullName: input.fullName,
             phone: normalizedPhone,
             rawPassword: input.password,
             passwordHash,
             defaultArea: operatingArea,
             residentialAddress,
+            requireEmailVerification: true,
             txExecutor: tx,
           });
         } catch (err) {
@@ -230,9 +249,26 @@ export async function registerRiderAccount(input: {
           [riderId],
         ))!;
 
+        const { code } = await issueOtpCodeRecord(tx, {
+          userId: bridgeResult.user.id,
+          email: normalizedEmail,
+          purpose: 'EMAIL_VERIFY',
+          ip: input.requestIp ?? null,
+          requestId: input.requestId,
+          skipCooldown: true,
+        });
+
+        await sendEmailVerificationOtp({
+          to: normalizedEmail,
+          fullName: input.fullName,
+          code,
+          accountTypeLabel: formatRoleAccountLabel('RIDER'),
+          expiresMinutes: OTP_TTL_MINUTES,
+          requestId: input.requestId,
+        });
+
         return {
           user: bridgeResult.user,
-          token: bridgeResult.token,
           riderRow,
         };
       }),
@@ -244,17 +280,13 @@ export async function registerRiderAccount(input: {
     throw err;
   }
 
-  await createNotificationSafe({
-    userId: txResult.user.id,
-    title: 'Rider Profile Created',
-    message: 'Upload a clear photograph of your motorcycle to submit for Nítòsí verification.',
-    category: 'SYSTEM',
-  });
-
   return {
     user: txResult.user,
-    token: txResult.token,
     rider: mapRiderProfileRow(txResult.riderRow),
+    requiresEmailVerification: true,
+    expiresInSeconds: OTP_TTL_SECONDS,
+    resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    message: `We sent a 6-digit verification code to ${normalizedEmail}. Verify your email to continue your rider application.`,
   };
 }
 

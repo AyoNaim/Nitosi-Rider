@@ -448,7 +448,37 @@ export const createPurchaseIntentSchema = z.object({
       requestedQuery: z.string().trim().min(2).max(160),
       quantityRequested: z.number().int().min(1).max(20),
       customerNote: z.string().trim().max(320).default(''),
-      fulfilmentPreference: z.enum(['COLLECTION', 'DELIVERY']),
-    })
-    .optional(),
+        fulfilmentPreference: z.enum(['COLLECTION', 'DELIVERY']),
+      })
+      .optional(),
 });
+
+export const otpCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{6}$/, 'Enter the 6-digit verification code sent to your email');
+
+export const verifyEmailOtpSchema = z.object({
+  email: z.string().trim().email('Enter a valid email address'),
+  code: otpCodeSchema,
+});
+
+export const resendVerificationOtpSchema = z.object({
+  email: z.string().trim().email('Enter a valid email address'),
+});
+
+export const forgotPasswordRequestSchema = z.object({
+  email: z.string().trim().email('Enter a valid email address'),
+});
+
+export const forgotPasswordVerifySchema = z.object({
+  email: z.string().trim().email('Enter a valid email address'),
+  code: otpCodeSchema,
+});
+
+export const forgotPasswordResetSchema = z.object({
+  email: z.string().trim().email('Enter a valid email address'),
+  code: otpCodeSchema,
+  newPassword: z.string().min(8, 'New password must be at least 8 characters').max(128),
+});
+

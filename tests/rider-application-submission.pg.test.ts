@@ -11,6 +11,7 @@ import { resetRiderConstraintsCacheForTest } from '../src/server/db/reconcileRid
 import { hashPassword } from '../src/server/middleware/auth';
 import { errorHandler } from '../src/server/middleware/errorHandler';
 import { config as vercelConfig } from '../src/server/vercelHandler';
+import { fetchRiderMeForTest, installTestOtpCapture, verifyTestEmailOtp } from './helpers/otpTestHelper';
 
 const VALID_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -77,6 +78,28 @@ async function api<T = unknown>(
   return { status: res.status, data, headers: res.headers };
 }
 
+let restoreOtpCapture: (() => void) | null = null;
+
+async function registerVerifiedRider(body: Record<string, unknown>) {
+  const email = String(body.email);
+  const reg = await api<{ requiresEmailVerification: boolean }>('/api/rider/register', {
+    method: 'POST',
+    body,
+  });
+  expect(reg.status).toBe(201);
+  expect(reg.data.requiresEmailVerification).toBe(true);
+  const verified = await verifyTestEmailOtp(baseUrl, email);
+  const me = await fetchRiderMeForTest(baseUrl, verified.token);
+  return {
+    status: 201,
+    data: {
+      token: verified.token,
+      user: verified.user,
+      rider: me.rider,
+    },
+  };
+}
+
 describe('Rider Application Submission, Upload Formats, Atomicity & Error Classification (Tests A–H)', () => {
   let adminToken = '';
   let customerToken = '';
@@ -90,6 +113,7 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
     setTestDb(baseExecutor);
     await runMigrations();
     await seedInitialData(baseExecutor);
+    restoreOtpCapture = installTestOtpCapture();
 
     const app = createApiApp();
     await new Promise<void>((resolve) => {
@@ -122,6 +146,8 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
   }, 30_000);
 
   afterAll(async () => {
+    restoreOtpCapture?.();
+    restoreOtpCapture = null;
     await new Promise<void>((resolve) => {
       if (server) server.close(() => resolve());
       else resolve();
@@ -131,19 +157,12 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
 
   it('Test A: completes full registration -> camera JPEG binary upload -> PENDING_REVIEW persistence (never auto-approved)', async () => {
     const email = 'rider.testa.camera@nitosi.ng';
-    const reg = await api<{
-      token: string;
-      user: { id: string; role: string };
-      rider: { id: string; verificationStatus: string };
-    }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Adekunle Camera Rider',
-        email,
-        phone: '+234 803 777 8899',
-        password: 'RiderCameraPass2026!',
-        vehicleType: 'MOTORCYCLE',
-      },
+    const reg = await registerVerifiedRider({
+      fullName: 'Adekunle Camera Rider',
+      email,
+      phone: '+234 803 777 8899',
+      password: 'RiderCameraPass2026!',
+      vehicleType: 'MOTORCYCLE',
     });
 
     expect(reg.status).toBe(201);
@@ -183,15 +202,12 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
   });
 
   it('Test B: supports gallery PNG, WebP, and extensionless application/octet-stream uploads with private blob authorization', async () => {
-    const reg = await api<{ token: string; rider: { id: string } }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Bisi Gallery Rider',
-        email: 'rider.testb.gallery@nitosi.ng',
-        phone: '08051234567',
-        password: 'RiderGalleryPass2026!',
-        vehicleType: 'MOTORCYCLE',
-      },
+    const reg = await registerVerifiedRider({
+      fullName: 'Bisi Gallery Rider',
+      email: 'rider.testb.gallery@nitosi.ng',
+      phone: '08051234567',
+      password: 'RiderGalleryPass2026!',
+      vehicleType: 'MOTORCYCLE',
     });
     expect(reg.status).toBe(201);
 
@@ -247,14 +263,11 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
   });
 
   it('Test C & D: rejects missing photo, empty body, unsupported multipart, fake image bytes, and MIME mismatch with 400 (not 500)', async () => {
-    const reg = await api<{ token: string }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Chidi Validation Rider',
-        email: 'rider.testcd.validation@nitosi.ng',
-        phone: '08091234567',
-        password: 'RiderValidationPass2026!',
-      },
+    const reg = await registerVerifiedRider({
+      fullName: 'Chidi Validation Rider',
+      email: 'rider.testcd.validation@nitosi.ng',
+      phone: '08091234567',
+      password: 'RiderValidationPass2026!',
     });
     expect(reg.status).toBe(201);
 
@@ -324,14 +337,11 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
     // Verify Vercel handler explicitly disables Vercel auto bodyParser so raw streams arrive intact
     expect(vercelConfig.api.bodyParser).toBe(false);
 
-    const reg = await api<{ token: string }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Dapo Large Photo Rider',
-        email: 'rider.teste.large@nitosi.ng',
-        phone: '08123456789',
-        password: 'RiderLargePass2026!',
-      },
+    const reg = await registerVerifiedRider({
+      fullName: 'Dapo Large Photo Rider',
+      email: 'rider.teste.large@nitosi.ng',
+      phone: '08123456789',
+      password: 'RiderLargePass2026!',
     });
     expect(reg.status).toBe(201);
 
@@ -420,18 +430,12 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
   });
 
   it('Test G: enforces idempotent photo upload + PENDING_REVIEW double-submit and rolls back user on profile DB failure', async () => {
-    const reg = await api<{ token: string; user: { id: string }; rider: { id: string } }>(
-      '/api/rider/register',
-      {
-        method: 'POST',
-        body: {
-          fullName: 'Efe Idempotent Rider',
-          email: 'rider.testg.idem@nitosi.ng',
-          phone: '08134567890',
-          password: 'RiderIdemPass2026!',
-        },
-      },
-    );
+    const reg = await registerVerifiedRider({
+      fullName: 'Efe Idempotent Rider',
+      email: 'rider.testg.idem@nitosi.ng',
+      phone: '08134567890',
+      password: 'RiderIdemPass2026!',
+    });
     expect(reg.status).toBe(201);
 
     const idemKey = `upload-idem-${crypto.randomUUID()}`;
@@ -686,18 +690,11 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
     expect(wrongPassAttempt.status).toBe(409);
 
     // Matching password completes the missing rider_profiles row atomically
-    const matchingPassAttempt = await api<{
-      token: string;
-      user: { id: string };
-      rider: { verificationStatus: string; fullName: string };
-    }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Recovered Signup Rider',
-        email: regRecoverEmail,
-        phone: '08052223344',
-        password: regRecoverPassword,
-      },
+    const matchingPassAttempt = await registerVerifiedRider({
+      fullName: 'Recovered Signup Rider',
+      email: regRecoverEmail,
+      phone: '08052223344',
+      password: regRecoverPassword,
     });
     expect(matchingPassAttempt.status).toBe(201);
     expect(matchingPassAttempt.data.user.id).toBe(regRecoverUserId);
@@ -716,17 +713,11 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
     );
 
     const freshEmail = `brand-new-rider-${Date.now()}@nitosi.ng`;
-    const reg = await api<{
-      token: string;
-      rider: { id: string; verificationStatus: string };
-    }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Brand New Rider',
-        email: freshEmail,
-        phone: '+234   803   111   2222',
-        password: 'BrandNewPassword2026!',
-      },
+    const reg = await registerVerifiedRider({
+      fullName: 'Brand New Rider',
+      email: freshEmail,
+      phone: '+234   803   111   2222',
+      password: 'BrandNewPassword2026!',
     });
     expect(reg.status).toBe(201);
     expect(reg.data.rider.verificationStatus).toBe('NOT_SUBMITTED');
@@ -811,18 +802,11 @@ describe('Rider Application Submission, Upload Formats, Atomicity & Error Classi
     );
     await db.exec('ALTER TABLE rider_verification_documents ALTER COLUMN legacy_source DROP DEFAULT');
 
-    const reg = await api<{
-      token: string;
-      user: { id: string };
-      rider: { id: string };
-    }>('/api/rider/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Legacy NotNull Column Rider',
-        email: `legacy-notnull-${Date.now()}@nitosi.ng`,
-        phone: '08065554433',
-        password: 'LegacyNotNullPass2026!',
-      },
+    const reg = await registerVerifiedRider({
+      fullName: 'Legacy NotNull Column Rider',
+      email: `legacy-notnull-${Date.now()}@nitosi.ng`,
+      phone: '08065554433',
+      password: 'LegacyNotNullPass2026!',
     });
     expect(reg.status).toBe(201);
 

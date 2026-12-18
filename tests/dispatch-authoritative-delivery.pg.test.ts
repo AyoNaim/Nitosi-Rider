@@ -9,6 +9,7 @@ import { resetDispatchConstraintsCacheForTest } from '../src/server/db/reconcile
 import { seedInitialData } from '../src/server/db/seed';
 import { dispatchOrderWaveDetailed, processExpiredDispatchOffers } from '../src/server/services/dispatchService';
 import type { DeliveryOfferRecord, DispatchExecutionResult } from '../src/shared/types';
+import { fetchRiderMeForTest, installTestOtpCapture, verifyTestEmailOtp } from './helpers/otpTestHelper';
 
 const VALID_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -61,34 +62,47 @@ async function registerRider(
   adminToken: string,
   opts: { email: string; fullName: string; phone: string; plate: string; approve?: boolean },
 ): Promise<{ token: string; riderId: string; userId: string }> {
-  const reg = await api<{ token: string; user: { id: string }; rider: { id: string } }>('/api/rider/register', {
-    method: 'POST',
-    body: {
-      fullName: opts.fullName,
-      email: opts.email,
-      phone: opts.phone,
-      password: 'RiderPassword2026!',
-      residentialAddress: 'Akure / Osogbo Corridor',
-      operatingArea: 'Oke-Fia',
-      vehicleType: 'MOTORCYCLE',
-      plateNumber: opts.plate,
-      vehicleModel: 'Bajaj Boxer BM150',
-      emergencyContactName: 'Emergency Contact',
-      emergencyContactPhone: '+234 805 000 0000',
-    },
-  });
-  expect(reg.status).toBe(201);
+  const restoreOtp = installTestOtpCapture();
+  let token = '';
+  let userId = '';
+  try {
+    const reg = await api<{ requiresEmailVerification: boolean }>('/api/rider/register', {
+      method: 'POST',
+      body: {
+        fullName: opts.fullName,
+        email: opts.email,
+        phone: opts.phone,
+        password: 'RiderPassword2026!',
+        residentialAddress: 'Akure / Osogbo Corridor',
+        operatingArea: 'Oke-Fia',
+        vehicleType: 'MOTORCYCLE',
+        plateNumber: opts.plate,
+        vehicleModel: 'Bajaj Boxer BM150',
+        emergencyContactName: 'Emergency Contact',
+        emergencyContactPhone: '+234 805 000 0000',
+      },
+    });
+    expect(reg.status).toBe(201);
+    const verified = await verifyTestEmailOtp(baseUrl, opts.email);
+    token = verified.token;
+    userId = verified.user.id;
+  } finally {
+    restoreOtp();
+  }
+
+  const me = await fetchRiderMeForTest(baseUrl, token);
+  const riderId = me.rider.id;
 
   if (opts.approve !== false) {
     const upload = await api('/api/rider/verification/vehicle-photo', {
       method: 'POST',
-      token: reg.data.token,
+      token,
       body: { imageBase64: VALID_PNG_BASE64, mimeType: 'image/png', filename: 'bike.png' },
     });
     expect(upload.status).toBe(201);
-    const submit = await api('/api/rider/verification/submit', { method: 'POST', token: reg.data.token });
+    const submit = await api('/api/rider/verification/submit', { method: 'POST', token });
     expect(submit.status).toBe(200);
-    const approve = await api(`/api/admin/riders/${reg.data.rider.id}/review`, {
+    const approve = await api(`/api/admin/riders/${riderId}/review`, {
       method: 'POST',
       token: adminToken,
       body: { decision: 'APPROVED', reason: 'Verified test rider' },
@@ -96,7 +110,7 @@ async function registerRider(
     expect(approve.status).toBe(200);
   }
 
-  return { token: reg.data.token, riderId: reg.data.rider.id, userId: reg.data.user.id };
+  return { token, riderId, userId };
 }
 
 async function createPaidReadyOrder(

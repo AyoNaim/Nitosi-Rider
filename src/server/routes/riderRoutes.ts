@@ -7,7 +7,6 @@ import {
   requireAuth,
   requireRiderIdentity,
   revokeAuthSession,
-  setSessionCookie,
 } from '../middleware/auth';
 import { AppError, asyncHandler, NotFoundError } from '../middleware/errorHandler';
 import { emitStructuredLog } from '../middleware/requestLogger';
@@ -76,6 +75,7 @@ riderRouter.post(
     res.locals.failureStage = 'rider_registration';
     rejectIfAuthenticated(req, 'register a new delivery rider account');
     const input = registerRiderSchema.parse(req.body);
+    const requestIp = req.ip || req.socket.remoteAddress || null;
     const result = await registerRiderAccount({
       fullName: input.fullName,
       email: input.email,
@@ -88,21 +88,30 @@ riderRouter.post(
       vehicleModel: input.vehicleModel,
       emergencyContactName: input.emergencyContactName,
       emergencyContactPhone: input.emergencyContactPhone,
+      requestIp,
+      requestId: req.requestId,
     });
 
-    setSessionCookie(req, res, result.token);
-
     await recordAuditLogSafe({
-      actor: result.user,
-      action: 'RIDER_REGISTERED',
+      actorId: result.user.id,
+      actorEmail: result.user.email,
+      actorRole: result.user.role,
+      action: 'RIDER_REGISTERED_PENDING_VERIFICATION',
       entityType: 'RIDER',
       entityId: result.rider.id,
       requestId: req.requestId,
-      details: `Registered rider ${result.rider.fullName} (${result.rider.operatingArea})`,
+      details: `Registered rider ${result.rider.fullName} (${result.rider.operatingArea}); awaiting email OTP verification`,
       metadata: { operatingArea: result.rider.operatingArea, vehicleType: result.rider.vehicleType },
     });
 
-    res.status(201).json(result);
+    res.status(201).json({
+      requiresEmailVerification: true,
+      email: result.user.email,
+      role: 'RIDER',
+      expiresInSeconds: result.expiresInSeconds,
+      resendCooldownSeconds: result.resendCooldownSeconds,
+      message: result.message,
+    });
   }),
 );
 

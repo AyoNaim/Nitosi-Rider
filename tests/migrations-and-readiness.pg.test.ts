@@ -441,6 +441,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
         '009_reconcile_delivery_offers_legacy_columns',
+        '010_auth_otp_and_email_verification',
       ]);
 
       // Confirm pre-existing rows survived intact with backfilled created_at / received_at defaults
@@ -591,6 +592,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
         '009_reconcile_delivery_offers_legacy_columns',
+        '010_auth_otp_and_email_verification',
       ]);
       expect(readinessBefore.missingSchemaObjects).toEqual([
         'users.is_demo',
@@ -618,6 +620,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
         '009_reconcile_delivery_offers_legacy_columns',
+        '010_auth_otp_and_email_verification',
       ]);
 
       const readinessAfter = await verifyDatabaseSchemaReady(executor);
@@ -781,6 +784,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
         '009_reconcile_delivery_offers_legacy_columns',
+        '010_auth_otp_and_email_verification',
       ]);
       expect(readinessBefore.missingSchemaObjects).toContain('rider_verification_documents.created_at');
 
@@ -790,6 +794,7 @@ describe('PostgreSQL Migrations, Failure Recovery, Concurrency & Serverless Read
         '007_realtime_rls_and_diagnostics',
         '008_dispatch_source_and_audit',
         '009_reconcile_delivery_offers_legacy_columns',
+        '010_auth_otp_and_email_verification',
       ]);
 
       const doc = await executor.queryOne<{ id: string; created_at: string }>(

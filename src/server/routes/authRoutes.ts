@@ -14,18 +14,44 @@ import {
   verifyPassword,
 } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
-import { asyncHandler, ConflictError, ForbiddenError, UnauthorizedError } from '../middleware/errorHandler';
+import {
+  AppError,
+  asyncHandler,
+  ConflictError,
+  ForbiddenError,
+  UnauthorizedError,
+} from '../middleware/errorHandler';
 import { emitStructuredLog } from '../middleware/requestLogger';
 import { isDemoDataEnabled } from '../config/demoConfig';
 import {
   createSupportTicketSchema,
+  forgotPasswordRequestSchema,
+  forgotPasswordResetSchema,
+  forgotPasswordVerifySchema,
   loginSchema,
   registerCustomerSchema,
   registerMerchantSchema,
+  resendVerificationOtpSchema,
   updateProfileSchema,
+  verifyEmailOtpSchema,
 } from '../../shared/validation';
+import type { SignupVerificationPendingResponse, UserRole } from '../../shared/types';
 import { createNotificationSafe } from '../services/jobScheduler';
 import { recordAuditLogSafe } from '../services/adminService';
+import { invalidateBetterAuthSessionsForUser } from '../services/betterAuthBridge';
+import {
+  sendEmailVerificationOtp,
+  sendGoogleOAuthResetNotice,
+  sendPasswordResetOtp,
+} from '../services/emailService';
+import {
+  formatRoleAccountLabel,
+  issueOtpCodeRecord,
+  OTP_RESEND_COOLDOWN_SECONDS,
+  OTP_TTL_MINUTES,
+  OTP_TTL_SECONDS,
+  verifyOtpCode,
+} from '../services/otpAuthService';
 import {
   createGoogleAuthUrl,
   exchangeGoogleHandoff,
@@ -44,59 +70,81 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     rejectIfAuthenticated(req, 'register a new customer account');
     const input = registerCustomerSchema.parse(req.body);
-    const db = getDb();
     const normalizedEmail = input.email.toLowerCase();
-
-    const existing = await db.queryOne<{ id: string }>(
-      'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
-      [normalizedEmail],
-    );
-    if (existing) {
-      throw new ConflictError('An account with this email already exists.');
-    }
-
-    const id = crypto.randomUUID();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
     const nowIso = new Date().toISOString();
-    await db.execute(
-      `INSERT INTO users (
-        id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, 'CUSTOMER', $6, $7, $8, $9)`,
-      [
-        id,
-        normalizedEmail,
-        hashPassword(input.password),
-        input.fullName,
-        input.phone,
-        input.defaultArea,
-        input.savedAddress,
-        nowIso,
-        nowIso,
-      ],
-    );
 
-    await createNotificationSafe({
-      userId: id,
-      title: 'Welcome to Nítòsí Osogbo',
-      message: 'You can now track pharmacy orders, availability enquiries, and neighbourhood kitchen deliveries.',
-      category: 'SYSTEM',
+    const userId = await withTransaction(async (tx) => {
+      const existing = await tx.queryOne<{ id: string }>(
+        'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+        [normalizedEmail],
+      );
+      if (existing) {
+        throw new ConflictError('An account with this email already exists.');
+      }
+
+      const id = crypto.randomUUID();
+      await tx.execute(
+        `INSERT INTO users (
+          id, email, password_hash, full_name, phone, role, default_area, saved_address,
+          email_verified, email_verified_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'CUSTOMER', $6, $7, FALSE, NULL, $8, $9)`,
+        [
+          id,
+          normalizedEmail,
+          hashPassword(input.password),
+          input.fullName,
+          input.phone,
+          input.defaultArea,
+          input.savedAddress,
+          nowIso,
+          nowIso,
+        ],
+      );
+
+      const { code } = await issueOtpCodeRecord(tx, {
+        userId: id,
+        email: normalizedEmail,
+        purpose: 'EMAIL_VERIFY',
+        ip: requestIp,
+        requestId: req.requestId,
+        skipCooldown: true,
+      });
+
+      await sendEmailVerificationOtp({
+        to: normalizedEmail,
+        fullName: input.fullName,
+        code,
+        accountTypeLabel: formatRoleAccountLabel('CUSTOMER'),
+        expiresMinutes: OTP_TTL_MINUTES,
+        requestId: req.requestId,
+      });
+
+      return id;
     });
-
-    const user = (await loadAuthUserById(id))!;
-    const token = await signAuthToken(user.id, user.role);
-    setSessionCookie(req, res, token);
 
     await recordAuditLogSafe({
-      actor: user,
-      action: 'USER_REGISTERED',
+      actorId: userId,
+      actorEmail: normalizedEmail,
+      actorRole: 'CUSTOMER',
+      action: 'USER_REGISTERED_PENDING_VERIFICATION',
       entityType: 'USER',
-      entityId: user.id,
+      entityId: userId,
       outcome: 'SUCCESS',
       requestId: req.requestId,
-      details: 'Customer account registered via email/password',
-      metadata: { role: user.role, area: user.defaultArea },
+      details: 'Customer account created; awaiting email OTP verification',
+      metadata: { role: 'CUSTOMER', area: input.defaultArea },
     });
 
-    res.status(201).json({ token, user });
+    const payload: SignupVerificationPendingResponse = {
+      requiresEmailVerification: true,
+      email: normalizedEmail,
+      role: 'CUSTOMER',
+      expiresInSeconds: OTP_TTL_SECONDS,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      message: `We sent a 6-digit verification code to ${normalizedEmail}. Verify your email to activate your account.`,
+    };
+    res.status(201).json(payload);
   }),
 );
 
@@ -108,6 +156,7 @@ authRouter.post(
     const input = registerMerchantSchema.parse(req.body);
     const nowIso = new Date().toISOString();
     const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
 
     const { userId, bizId } = await withTransaction(async (tx) => {
       const existing = await tx.queryOne<{ id: string }>(
@@ -128,8 +177,10 @@ authRouter.post(
       const slug = `${baseSlug || 'business'}-${crypto.randomInt(100, 999)}`;
 
       await tx.execute(
-        `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'MERCHANT_OWNER', $6, '', $7, $8)`,
+        `INSERT INTO users (
+          id, email, password_hash, full_name, phone, role, default_area, saved_address,
+          email_verified, email_verified_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'MERCHANT_OWNER', $6, '', FALSE, NULL, $7, $8)`,
         [newUserId, normalizedEmail, hashPassword(input.password), input.fullName, input.phone, input.area, nowIso, nowIso],
       );
 
@@ -152,8 +203,6 @@ authRouter.post(
             ? '/images/rest_oriolokun_dining.jpg'
             : '/images/local_odua_botanical.jpg';
 
-      // Newly registered businesses ALWAYS start UNVERIFIED and are hidden from public discovery
-      // until verification details + premises photographs are submitted and approved by an admin.
       await tx.execute(
         `INSERT INTO businesses (
           id, organisation_id, slug, name, type, category_label, tagline, description,
@@ -194,25 +243,43 @@ authRouter.post(
         );
       }
 
+      const { code } = await issueOtpCodeRecord(tx, {
+        userId: newUserId,
+        email: normalizedEmail,
+        purpose: 'EMAIL_VERIFY',
+        ip: requestIp,
+        requestId: req.requestId,
+        skipCooldown: true,
+      });
+
+      await sendEmailVerificationOtp({
+        to: normalizedEmail,
+        fullName: input.fullName,
+        code,
+        accountTypeLabel: formatRoleAccountLabel('MERCHANT_OWNER'),
+        expiresMinutes: OTP_TTL_MINUTES,
+        requestId: req.requestId,
+      });
+
       return { userId: newUserId, bizId: newBizId };
     });
 
-    const user = (await loadAuthUserById(userId))!;
-    const token = await signAuthToken(user.id, user.role);
-    setSessionCookie(req, res, token);
-
     await recordAuditLogSafe({
-      actor: user,
-      action: 'USER_REGISTERED',
+      actorId: userId,
+      actorEmail: normalizedEmail,
+      actorRole: 'MERCHANT_OWNER',
+      action: 'USER_REGISTERED_PENDING_VERIFICATION',
       entityType: 'USER',
-      entityId: user.id,
+      entityId: userId,
       outcome: 'SUCCESS',
       requestId: req.requestId,
-      details: 'Merchant owner account registered',
+      details: 'Merchant owner account created; awaiting email OTP verification',
     });
 
     await recordAuditLogSafe({
-      actor: user,
+      actorId: userId,
+      actorEmail: normalizedEmail,
+      actorRole: 'MERCHANT_OWNER',
       action: 'BUSINESS_REGISTERED',
       entityType: 'BUSINESS',
       entityId: bizId,
@@ -222,7 +289,286 @@ authRouter.post(
       metadata: { businessType: input.businessType, area: input.area },
     });
 
-    res.status(201).json({ token, user });
+    const payload: SignupVerificationPendingResponse = {
+      requiresEmailVerification: true,
+      email: normalizedEmail,
+      role: 'MERCHANT_OWNER',
+      expiresInSeconds: OTP_TTL_SECONDS,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      message: `We sent a 6-digit verification code to ${normalizedEmail}. Verify your email to access your business portal.`,
+    };
+    res.status(201).json(payload);
+  }),
+);
+
+authRouter.post(
+  '/verify-email-otp',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    rejectIfAuthenticated(req, 'verify a different account');
+    const input = verifyEmailOtpSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+
+    const { userId } = await verifyOtpCode({
+      email: normalizedEmail,
+      code: input.code,
+      purpose: 'EMAIL_VERIFY',
+      consumeOnSuccess: true,
+      requestId: req.requestId,
+    });
+
+    const db = getDb();
+    await db.execute(
+      `UPDATE users
+       SET email_verified = TRUE,
+           email_verified_at = COALESCE(email_verified_at, NOW()),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [userId],
+    );
+
+    const user = await loadAuthUserById(userId);
+    if (!user) {
+      throw new ForbiddenError('Unable to activate account. Please contact Nítòsí support.');
+    }
+
+    if (user.role === 'RIDER') {
+      await createNotificationSafe({
+        userId: user.id,
+        title: 'Rider Profile Created',
+        message: 'Upload a clear photograph of your motorcycle to submit for Nítòsí verification.',
+        category: 'SYSTEM',
+      });
+    } else if (user.role === 'CUSTOMER') {
+      await createNotificationSafe({
+        userId: user.id,
+        title: 'Welcome to Nítòsí Osogbo',
+        message:
+          'Your email is verified. You can now track pharmacy orders, availability enquiries, and neighbourhood kitchen deliveries.',
+        category: 'SYSTEM',
+      });
+    }
+
+    const token = await signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
+
+    await recordAuditLogSafe({
+      actor: user,
+      action: 'EMAIL_VERIFIED',
+      entityType: 'USER',
+      entityId: user.id,
+      outcome: 'SUCCESS',
+      requestId: req.requestId,
+      details: `Email verified via 6-digit OTP (${user.role})`,
+    });
+
+    res.json({ token, user });
+  }),
+);
+
+authRouter.post(
+  '/resend-verification-otp',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = resendVerificationOtpSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
+    const db = getDb();
+
+    const userRow = await db.queryOne<{
+      id: string;
+      full_name: string;
+      role: UserRole;
+      email_verified: boolean | number;
+      is_suspended: boolean | number;
+    }>(
+      'SELECT id, full_name, role, email_verified, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      [normalizedEmail],
+    );
+
+    if (userRow && !toBool(userRow.email_verified) && !toBool(userRow.is_suspended)) {
+      await withTransaction(async (tx) => {
+        const { code } = await issueOtpCodeRecord(tx, {
+          userId: userRow.id,
+          email: normalizedEmail,
+          purpose: 'EMAIL_VERIFY',
+          ip: requestIp,
+          requestId: req.requestId,
+        });
+        await sendEmailVerificationOtp({
+          to: normalizedEmail,
+          fullName: userRow.full_name,
+          code,
+          accountTypeLabel: formatRoleAccountLabel(userRow.role),
+          expiresMinutes: OTP_TTL_MINUTES,
+          requestId: req.requestId,
+        });
+      });
+    }
+
+    res.json({
+      ok: true,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      message: 'If your account is awaiting verification, a new 6-digit code has been sent.',
+    });
+  }),
+);
+
+authRouter.post(
+  '/forgot-password/request',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = forgotPasswordRequestSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
+    const db = getDb();
+
+    const genericMessage =
+      'If an account matches that email address, we sent a 6-digit verification code to reset your password.';
+
+    const userRow = await db.queryOne<{
+      id: string;
+      full_name: string;
+      role: UserRole;
+      password_hash: string | null;
+      is_suspended: boolean | number;
+      is_ussd_guest: boolean | number;
+    }>(
+      `SELECT id, full_name, role, password_hash, is_suspended, is_ussd_guest
+       FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+      [normalizedEmail],
+    );
+
+    if (userRow && !toBool(userRow.is_suspended) && !toBool(userRow.is_ussd_guest)) {
+      if (userRow.password_hash === '!OAUTH_GOOGLE_ONLY!' || !userRow.password_hash) {
+        try {
+          await sendGoogleOAuthResetNotice({
+            to: normalizedEmail,
+            fullName: userRow.full_name,
+            requestId: req.requestId,
+          });
+        } catch (err) {
+          emitStructuredLog('warn', 'oauth_reset_notice_failed', {
+            requestId: req.requestId,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else {
+        await withTransaction(async (tx) => {
+          const { code } = await issueOtpCodeRecord(tx, {
+            userId: userRow.id,
+            email: normalizedEmail,
+            purpose: 'PASSWORD_RESET',
+            ip: requestIp,
+            requestId: req.requestId,
+          });
+          await sendPasswordResetOtp({
+            to: normalizedEmail,
+            fullName: userRow.full_name,
+            code,
+            accountTypeLabel: formatRoleAccountLabel(userRow.role),
+            expiresMinutes: OTP_TTL_MINUTES,
+            requestId: req.requestId,
+          });
+        });
+
+        await recordAuditLogSafe({
+          actorId: userRow.id,
+          actorEmail: normalizedEmail,
+          actorRole: userRow.role,
+          action: 'PASSWORD_RESET_OTP_SENT',
+          entityType: 'USER',
+          entityId: userRow.id,
+          outcome: 'SUCCESS',
+          requestId: req.requestId,
+          details: 'Password reset OTP requested and dispatched',
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      expiresInSeconds: OTP_TTL_SECONDS,
+      message: genericMessage,
+    });
+  }),
+);
+
+authRouter.post(
+  '/forgot-password/verify',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = forgotPasswordVerifySchema.parse(req.body);
+    await verifyOtpCode({
+      email: input.email.toLowerCase(),
+      code: input.code,
+      purpose: 'PASSWORD_RESET',
+      consumeOnSuccess: false,
+      requestId: req.requestId,
+    });
+    res.json({
+      valid: true,
+      message: 'Code verified. Choose a strong new password.',
+    });
+  }),
+);
+
+authRouter.post(
+  '/forgot-password/reset',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = forgotPasswordResetSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+
+    const { userId } = await verifyOtpCode({
+      email: normalizedEmail,
+      code: input.code,
+      purpose: 'PASSWORD_RESET',
+      consumeOnSuccess: true,
+      requestId: req.requestId,
+    });
+
+    const db = getDb();
+    const userRow = await db.queryOne<{ id: string; role: UserRole; is_suspended: boolean | number }>(
+      'SELECT id, role, is_suspended FROM users WHERE id = $1 LIMIT 1',
+      [userId],
+    );
+    if (!userRow || toBool(userRow.is_suspended)) {
+      throw new ForbiddenError('This account cannot be reset right now.');
+    }
+
+    await db.execute('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [
+      hashPassword(input.newPassword),
+      userRow.id,
+    ]);
+
+    await invalidateBetterAuthSessionsForUser(userRow.id);
+    clearSessionCookie(req, res);
+
+    await createNotificationSafe({
+      userId: userRow.id,
+      title: 'Password updated',
+      message: 'Your Nítòsí password was reset and previous sessions were signed out.',
+      category: 'SYSTEM',
+    });
+
+    await recordAuditLogSafe({
+      actorId: userRow.id,
+      actorEmail: normalizedEmail,
+      actorRole: userRow.role,
+      action: 'PASSWORD_RESET_COMPLETED',
+      entityType: 'USER',
+      entityId: userRow.id,
+      outcome: 'SUCCESS',
+      requestId: req.requestId,
+      details: 'Password reset verified by email OTP; all prior sessions revoked',
+    });
+
+    res.json({
+      ok: true,
+      message: 'Your password has been updated. All previous sessions have been signed out - sign in with your new password.',
+    });
   }),
 );
 
@@ -233,10 +579,18 @@ authRouter.post(
     rejectIfAuthenticated(req, 'sign into a different account');
     const input = loginSchema.parse(req.body);
     const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
     const db = getDb();
 
-    const row = await db.queryOne<{ id: string; password_hash: string | null; is_suspended: boolean | number }>(
-      'SELECT id, password_hash, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+    const row = await db.queryOne<{
+      id: string;
+      full_name: string;
+      role: UserRole;
+      password_hash: string | null;
+      email_verified: boolean | number;
+      is_suspended: boolean | number;
+    }>(
+      'SELECT id, full_name, role, password_hash, email_verified, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
       [normalizedEmail],
     );
 
@@ -273,6 +627,40 @@ authRouter.post(
         details: 'Suspended account login blocked',
       });
       throw new ForbiddenError('This account has been suspended by Nítòsí Operations.');
+    }
+
+    if (!toBool(row.email_verified)) {
+      try {
+        await withTransaction(async (tx) => {
+          const { code } = await issueOtpCodeRecord(tx, {
+            userId: row.id,
+            email: normalizedEmail,
+            purpose: 'EMAIL_VERIFY',
+            ip: requestIp,
+            requestId: req.requestId,
+          });
+          await sendEmailVerificationOtp({
+            to: normalizedEmail,
+            fullName: row.full_name,
+            code,
+            accountTypeLabel: formatRoleAccountLabel(row.role),
+            expiresMinutes: OTP_TTL_MINUTES,
+            requestId: req.requestId,
+          });
+        });
+      } catch {
+        // If cooldown is active or email fails transiently, still return clean 403 verification gate
+      }
+      throw new AppError(
+        403,
+        'EMAIL_NOT_VERIFIED',
+        'Please verify your email address with the 6-digit code sent to your inbox before signing in.',
+        {
+          email: normalizedEmail,
+          requiresEmailVerification: true,
+          resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+        },
+      );
     }
 
     const user = await loadAuthUserById(row.id);

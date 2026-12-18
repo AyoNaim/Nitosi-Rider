@@ -438,7 +438,8 @@ function errorHandler(err, req, res, _next) {
       error: {
         code: err.code,
         message: err.message,
-        requestId
+        requestId,
+        ...err.meta ? err.meta : {}
       }
     });
     return;
@@ -521,10 +522,11 @@ var init_errorHandler = __esm({
   "src/server/middleware/errorHandler.ts"() {
     init_requestLogger();
     AppError = class extends Error {
-      constructor(statusCode, code, message) {
+      constructor(statusCode, code, message, meta) {
         super(message);
         this.statusCode = statusCode;
         this.code = code;
+        this.meta = meta;
       }
     };
     UnauthorizedError = class extends AppError {
@@ -871,6 +873,22 @@ function resolveBetterAuthBaseUrl() {
     return betterAuthOrigin.origin;
   }
   return getAppBaseUrl() || "http://localhost:3000";
+}
+function getOtpPepper() {
+  const configured = sanitizeEnvScalar(process.env.OTP_PEPPER);
+  if (configured && !isPlaceholder(configured)) {
+    return configured;
+  }
+  return crypto2.createHmac("sha256", getRequiredSessionSecret()).update("nitosi-email-otp-pepper-v1").digest("hex");
+}
+function getResendConfig() {
+  const apiKey = sanitizeGatewaySecret(process.env.RESEND_API_KEY);
+  const fromEmail = sanitizeEnvScalar(process.env.RESEND_FROM_EMAIL) || "N\xEDt\xF2s\xED <no-reply@nitosi.ng>";
+  return {
+    apiKey: apiKey && !isPlaceholder(apiKey) ? apiKey : null,
+    fromEmail,
+    configured: Boolean(apiKey && !isPlaceholder(apiKey))
+  };
 }
 function isTrustedOriginHost(host) {
   const raw = host.trim().toLowerCase();
@@ -3562,6 +3580,36 @@ WHERE dc.status IN ('SEARCHING', 'EMERGENCY_RESCUE')
   );
 `,
         transactional: true
+      },
+      {
+        id: "010_auth_otp_and_email_verification",
+        sql: `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS auth_otp_codes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('EMAIL_VERIFY', 'PASSWORD_RESET')),
+  code_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  requested_ip TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_otp_lookup
+  ON auth_otp_codes (LOWER(email), purpose, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_auth_otp_user
+  ON auth_otp_codes (user_id, purpose, created_at DESC);
+
+ALTER TABLE auth_otp_codes ENABLE ROW LEVEL SECURITY;
+`,
+        transactional: true
       }
     ];
     postGisSupportChecked = false;
@@ -4036,11 +4084,11 @@ function isSafeCookieMutationRequest(req) {
   }
   return Boolean(originHeader && hostHeader);
 }
-async function loadAuthUserById(userId, executor) {
+async function loadAuthUserById(userId, executor, options) {
   const db = executor ?? getDb();
   const row = await db.queryOne(
     `SELECT u.id, u.email, u.full_name, u.phone, u.role, u.default_area, u.saved_address,
-            u.notify_sms, u.notify_email, u.is_suspended, u.is_ussd_guest,
+            u.notify_sms, u.notify_email, u.email_verified, u.is_suspended, u.is_ussd_guest,
             m.organisation_id, o.name AS organisation_name
      FROM users u
      LEFT JOIN organisation_memberships m ON m.user_id = u.id
@@ -4050,6 +4098,10 @@ async function loadAuthUserById(userId, executor) {
     [userId]
   );
   if (!row || toBool(row.is_suspended) || toBool(row.is_ussd_guest)) {
+    return null;
+  }
+  const emailVerified = toBool(row.email_verified);
+  if (!options?.allowUnverified && !emailVerified) {
     return null;
   }
   return {
@@ -4063,7 +4115,8 @@ async function loadAuthUserById(userId, executor) {
     defaultArea: row.default_area,
     savedAddress: row.saved_address,
     notifySms: toBool(row.notify_sms),
-    notifyEmail: toBool(row.notify_email)
+    notifyEmail: toBool(row.notify_email),
+    emailVerified
   };
 }
 async function attachOptionalAuth(req, res, next) {
@@ -8802,6 +8855,26 @@ function getBetterAuthConfigSummary() {
     trustedOrigins
   };
 }
+async function invalidateBetterAuthSessionsForUser(userId) {
+  try {
+    const db = getDb();
+    await db.execute("UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1", [userId]);
+    const baSessionExists = await db.queryOne(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name = 'session'
+       ) AS exists`
+    );
+    if (baSessionExists?.exists) {
+      await db.execute('DELETE FROM "session" WHERE "userId" = $1', [userId]);
+    }
+  } catch (err) {
+    emitStructuredLog("warn", "better_auth_session_invalidation_warning", {
+      userId,
+      message: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
 function mountBetterAuthBridge(app) {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   const secret = getRequiredSessionSecret();
@@ -8871,9 +8944,10 @@ function mountBetterAuthBridge(app) {
 async function resolveOrLinkUserForRiderRegistration(params) {
   const normalizedEmail = params.email.trim().toLowerCase();
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const requireVerification = params.requireEmailVerification ?? false;
   const runWithTx = async (tx) => {
     const existing = await tx.queryOne(
-      "SELECT id, role, is_suspended, password_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      "SELECT id, role, email_verified, is_suspended, password_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
       [normalizedEmail]
     );
     if (existing) {
@@ -8895,6 +8969,11 @@ async function resolveOrLinkUserForRiderRegistration(params) {
         [existing.id]
       );
       if (existingRider) {
+        if (!toBool(existing.email_verified)) {
+          throw new Error(
+            "CONFLICT:This email is already registered and awaiting email verification. Sign in to request a new verification code."
+          );
+        }
         throw new Error("CONFLICT:A rider profile already exists for this email address.");
       }
       if (params.rawPassword && existing.password_hash && verifyPassword(params.rawPassword, existing.password_hash)) {
@@ -8908,8 +8987,9 @@ async function resolveOrLinkUserForRiderRegistration(params) {
            WHERE id = $1`,
           [existing.id, params.fullName, params.phone, params.defaultArea, params.residentialAddress, nowIso]
         );
-        const user2 = await loadAuthUserById(existing.id, tx);
-        const token2 = await signAuthToken(user2.id, user2.role, tx);
+        const allowUnverified = requireVerification || !toBool(existing.email_verified);
+        const user2 = await loadAuthUserById(existing.id, tx, { allowUnverified });
+        const token2 = user2.emailVerified && !requireVerification ? await signAuthToken(user2.id, user2.role, tx) : null;
         return { user: user2, token: token2, linkedExisting: true };
       }
       throw new Error(
@@ -8919,8 +8999,9 @@ async function resolveOrLinkUserForRiderRegistration(params) {
     const newId = crypto12.randomUUID();
     await tx.execute(
       `INSERT INTO users (
-         id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, 'RIDER', $6, $7, $8, $9)`,
+         id, email, password_hash, full_name, phone, role, default_area, saved_address,
+         email_verified, email_verified_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, 'RIDER', $6, $7, $8, $9, $10, $11)`,
       [
         newId,
         normalizedEmail,
@@ -8929,12 +9010,14 @@ async function resolveOrLinkUserForRiderRegistration(params) {
         params.phone,
         params.defaultArea,
         params.residentialAddress,
+        !requireVerification,
+        requireVerification ? null : nowIso,
         nowIso,
         nowIso
       ]
     );
-    const user = await loadAuthUserById(newId, tx);
-    const token = await signAuthToken(user.id, user.role, tx);
+    const user = await loadAuthUserById(newId, tx, { allowUnverified: requireVerification });
+    const token = requireVerification ? null : await signAuthToken(user.id, user.role, tx);
     return { user, token, linkedExisting: false };
   };
   if (params.txExecutor) {
@@ -8951,6 +9034,446 @@ var init_betterAuthBridge = __esm({
     init_requestLogger();
     init_auth();
     betterAuthPool = null;
+  }
+});
+
+// src/server/services/emailService.ts
+import { Resend } from "resend";
+function escapeHtml(raw) {
+  return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function renderBrandedOtpEmailHtml(params) {
+  const safeName = escapeHtml(params.recipientName || "there");
+  const safeHeading = escapeHtml(params.heading);
+  const safeIntro = escapeHtml(params.intro);
+  const safeSecurity = escapeHtml(params.securityNote);
+  const safeFooter = escapeHtml(params.footerNote);
+  const spacedCode = params.code.split("").join(" ");
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${safeHeading}</title>
+  </head>
+  <body style="margin:0;padding:0;background-color:#EDE9DF;color:#22221F;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#EDE9DF;padding:32px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;background-color:#F5F2EA;border:1px solid rgba(34,34,31,0.16);">
+            <tr>
+              <td style="background-color:#22221F;padding:20px 28px;color:#EDE9DF;">
+                <span style="font-size:18px;font-weight:700;letter-spacing:0.06em;">N\xCDT\xD2S\xCD</span>
+                <span style="display:block;font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#B86B49;margin-top:4px;">Osogbo Local Commerce &amp; Delivery</span>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:28px;">
+                <h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.25;font-weight:600;color:#22221F;">${safeHeading}</h1>
+                <p style="margin:0 0 16px 0;font-size:15px;line-height:1.55;color:#45443F;">Hello ${safeName},</p>
+                <p style="margin:0 0 22px 0;font-size:15px;line-height:1.55;color:#45443F;">${safeIntro}</p>
+                <div style="background-color:#EDE9DF;border:1px solid #22221F;padding:18px 20px;text-align:center;margin:0 0 22px 0;">
+                  <span style="display:block;font-size:11px;text-transform:uppercase;letter-spacing:0.12em;color:#45443F;margin-bottom:6px;">One-Time Security Code</span>
+                  <span style="font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:30px;font-weight:700;letter-spacing:0.18em;color:#22221F;">${spacedCode}</span>
+                </div>
+                <p style="margin:0 0 12px 0;font-size:13px;line-height:1.5;color:#22221F;"><strong>Valid for ${params.expiresMinutes} minutes.</strong> ${safeSecurity}</p>
+                <p style="margin:0;font-size:13px;line-height:1.5;color:#6E6D66;">${safeFooter}</p>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:16px 28px;border-top:1px solid rgba(34,34,31,0.12);font-size:11px;color:#6E6D66;">
+                N\xEDt\xF2s\xED Osogbo \xB7 Verified local pharmacies, kitchens &amp; riders \xB7 <a href="https://nitosi.ng" style="color:#B86B49;text-decoration:none;">nitosi.ng</a>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+}
+async function dispatchOutboundEmail(msg, requestId) {
+  if ((process.env.VITEST || process.env.NODE_ENV === "test") && testEmailTransportOverride) {
+    try {
+      const res = await testEmailTransportOverride(msg);
+      emitStructuredLog("info", "email_otp_dispatched", {
+        requestId,
+        purpose: msg.purpose,
+        provider: "test_transport",
+        messageId: res?.id || null
+      });
+      return;
+    } catch (err) {
+      emitStructuredLog("error", "email_provider_error", {
+        requestId,
+        purpose: msg.purpose,
+        provider: "test_transport",
+        message: err instanceof Error ? err.message : "Test email transport error"
+      });
+      throw new ServiceUnavailableError(
+        "EMAIL_DELIVERY_FAILED",
+        "We could not deliver your verification email right now. Please try again shortly."
+      );
+    }
+  }
+  const cfg = getResendConfig();
+  if (!cfg.configured || !cfg.apiKey) {
+    emitStructuredLog("error", "email_service_not_configured", {
+      requestId,
+      purpose: msg.purpose
+    });
+    throw new ServiceUnavailableError(
+      "EMAIL_SERVICE_NOT_CONFIGURED",
+      "Email delivery service is not configured on the server (RESEND_API_KEY missing). Please contact support."
+    );
+  }
+  try {
+    const resend = new Resend(cfg.apiKey);
+    const { data, error } = await resend.emails.send({
+      from: cfg.fromEmail,
+      to: [msg.to],
+      subject: msg.subject,
+      html: msg.html,
+      text: msg.text
+    });
+    if (error) {
+      emitStructuredLog("error", "resend_api_error", {
+        requestId,
+        purpose: msg.purpose,
+        errorName: error.name,
+        message: error.message
+      });
+      throw new ServiceUnavailableError(
+        "EMAIL_DELIVERY_FAILED",
+        "We could not send your verification email right now. Please try again in a moment."
+      );
+    }
+    emitStructuredLog("info", "email_otp_dispatched", {
+      requestId,
+      purpose: msg.purpose,
+      provider: "resend",
+      messageId: data?.id || null
+    });
+  } catch (err) {
+    if (err instanceof ServiceUnavailableError) throw err;
+    emitStructuredLog("error", "resend_network_exception", {
+      requestId,
+      purpose: msg.purpose,
+      message: err instanceof Error ? err.message : String(err)
+    });
+    throw new ServiceUnavailableError(
+      "EMAIL_DELIVERY_FAILED",
+      "Unable to reach the email delivery service right now. Please try again shortly."
+    );
+  }
+}
+async function sendEmailVerificationOtp(params) {
+  const html = renderBrandedOtpEmailHtml({
+    heading: "Verify your N\xEDt\xF2s\xED email address",
+    recipientName: params.fullName,
+    intro: `Enter the 6-digit code below to finish setting up your ${params.accountTypeLabel} on N\xEDt\xF2s\xED Osogbo.`,
+    code: params.code,
+    expiresMinutes: params.expiresMinutes,
+    securityNote: "Never share this code with anyone - N\xEDt\xF2s\xED staff or riders will never ask for it.",
+    footerNote: "If you did not create a N\xEDt\xF2s\xED account, you can safely ignore this message."
+  });
+  const text = `Hello ${params.fullName},
+
+Your N\xEDt\xF2s\xED email verification code is: ${params.code}
+Valid for ${params.expiresMinutes} minutes. Never share this code with anyone.
+If you did not sign up for N\xEDt\xF2s\xED, you can ignore this message.`;
+  await dispatchOutboundEmail(
+    {
+      to: params.to,
+      subject: `${params.code} is your N\xEDt\xF2s\xED verification code`,
+      html,
+      text,
+      purpose: "EMAIL_VERIFY",
+      otpCodeForTestOnly: process.env.VITEST ? params.code : void 0
+    },
+    params.requestId
+  );
+}
+async function sendPasswordResetOtp(params) {
+  const html = renderBrandedOtpEmailHtml({
+    heading: "Reset your N\xEDt\xF2s\xED password",
+    recipientName: params.fullName,
+    intro: `We received a request to reset the password for your ${params.accountTypeLabel}. Use the 6-digit code below to verify your identity.`,
+    code: params.code,
+    expiresMinutes: params.expiresMinutes,
+    securityNote: "Completing this reset will sign out all previously active sessions for this account.",
+    footerNote: "If you did not request a password reset, no changes have been made and you can safely ignore this email."
+  });
+  const text = `Hello ${params.fullName},
+
+Your N\xEDt\xF2s\xED password reset code is: ${params.code}
+Valid for ${params.expiresMinutes} minutes.
+If you did not request a password reset, ignore this email.`;
+  await dispatchOutboundEmail(
+    {
+      to: params.to,
+      subject: `Reset your N\xEDt\xF2s\xED password - ${params.code}`,
+      html,
+      text,
+      purpose: "PASSWORD_RESET",
+      otpCodeForTestOnly: process.env.VITEST ? params.code : void 0
+    },
+    params.requestId
+  );
+}
+async function sendGoogleOAuthResetNotice(params) {
+  const safeName = escapeHtml(params.fullName || "there");
+  const html = `<!doctype html><html lang="en"><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#EDE9DF;color:#22221F;padding:24px;"><div style="max-width:520px;margin:0 auto;background:#F5F2EA;border:1px solid rgba(34,34,31,0.16);padding:24px;"><h2 style="margin:0 0 12px 0;">Sign in to N\xEDt\xF2s\xED with Google</h2><p style="color:#45443F;font-size:15px;line-height:1.55;">Hello ${safeName},</p><p style="color:#45443F;font-size:15px;line-height:1.55;">A password reset was requested for this email address, but your N\xEDt\xF2s\xED account signs in using Google OAuth without a separate password.</p><p style="color:#6E6D66;font-size:13px;">Return to N\xEDt\xF2s\xED and choose <strong>Continue with Google</strong> to access your account.</p></div></body></html>`;
+  const text = `Hello ${params.fullName},
+
+Your N\xEDt\xF2s\xED account uses Google Sign-In and does not have a password configured. Return to N\xEDt\xF2s\xED and choose "Continue with Google".`;
+  await dispatchOutboundEmail(
+    {
+      to: params.to,
+      subject: "Your N\xEDt\xF2s\xED account uses Google Sign-In",
+      html,
+      text,
+      purpose: "OAUTH_NOTICE"
+    },
+    params.requestId
+  );
+}
+var testEmailTransportOverride;
+var init_emailService = __esm({
+  "src/server/services/emailService.ts"() {
+    init_env();
+    init_errorHandler();
+    init_requestLogger();
+    testEmailTransportOverride = null;
+  }
+});
+
+// src/server/services/otpAuthService.ts
+import crypto13 from "node:crypto";
+function formatRoleAccountLabel(role) {
+  switch (role) {
+    case "RIDER":
+      return "N\xEDt\xF2s\xED Rider account";
+    case "MERCHANT_OWNER":
+    case "MERCHANT_STAFF":
+      return "N\xEDt\xF2s\xED Business account";
+    case "ADMIN":
+      return "N\xEDt\xF2s\xED Operations Admin account";
+    default:
+      return "N\xEDt\xF2s\xED Customer account";
+  }
+}
+function generateSixDigitOtp() {
+  return crypto13.randomInt(1e5, 1e6).toString();
+}
+function computeOtpHmac(params) {
+  return crypto13.createHmac("sha256", getOtpPepper()).update(`${params.purpose}:${params.email.trim().toLowerCase()}:${params.userId}:${params.otpId}:${params.code.trim()}`).digest("hex");
+}
+function timingSafeHexMatch(hexA, hexB) {
+  try {
+    const bufA = Buffer.from(hexA, "hex");
+    const bufB = Buffer.from(hexB, "hex");
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+    return crypto13.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
+}
+async function assertOtpRequestAllowed(db, params) {
+  if (params.ip) {
+    const windowStartIso = new Date(Date.now() - IP_WINDOW_MINUTES * 60 * 1e3).toISOString();
+    const ipRow = await db.queryOne(
+      `SELECT COUNT(*)::int AS c FROM auth_otp_codes WHERE requested_ip = $1 AND created_at > $2`,
+      [params.ip, windowStartIso]
+    );
+    if (toInt(ipRow?.c ?? 0) >= IP_MAX_REQUESTS) {
+      throw new AppError(
+        429,
+        "OTP_RATE_LIMITED",
+        "Too many verification code requests from this connection. Please wait a few minutes."
+      );
+    }
+  }
+  if (!params.skipCooldown && params.userId) {
+    const latest = await db.queryOne(
+      `SELECT created_at FROM auth_otp_codes
+       WHERE user_id = $1 AND purpose = $2
+       ORDER BY created_at DESC LIMIT 1`,
+      [params.userId, params.purpose]
+    );
+    if (latest) {
+      const elapsedSec = Math.floor((Date.now() - new Date(latest.created_at).getTime()) / 1e3);
+      if (elapsedSec < OTP_RESEND_COOLDOWN_SECONDS) {
+        const retryAfterSeconds = Math.max(1, OTP_RESEND_COOLDOWN_SECONDS - elapsedSec);
+        throw new AppError(
+          429,
+          "OTP_RESEND_COOLDOWN",
+          `Please wait ${retryAfterSeconds}s before requesting another code.`,
+          { retryAfterSeconds }
+        );
+      }
+    }
+  }
+}
+async function issueOtpCodeRecord(tx, params) {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  await assertOtpRequestAllowed(tx, {
+    userId: params.userId,
+    email: normalizedEmail,
+    purpose: params.purpose,
+    ip: params.ip,
+    skipCooldown: params.skipCooldown
+  });
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1e3).toISOString();
+  await tx.execute(
+    `UPDATE auth_otp_codes
+     SET consumed_at = COALESCE(consumed_at, $1)
+     WHERE user_id = $2 AND purpose = $3 AND consumed_at IS NULL`,
+    [nowIso, params.userId, params.purpose]
+  );
+  const otpId = crypto13.randomUUID();
+  const code = generateSixDigitOtp();
+  const codeHash = computeOtpHmac({
+    purpose: params.purpose,
+    email: normalizedEmail,
+    userId: params.userId,
+    otpId,
+    code
+  });
+  await tx.execute(
+    `INSERT INTO auth_otp_codes (
+      id, user_id, email, purpose, code_hash, expires_at, consumed_at,
+      attempts, max_attempts, requested_ip, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, NULL, 0, $7, $8, $9)`,
+    [otpId, params.userId, normalizedEmail, params.purpose, codeHash, expiresAt, OTP_MAX_ATTEMPTS, params.ip || null, nowIso]
+  );
+  emitStructuredLog("info", "otp_code_issued", {
+    requestId: params.requestId,
+    userId: params.userId,
+    purpose: params.purpose,
+    otpId
+  });
+  return { otpId, code, expiresAt };
+}
+async function verifyOtpCode(params) {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const trimmedCode = params.code.trim();
+  const outcome = await withTransaction(async (tx) => {
+    const record = await tx.queryOne(
+      `SELECT id, user_id, email, purpose, code_hash, expires_at, consumed_at, attempts, max_attempts
+       FROM auth_otp_codes
+       WHERE LOWER(email) = LOWER($1) AND purpose = $2 AND consumed_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 1
+       FOR UPDATE`,
+      [normalizedEmail, params.purpose]
+    );
+    if (!record) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "OTP_INVALID_OR_EXPIRED",
+        message: "This verification code is invalid, already used, or has expired. Request a new code."
+      };
+    }
+    const expiresMs = new Date(record.expires_at).getTime();
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+      await tx.execute("UPDATE auth_otp_codes SET consumed_at = COALESCE(consumed_at, NOW()) WHERE id = $1", [
+        record.id
+      ]);
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "OTP_EXPIRED",
+        message: "This verification code has expired. Please request a fresh 6-digit code."
+      };
+    }
+    const attempts = toInt(record.attempts);
+    const maxAttempts = toInt(record.max_attempts, OTP_MAX_ATTEMPTS);
+    if (attempts >= maxAttempts) {
+      return {
+        ok: false,
+        statusCode: 429,
+        code: "OTP_ATTEMPTS_EXCEEDED",
+        message: "Too many incorrect attempts for this code. Please request a new verification code."
+      };
+    }
+    const expectedHex = computeOtpHmac({
+      purpose: params.purpose,
+      email: normalizedEmail,
+      userId: record.user_id,
+      otpId: record.id,
+      code: trimmedCode
+    });
+    const matches = timingSafeHexMatch(expectedHex, record.code_hash);
+    if (!matches) {
+      const nextAttempts = attempts + 1;
+      await tx.execute("UPDATE auth_otp_codes SET attempts = $1 WHERE id = $2", [nextAttempts, record.id]);
+      if (nextAttempts >= maxAttempts) {
+        await tx.execute("UPDATE auth_otp_codes SET consumed_at = COALESCE(consumed_at, NOW()) WHERE id = $1", [
+          record.id
+        ]);
+        return {
+          ok: false,
+          statusCode: 429,
+          code: "OTP_ATTEMPTS_EXCEEDED",
+          message: "Too many incorrect attempts. Please request a fresh verification code."
+        };
+      }
+      const remaining = maxAttempts - nextAttempts;
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "OTP_INCORRECT",
+        message: `Incorrect 6-digit code. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`
+      };
+    }
+    if (params.consumeOnSuccess) {
+      const consumed = await tx.execute(
+        "UPDATE auth_otp_codes SET consumed_at = NOW() WHERE id = $1 AND consumed_at IS NULL",
+        [record.id]
+      );
+      if (consumed.rowCount === 0) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "OTP_ALREADY_USED",
+          message: "This verification code has already been used. Please request a new code."
+        };
+      }
+    }
+    return { ok: true, userId: record.user_id, otpId: record.id };
+  });
+  if (!outcome.ok) {
+    emitStructuredLog("warn", "otp_verification_failed", {
+      requestId: params.requestId,
+      purpose: params.purpose,
+      errorCategory: outcome.code
+    });
+    if (outcome.statusCode === 409) {
+      throw new ConflictError(outcome.message);
+    }
+    if (outcome.statusCode === 401) {
+      throw new UnauthorizedError(outcome.message);
+    }
+    throw new AppError(outcome.statusCode, outcome.code, outcome.message);
+  }
+  return { userId: outcome.userId, otpId: outcome.otpId };
+}
+var OTP_TTL_SECONDS, OTP_TTL_MINUTES, OTP_RESEND_COOLDOWN_SECONDS, OTP_MAX_ATTEMPTS, IP_WINDOW_MINUTES, IP_MAX_REQUESTS;
+var init_otpAuthService = __esm({
+  "src/server/services/otpAuthService.ts"() {
+    init_env();
+    init_client();
+    init_errorHandler();
+    init_requestLogger();
+    OTP_TTL_SECONDS = 600;
+    OTP_TTL_MINUTES = 10;
+    OTP_RESEND_COOLDOWN_SECONDS = 45;
+    OTP_MAX_ATTEMPTS = 5;
+    IP_WINDOW_MINUTES = 15;
+    IP_MAX_REQUESTS = 30;
   }
 });
 
@@ -8971,7 +9494,7 @@ __export(riderService_exports, {
   updateRiderProfile: () => updateRiderProfile,
   uploadRiderVehiclePhoto: () => uploadRiderVehiclePhoto
 });
-import crypto13 from "node:crypto";
+import crypto14 from "node:crypto";
 import path2 from "node:path";
 function sanitizeFilename2(name) {
   const base = path2.basename(name || "motorcycle-photo.jpg");
@@ -9073,7 +9596,8 @@ function mapRiderDocRow(row) {
   };
 }
 async function registerRiderAccount(input) {
-  const passwordHash = input.password ? hashPassword(input.password) : `!OAUTH_OR_MOBILE_${crypto13.randomBytes(16).toString("hex")}`;
+  const passwordHash = input.password ? hashPassword(input.password) : `!OAUTH_OR_MOBILE_${crypto14.randomBytes(16).toString("hex")}`;
+  const normalizedEmail = input.email.trim().toLowerCase();
   const residentialAddress = (input.residentialAddress || "").trim();
   const operatingArea = (input.operatingArea || "Oke-Fia").trim() || "Oke-Fia";
   const plateNumber = (input.plateNumber || "").trim().toUpperCase();
@@ -9082,7 +9606,7 @@ async function registerRiderAccount(input) {
   const emergencyContactPhone = (input.emergencyContactPhone || "").trim();
   const normalizedPhone = input.phone.trim().replace(/\s+/g, " ");
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const riderId = crypto13.randomUUID();
+  const riderId = crypto14.randomUUID();
   let txResult;
   try {
     txResult = await runWithConstraintRecovery(
@@ -9090,13 +9614,14 @@ async function registerRiderAccount(input) {
         let bridgeResult;
         try {
           bridgeResult = await resolveOrLinkUserForRiderRegistration({
-            email: input.email,
+            email: normalizedEmail,
             fullName: input.fullName,
             phone: normalizedPhone,
             rawPassword: input.password,
             passwordHash,
             defaultArea: operatingArea,
             residentialAddress,
+            requireEmailVerification: true,
             txExecutor: tx
           });
         } catch (err) {
@@ -9134,9 +9659,24 @@ async function registerRiderAccount(input) {
           `SELECT rp.*, u.email FROM rider_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.id = $1`,
           [riderId]
         );
+        const { code } = await issueOtpCodeRecord(tx, {
+          userId: bridgeResult.user.id,
+          email: normalizedEmail,
+          purpose: "EMAIL_VERIFY",
+          ip: input.requestIp ?? null,
+          requestId: input.requestId,
+          skipCooldown: true
+        });
+        await sendEmailVerificationOtp({
+          to: normalizedEmail,
+          fullName: input.fullName,
+          code,
+          accountTypeLabel: formatRoleAccountLabel("RIDER"),
+          expiresMinutes: OTP_TTL_MINUTES,
+          requestId: input.requestId
+        });
         return {
           user: bridgeResult.user,
-          token: bridgeResult.token,
           riderRow
         };
       })
@@ -9147,16 +9687,13 @@ async function registerRiderAccount(input) {
     }
     throw err;
   }
-  await createNotificationSafe({
-    userId: txResult.user.id,
-    title: "Rider Profile Created",
-    message: "Upload a clear photograph of your motorcycle to submit for N\xEDt\xF2s\xED verification.",
-    category: "SYSTEM"
-  });
   return {
     user: txResult.user,
-    token: txResult.token,
-    rider: mapRiderProfileRow(txResult.riderRow)
+    rider: mapRiderProfileRow(txResult.riderRow),
+    requiresEmailVerification: true,
+    expiresInSeconds: OTP_TTL_SECONDS,
+    resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    message: `We sent a 6-digit verification code to ${normalizedEmail}. Verify your email to continue your rider application.`
   };
 }
 async function getRiderWorkspaceByUserId(userId) {
@@ -9258,7 +9795,7 @@ async function uploadRiderVehiclePhoto(params) {
     buffer: params.buffer,
     declaredMimeType: params.declaredMimeType
   });
-  const docId = crypto13.randomUUID();
+  const docId = crypto14.randomUUID();
   const storagePath = `private/riders/${params.riderId}/${validated.storageKey}`;
   const cleanName = sanitizeFilename2(params.originalFilename);
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -9768,6 +10305,8 @@ var init_riderService = __esm({
     init_jobScheduler();
     init_adminService();
     init_betterAuthBridge();
+    init_emailService();
+    init_otpAuthService();
     init_locationService();
     init_realtimeService();
     init_requestLogger();
@@ -9794,7 +10333,7 @@ __export(locationService_exports, {
   recordRiderLocationUpdate: () => recordRiderLocationUpdate,
   validateIncomingGpsPoint: () => validateIncomingGpsPoint
 });
-import crypto14 from "node:crypto";
+import crypto15 from "node:crypto";
 function validateIncomingGpsPoint(input) {
   const { latitude, longitude, accuracyMeters, recordedAt } = input;
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
@@ -9927,7 +10466,7 @@ async function recordRiderLocationUpdate(riderId, input) {
        active_delivery_id, recorded_at, received_at
      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
     [
-      crypto14.randomUUID(),
+      crypto15.randomUUID(),
       riderId,
       input.latitude,
       input.longitude,
@@ -10055,7 +10594,7 @@ __export(dispatchService_exports, {
   manualDispatchOrderToRider: () => manualDispatchOrderToRider,
   processExpiredDispatchOffers: () => processExpiredDispatchOffers
 });
-import crypto15 from "node:crypto";
+import crypto16 from "node:crypto";
 function isOutOfTownTestingEnabled() {
   return process.env.DISPATCH_OUT_OF_TOWN_TESTING?.trim().toLowerCase() === "true";
 }
@@ -10414,7 +10953,7 @@ async function logDispatchAudit(db, params) {
     `INSERT INTO dispatch_audit_events (id, dispatch_cycle_id, order_id, event_type, dispatch_wave, rider_id, details_json, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW())`,
     [
-      crypto15.randomUUID(),
+      crypto16.randomUUID(),
       params.dispatchCycleId,
       params.orderId,
       params.eventType,
@@ -10501,7 +11040,7 @@ async function persistDeliveryOfferTx(tx, params) {
   if (!Number.isFinite(params.estimatedEarningsKobo) || params.estimatedEarningsKobo < 0) {
     throw new Error(`Invalid estimatedEarningsKobo (${params.estimatedEarningsKobo}) for offer persistence.`);
   }
-  const offerId = crypto15.randomUUID();
+  const offerId = crypto16.randomUUID();
   const insertSql = `INSERT INTO delivery_offers (
        id, dispatch_cycle_id, order_id, rider_id, dispatch_wave, dispatch_source, dispatched_by_admin_id,
        status, estimated_pickup_seconds, estimated_pickup_distance_meters, estimated_earnings_kobo,
@@ -10587,7 +11126,7 @@ async function persistDeliveryOfferTx(tx, params) {
   };
 }
 async function dispatchOrderWaveDetailed(orderId, options = {}) {
-  const dispatchAttemptId = crypto15.randomUUID();
+  const dispatchAttemptId = crypto16.randomUUID();
   const cfg = options.config ?? getConfiguredDispatchConfig();
   const runtimeConfig = getDispatchRuntimeConfig();
   const demoEnabled = isDemoDataEnabled();
@@ -10826,7 +11365,7 @@ async function dispatchOrderWaveDetailed(orderId, options = {}) {
           [orderId]
         );
         if (!lockedCycle) {
-          const newCycleId = crypto15.randomUUID();
+          const newCycleId = crypto16.randomUUID();
           await tx.execute(
             `INSERT INTO dispatch_cycles (
                id, order_id, current_wave, current_radius_meters, status, is_emergency_rescue, is_demo,
@@ -11233,7 +11772,7 @@ async function dispatchOrderWave(orderId, options = {}) {
   return result.cycle;
 }
 async function manualDispatchOrderToRider(params) {
-  const dispatchAttemptId = crypto15.randomUUID();
+  const dispatchAttemptId = crypto16.randomUUID();
   const db = getDb();
   const runtimeConfig = getDispatchRuntimeConfig();
   const demoEnabled = isDemoDataEnabled();
@@ -11486,7 +12025,7 @@ async function manualDispatchOrderToRider(params) {
           eligible: true
         };
         if (!cycle) {
-          const cycleId = crypto15.randomUUID();
+          const cycleId = crypto16.randomUUID();
           await tx.execute(
             `INSERT INTO dispatch_cycles (
                id, order_id, current_wave, current_radius_meters, status, is_emergency_rescue, is_demo,
@@ -11855,7 +12394,7 @@ async function acceptDeliveryOffer(riderId, offerId) {
         [riderId, nowIso, estMinutes, offer.estimated_earnings_kobo, nextEmergencyStatus, deliveryId]
       );
     } else {
-      deliveryId = crypto15.randomUUID();
+      deliveryId = crypto16.randomUUID();
       await tx.execute(
         `INSERT INTO delivery_requests (
            id, order_id, partner_id, rider_id, status, estimated_minutes,
@@ -11884,7 +12423,7 @@ async function acceptDeliveryOffer(riderId, offerId) {
       `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
        VALUES ($1, $2, $3, $4, $5, $6)`,
       [
-        crypto15.randomUUID(),
+        crypto16.randomUUID(),
         offer.order_id,
         order.status,
         `Rider ${rider.full_name} accepted dispatch and is riding to pickup.`,
@@ -12161,13 +12700,13 @@ var init_dispatchService = __esm({
 });
 
 // src/server/services/jobScheduler.ts
-import crypto16 from "node:crypto";
+import crypto17 from "node:crypto";
 async function createNotificationSafe(params) {
   try {
     const db = getDb();
     await db.execute(
       "INSERT INTO notifications (id, user_id, title, message, category, is_read, created_at) VALUES ($1, $2, $3, $4, $5, FALSE, $6)",
-      [crypto16.randomUUID(), params.userId, params.title, params.message, params.category, (/* @__PURE__ */ new Date()).toISOString()]
+      [crypto17.randomUUID(), params.userId, params.title, params.message, params.category, (/* @__PURE__ */ new Date()).toISOString()]
     );
   } catch (err) {
     logObservedError("notification_dispatch", err);
@@ -12306,7 +12845,7 @@ init_errorHandler();
 init_jobScheduler();
 init_analyticsService();
 init_adminService();
-import crypto17 from "node:crypto";
+import crypto18 from "node:crypto";
 var ALLOWED_RETURN_ROUTES = /* @__PURE__ */ new Set([
   "home",
   "search",
@@ -12341,7 +12880,7 @@ function normalizeSafeMobileAppRedirect(raw) {
   }
 }
 function hashOAuthCode(code) {
-  return crypto17.createHash("sha256").update(code).digest("hex");
+  return crypto18.createHash("sha256").update(code).digest("hex");
 }
 function getGoogleOAuthDiagnostics() {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || "";
@@ -12493,10 +13032,10 @@ async function verifyGoogleIdTokenWithJwks(idToken, expectedNonce, expectedClien
   }
   let signatureValid = false;
   try {
-    const publicKey = crypto17.createPublicKey({ key: jwk, format: "jwk" });
+    const publicKey = crypto18.createPublicKey({ key: jwk, format: "jwk" });
     const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
     const signature = Buffer.from(signatureB64, "base64url");
-    signatureValid = crypto17.verify("RSA-SHA256", signingInput, publicKey, signature);
+    signatureValid = crypto18.verify("RSA-SHA256", signingInput, publicKey, signature);
   } catch {
     signatureValid = false;
   }
@@ -12545,10 +13084,10 @@ async function createGoogleAuthUrl(params) {
     );
   }
   const db = getDb();
-  const state = crypto17.randomBytes(24).toString("base64url");
-  const nonce = crypto17.randomBytes(24).toString("base64url");
-  const codeVerifier = crypto17.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto17.createHash("sha256").update(codeVerifier).digest("base64url");
+  const state = crypto18.randomBytes(24).toString("base64url");
+  const nonce = crypto18.randomBytes(24).toString("base64url");
+  const codeVerifier = crypto18.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto18.createHash("sha256").update(codeVerifier).digest("base64url");
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAtIso = new Date(nowMs + 10 * 60 * 1e3).toISOString();
@@ -12784,12 +13323,20 @@ async function handleGoogleCallback(query, deps = {}) {
           }
           userId = existingUser.id;
           linkedExistingAccount = true;
+          await tx.execute(
+            `UPDATE users
+             SET email_verified = TRUE,
+                 email_verified_at = COALESCE(email_verified_at, $1),
+                 updated_at = $1
+             WHERE id = $2`,
+            [txNow, existingUser.id]
+          );
           if (!boundGoogle) {
             await tx.execute(
               `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
                VALUES ($1, $2, 'GOOGLE', $3, $4, TRUE, $5, $6, $7)`,
               [
-                crypto17.randomUUID(),
+                crypto18.randomUUID(),
                 existingUser.id,
                 identity.sub,
                 identity.email,
@@ -12800,18 +13347,19 @@ async function handleGoogleCallback(query, deps = {}) {
             );
           }
         } else {
-          userId = crypto17.randomUUID();
+          userId = crypto18.randomUUID();
           isNewAccount = true;
           await tx.execute(
             `INSERT INTO users (
-              id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
-            ) VALUES ($1, $2, '!OAUTH_GOOGLE_ONLY!', $3, '', 'CUSTOMER', 'Oke-Fia', '', $4, $5)`,
+              id, email, password_hash, full_name, phone, role, default_area, saved_address,
+              email_verified, email_verified_at, created_at, updated_at
+            ) VALUES ($1, $2, '!OAUTH_GOOGLE_ONLY!', $3, '', 'CUSTOMER', 'Oke-Fia', '', TRUE, $4, $4, $5)`,
             [userId, identity.email, identity.name, txNow, txNow]
           );
           await tx.execute(
             `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
              VALUES ($1, $2, 'GOOGLE', $3, $4, TRUE, $5, $6, $7)`,
-            [crypto17.randomUUID(), userId, identity.sub, identity.email, identity.picture || null, txNow, txNow]
+            [crypto18.randomUUID(), userId, identity.sub, identity.email, identity.picture || null, txNow, txNow]
           );
         }
       }
@@ -12822,7 +13370,7 @@ async function handleGoogleCallback(query, deps = {}) {
           consumedState.intent_id
         ]);
       }
-      const handoffCode = crypto17.randomBytes(32).toString("base64url");
+      const handoffCode = crypto18.randomBytes(32).toString("base64url");
       const codeHash = hashOAuthCode(handoffCode);
       const handoffExpires = new Date(Date.now() + 2 * 60 * 1e3).toISOString();
       await tx.execute(
@@ -12944,14 +13492,14 @@ init_errorHandler();
 init_requestLogger();
 init_verificationService();
 import express4 from "express";
-import crypto28 from "node:crypto";
+import crypto29 from "node:crypto";
 import fs from "node:fs";
 import path3 from "node:path";
 
 // src/server/routes/authRoutes.ts
 init_client();
 init_auth();
-import crypto18 from "node:crypto";
+import crypto19 from "node:crypto";
 import { Router } from "express";
 import { z as z2 } from "zod";
 
@@ -13346,10 +13894,33 @@ var createPurchaseIntentSchema = z.object({
     fulfilmentPreference: z.enum(["COLLECTION", "DELIVERY"])
   }).optional()
 });
+var otpCodeSchema = z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit verification code sent to your email");
+var verifyEmailOtpSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address"),
+  code: otpCodeSchema
+});
+var resendVerificationOtpSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address")
+});
+var forgotPasswordRequestSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address")
+});
+var forgotPasswordVerifySchema = z.object({
+  email: z.string().trim().email("Enter a valid email address"),
+  code: otpCodeSchema
+});
+var forgotPasswordResetSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address"),
+  code: otpCodeSchema,
+  newPassword: z.string().min(8, "New password must be at least 8 characters").max(128)
+});
 
 // src/server/routes/authRoutes.ts
 init_jobScheduler();
 init_adminService();
+init_betterAuthBridge();
+init_emailService();
+init_otpAuthService();
 var authRouter = Router();
 var authLimiter = rateLimit({ keyPrefix: "auth", windowMs: 6e4, maxRequests: 30 });
 authRouter.post(
@@ -13358,53 +13929,74 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     rejectIfAuthenticated(req, "register a new customer account");
     const input = registerCustomerSchema.parse(req.body);
-    const db = getDb();
     const normalizedEmail = input.email.toLowerCase();
-    const existing = await db.queryOne(
-      "SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
-      [normalizedEmail]
-    );
-    if (existing) {
-      throw new ConflictError("An account with this email already exists.");
-    }
-    const id = crypto18.randomUUID();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    await db.execute(
-      `INSERT INTO users (
-        id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, 'CUSTOMER', $6, $7, $8, $9)`,
-      [
-        id,
-        normalizedEmail,
-        hashPassword(input.password),
-        input.fullName,
-        input.phone,
-        input.defaultArea,
-        input.savedAddress,
-        nowIso,
-        nowIso
-      ]
-    );
-    await createNotificationSafe({
-      userId: id,
-      title: "Welcome to N\xEDt\xF2s\xED Osogbo",
-      message: "You can now track pharmacy orders, availability enquiries, and neighbourhood kitchen deliveries.",
-      category: "SYSTEM"
+    const userId = await withTransaction(async (tx) => {
+      const existing = await tx.queryOne(
+        "SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+        [normalizedEmail]
+      );
+      if (existing) {
+        throw new ConflictError("An account with this email already exists.");
+      }
+      const id = crypto19.randomUUID();
+      await tx.execute(
+        `INSERT INTO users (
+          id, email, password_hash, full_name, phone, role, default_area, saved_address,
+          email_verified, email_verified_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'CUSTOMER', $6, $7, FALSE, NULL, $8, $9)`,
+        [
+          id,
+          normalizedEmail,
+          hashPassword(input.password),
+          input.fullName,
+          input.phone,
+          input.defaultArea,
+          input.savedAddress,
+          nowIso,
+          nowIso
+        ]
+      );
+      const { code } = await issueOtpCodeRecord(tx, {
+        userId: id,
+        email: normalizedEmail,
+        purpose: "EMAIL_VERIFY",
+        ip: requestIp,
+        requestId: req.requestId,
+        skipCooldown: true
+      });
+      await sendEmailVerificationOtp({
+        to: normalizedEmail,
+        fullName: input.fullName,
+        code,
+        accountTypeLabel: formatRoleAccountLabel("CUSTOMER"),
+        expiresMinutes: OTP_TTL_MINUTES,
+        requestId: req.requestId
+      });
+      return id;
     });
-    const user = await loadAuthUserById(id);
-    const token = await signAuthToken(user.id, user.role);
-    setSessionCookie(req, res, token);
     await recordAuditLogSafe({
-      actor: user,
-      action: "USER_REGISTERED",
+      actorId: userId,
+      actorEmail: normalizedEmail,
+      actorRole: "CUSTOMER",
+      action: "USER_REGISTERED_PENDING_VERIFICATION",
       entityType: "USER",
-      entityId: user.id,
+      entityId: userId,
       outcome: "SUCCESS",
       requestId: req.requestId,
-      details: "Customer account registered via email/password",
-      metadata: { role: user.role, area: user.defaultArea }
+      details: "Customer account created; awaiting email OTP verification",
+      metadata: { role: "CUSTOMER", area: input.defaultArea }
     });
-    res.status(201).json({ token, user });
+    const payload = {
+      requiresEmailVerification: true,
+      email: normalizedEmail,
+      role: "CUSTOMER",
+      expiresInSeconds: OTP_TTL_SECONDS,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      message: `We sent a 6-digit verification code to ${normalizedEmail}. Verify your email to activate your account.`
+    };
+    res.status(201).json(payload);
   })
 );
 authRouter.post(
@@ -13415,6 +14007,7 @@ authRouter.post(
     const input = registerMerchantSchema.parse(req.body);
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
     const { userId, bizId } = await withTransaction(async (tx) => {
       const existing = await tx.queryOne(
         "SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
@@ -13423,14 +14016,16 @@ authRouter.post(
       if (existing) {
         throw new ConflictError("An account with this email already exists.");
       }
-      const newUserId = crypto18.randomUUID();
-      const orgId = crypto18.randomUUID();
-      const newBizId = crypto18.randomUUID();
+      const newUserId = crypto19.randomUUID();
+      const orgId = crypto19.randomUUID();
+      const newBizId = crypto19.randomUUID();
       const baseSlug = input.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-      const slug = `${baseSlug || "business"}-${crypto18.randomInt(100, 999)}`;
+      const slug = `${baseSlug || "business"}-${crypto19.randomInt(100, 999)}`;
       await tx.execute(
-        `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'MERCHANT_OWNER', $6, '', $7, $8)`,
+        `INSERT INTO users (
+          id, email, password_hash, full_name, phone, role, default_area, saved_address,
+          email_verified, email_verified_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'MERCHANT_OWNER', $6, '', FALSE, NULL, $7, $8)`,
         [newUserId, normalizedEmail, hashPassword(input.password), input.fullName, input.phone, input.area, nowIso, nowIso]
       );
       await tx.execute("INSERT INTO organisations (id, name, slug, created_at) VALUES ($1, $2, $3, $4)", [
@@ -13441,7 +14036,7 @@ authRouter.post(
       ]);
       await tx.execute(
         "INSERT INTO organisation_memberships (id, organisation_id, user_id, role, created_at) VALUES ($1, $2, $3, 'MERCHANT_OWNER', $4)",
-        [crypto18.randomUUID(), orgId, newUserId, nowIso]
+        [crypto19.randomUUID(), orgId, newUserId, nowIso]
       );
       const defaultHero = input.businessType === "PHARMACY" ? "/images/pharm_oluyole_store.jpg" : input.businessType === "RESTAURANT" ? "/images/rest_oriolokun_dining.jpg" : "/images/local_odua_botanical.jpg";
       await tx.execute(
@@ -13475,25 +14070,42 @@ authRouter.post(
       for (let day = 0; day < 7; day++) {
         await tx.execute(
           "INSERT INTO business_hours (id, business_id, day_of_week, open_time, close_time, is_closed) VALUES ($1, $2, $3, $4, $5, FALSE)",
-          [crypto18.randomUUID(), newBizId, day, "08:30", "20:30"]
+          [crypto19.randomUUID(), newBizId, day, "08:30", "20:30"]
         );
       }
+      const { code } = await issueOtpCodeRecord(tx, {
+        userId: newUserId,
+        email: normalizedEmail,
+        purpose: "EMAIL_VERIFY",
+        ip: requestIp,
+        requestId: req.requestId,
+        skipCooldown: true
+      });
+      await sendEmailVerificationOtp({
+        to: normalizedEmail,
+        fullName: input.fullName,
+        code,
+        accountTypeLabel: formatRoleAccountLabel("MERCHANT_OWNER"),
+        expiresMinutes: OTP_TTL_MINUTES,
+        requestId: req.requestId
+      });
       return { userId: newUserId, bizId: newBizId };
     });
-    const user = await loadAuthUserById(userId);
-    const token = await signAuthToken(user.id, user.role);
-    setSessionCookie(req, res, token);
     await recordAuditLogSafe({
-      actor: user,
-      action: "USER_REGISTERED",
+      actorId: userId,
+      actorEmail: normalizedEmail,
+      actorRole: "MERCHANT_OWNER",
+      action: "USER_REGISTERED_PENDING_VERIFICATION",
       entityType: "USER",
-      entityId: user.id,
+      entityId: userId,
       outcome: "SUCCESS",
       requestId: req.requestId,
-      details: "Merchant owner account registered"
+      details: "Merchant owner account created; awaiting email OTP verification"
     });
     await recordAuditLogSafe({
-      actor: user,
+      actorId: userId,
+      actorEmail: normalizedEmail,
+      actorRole: "MERCHANT_OWNER",
       action: "BUSINESS_REGISTERED",
       entityType: "BUSINESS",
       entityId: bizId,
@@ -13502,7 +14114,244 @@ authRouter.post(
       details: `Registered ${input.businessName} (${input.businessType})`,
       metadata: { businessType: input.businessType, area: input.area }
     });
-    res.status(201).json({ token, user });
+    const payload = {
+      requiresEmailVerification: true,
+      email: normalizedEmail,
+      role: "MERCHANT_OWNER",
+      expiresInSeconds: OTP_TTL_SECONDS,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      message: `We sent a 6-digit verification code to ${normalizedEmail}. Verify your email to access your business portal.`
+    };
+    res.status(201).json(payload);
+  })
+);
+authRouter.post(
+  "/verify-email-otp",
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    rejectIfAuthenticated(req, "verify a different account");
+    const input = verifyEmailOtpSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+    const { userId } = await verifyOtpCode({
+      email: normalizedEmail,
+      code: input.code,
+      purpose: "EMAIL_VERIFY",
+      consumeOnSuccess: true,
+      requestId: req.requestId
+    });
+    const db = getDb();
+    await db.execute(
+      `UPDATE users
+       SET email_verified = TRUE,
+           email_verified_at = COALESCE(email_verified_at, NOW()),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [userId]
+    );
+    const user = await loadAuthUserById(userId);
+    if (!user) {
+      throw new ForbiddenError("Unable to activate account. Please contact N\xEDt\xF2s\xED support.");
+    }
+    if (user.role === "RIDER") {
+      await createNotificationSafe({
+        userId: user.id,
+        title: "Rider Profile Created",
+        message: "Upload a clear photograph of your motorcycle to submit for N\xEDt\xF2s\xED verification.",
+        category: "SYSTEM"
+      });
+    } else if (user.role === "CUSTOMER") {
+      await createNotificationSafe({
+        userId: user.id,
+        title: "Welcome to N\xEDt\xF2s\xED Osogbo",
+        message: "Your email is verified. You can now track pharmacy orders, availability enquiries, and neighbourhood kitchen deliveries.",
+        category: "SYSTEM"
+      });
+    }
+    const token = await signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
+    await recordAuditLogSafe({
+      actor: user,
+      action: "EMAIL_VERIFIED",
+      entityType: "USER",
+      entityId: user.id,
+      outcome: "SUCCESS",
+      requestId: req.requestId,
+      details: `Email verified via 6-digit OTP (${user.role})`
+    });
+    res.json({ token, user });
+  })
+);
+authRouter.post(
+  "/resend-verification-otp",
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = resendVerificationOtpSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
+    const db = getDb();
+    const userRow = await db.queryOne(
+      "SELECT id, full_name, role, email_verified, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [normalizedEmail]
+    );
+    if (userRow && !toBool(userRow.email_verified) && !toBool(userRow.is_suspended)) {
+      await withTransaction(async (tx) => {
+        const { code } = await issueOtpCodeRecord(tx, {
+          userId: userRow.id,
+          email: normalizedEmail,
+          purpose: "EMAIL_VERIFY",
+          ip: requestIp,
+          requestId: req.requestId
+        });
+        await sendEmailVerificationOtp({
+          to: normalizedEmail,
+          fullName: userRow.full_name,
+          code,
+          accountTypeLabel: formatRoleAccountLabel(userRow.role),
+          expiresMinutes: OTP_TTL_MINUTES,
+          requestId: req.requestId
+        });
+      });
+    }
+    res.json({
+      ok: true,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      message: "If your account is awaiting verification, a new 6-digit code has been sent."
+    });
+  })
+);
+authRouter.post(
+  "/forgot-password/request",
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = forgotPasswordRequestSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
+    const db = getDb();
+    const genericMessage = "If an account matches that email address, we sent a 6-digit verification code to reset your password.";
+    const userRow = await db.queryOne(
+      `SELECT id, full_name, role, password_hash, is_suspended, is_ussd_guest
+       FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+      [normalizedEmail]
+    );
+    if (userRow && !toBool(userRow.is_suspended) && !toBool(userRow.is_ussd_guest)) {
+      if (userRow.password_hash === "!OAUTH_GOOGLE_ONLY!" || !userRow.password_hash) {
+        try {
+          await sendGoogleOAuthResetNotice({
+            to: normalizedEmail,
+            fullName: userRow.full_name,
+            requestId: req.requestId
+          });
+        } catch (err) {
+          emitStructuredLog("warn", "oauth_reset_notice_failed", {
+            requestId: req.requestId,
+            message: err instanceof Error ? err.message : String(err)
+          });
+        }
+      } else {
+        await withTransaction(async (tx) => {
+          const { code } = await issueOtpCodeRecord(tx, {
+            userId: userRow.id,
+            email: normalizedEmail,
+            purpose: "PASSWORD_RESET",
+            ip: requestIp,
+            requestId: req.requestId
+          });
+          await sendPasswordResetOtp({
+            to: normalizedEmail,
+            fullName: userRow.full_name,
+            code,
+            accountTypeLabel: formatRoleAccountLabel(userRow.role),
+            expiresMinutes: OTP_TTL_MINUTES,
+            requestId: req.requestId
+          });
+        });
+        await recordAuditLogSafe({
+          actorId: userRow.id,
+          actorEmail: normalizedEmail,
+          actorRole: userRow.role,
+          action: "PASSWORD_RESET_OTP_SENT",
+          entityType: "USER",
+          entityId: userRow.id,
+          outcome: "SUCCESS",
+          requestId: req.requestId,
+          details: "Password reset OTP requested and dispatched"
+        });
+      }
+    }
+    res.json({
+      ok: true,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      expiresInSeconds: OTP_TTL_SECONDS,
+      message: genericMessage
+    });
+  })
+);
+authRouter.post(
+  "/forgot-password/verify",
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = forgotPasswordVerifySchema.parse(req.body);
+    await verifyOtpCode({
+      email: input.email.toLowerCase(),
+      code: input.code,
+      purpose: "PASSWORD_RESET",
+      consumeOnSuccess: false,
+      requestId: req.requestId
+    });
+    res.json({
+      valid: true,
+      message: "Code verified. Choose a strong new password."
+    });
+  })
+);
+authRouter.post(
+  "/forgot-password/reset",
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const input = forgotPasswordResetSchema.parse(req.body);
+    const normalizedEmail = input.email.toLowerCase();
+    const { userId } = await verifyOtpCode({
+      email: normalizedEmail,
+      code: input.code,
+      purpose: "PASSWORD_RESET",
+      consumeOnSuccess: true,
+      requestId: req.requestId
+    });
+    const db = getDb();
+    const userRow = await db.queryOne(
+      "SELECT id, role, is_suspended FROM users WHERE id = $1 LIMIT 1",
+      [userId]
+    );
+    if (!userRow || toBool(userRow.is_suspended)) {
+      throw new ForbiddenError("This account cannot be reset right now.");
+    }
+    await db.execute("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2", [
+      hashPassword(input.newPassword),
+      userRow.id
+    ]);
+    await invalidateBetterAuthSessionsForUser(userRow.id);
+    clearSessionCookie(req, res);
+    await createNotificationSafe({
+      userId: userRow.id,
+      title: "Password updated",
+      message: "Your N\xEDt\xF2s\xED password was reset and previous sessions were signed out.",
+      category: "SYSTEM"
+    });
+    await recordAuditLogSafe({
+      actorId: userRow.id,
+      actorEmail: normalizedEmail,
+      actorRole: userRow.role,
+      action: "PASSWORD_RESET_COMPLETED",
+      entityType: "USER",
+      entityId: userRow.id,
+      outcome: "SUCCESS",
+      requestId: req.requestId,
+      details: "Password reset verified by email OTP; all prior sessions revoked"
+    });
+    res.json({
+      ok: true,
+      message: "Your password has been updated. All previous sessions have been signed out - sign in with your new password."
+    });
   })
 );
 authRouter.post(
@@ -13512,9 +14361,10 @@ authRouter.post(
     rejectIfAuthenticated(req, "sign into a different account");
     const input = loginSchema.parse(req.body);
     const normalizedEmail = input.email.toLowerCase();
+    const requestIp = req.ip || req.socket.remoteAddress || null;
     const db = getDb();
     const row = await db.queryOne(
-      "SELECT id, password_hash, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      "SELECT id, full_name, role, password_hash, email_verified, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
       [normalizedEmail]
     );
     if (!row || !row.password_hash || !verifyPassword(input.password, row.password_hash)) {
@@ -13549,6 +14399,38 @@ authRouter.post(
         details: "Suspended account login blocked"
       });
       throw new ForbiddenError("This account has been suspended by N\xEDt\xF2s\xED Operations.");
+    }
+    if (!toBool(row.email_verified)) {
+      try {
+        await withTransaction(async (tx) => {
+          const { code } = await issueOtpCodeRecord(tx, {
+            userId: row.id,
+            email: normalizedEmail,
+            purpose: "EMAIL_VERIFY",
+            ip: requestIp,
+            requestId: req.requestId
+          });
+          await sendEmailVerificationOtp({
+            to: normalizedEmail,
+            fullName: row.full_name,
+            code,
+            accountTypeLabel: formatRoleAccountLabel(row.role),
+            expiresMinutes: OTP_TTL_MINUTES,
+            requestId: req.requestId
+          });
+        });
+      } catch {
+      }
+      throw new AppError(
+        403,
+        "EMAIL_NOT_VERIFIED",
+        "Please verify your email address with the 6-digit code sent to your inbox before signing in.",
+        {
+          email: normalizedEmail,
+          requiresEmailVerification: true,
+          resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS
+        }
+      );
     }
     const user = await loadAuthUserById(row.id);
     if (!user) throw new UnauthorizedError("Unable to load account.");
@@ -13613,7 +14495,7 @@ authRouter.post(
     if (envPasscode) {
       const passBuf = Buffer.from(input.password, "utf8");
       const envBuf = Buffer.from(envPasscode, "utf8");
-      if (passBuf.length !== envBuf.length || !crypto18.timingSafeEqual(passBuf, envBuf)) {
+      if (passBuf.length !== envBuf.length || !crypto19.timingSafeEqual(passBuf, envBuf)) {
         emitStructuredLog("warn", "admin_claim_failed", {
           requestId: req.requestId,
           route: "/api/auth/admin/claim",
@@ -13649,7 +14531,7 @@ authRouter.post(
           }
           return existingByEmail.id;
         }
-        const id = crypto18.randomUUID();
+        const id = crypto19.randomUUID();
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         await tx.execute(
           `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
@@ -13719,7 +14601,7 @@ authRouter.post(
       if (emailConflict) {
         throw new ConflictError("Use a dedicated operations email not already registered as a customer or merchant.");
       }
-      const id = crypto18.randomUUID();
+      const id = crypto19.randomUUID();
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       await tx.execute(
         `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
@@ -13861,8 +14743,8 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     const input = createSupportTicketSchema.parse(req.body);
     const db = getDb();
-    const id = crypto18.randomUUID();
-    const ref = `TKT-OSG-${crypto18.randomInt(1e3, 9999)}`;
+    const id = crypto19.randomUUID();
+    const ref = `TKT-OSG-${crypto19.randomInt(1e3, 9999)}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.execute(
       `INSERT INTO support_tickets (id, reference_code, user_id, subject, category, description, status, created_at, updated_at)
@@ -14150,7 +15032,7 @@ init_stateMachines();
 init_errorHandler();
 init_jobScheduler();
 init_analyticsService();
-import crypto19 from "node:crypto";
+import crypto20 from "node:crypto";
 async function getConfiguredExpiryMinutes() {
   const db = getDb();
   const row = await db.queryOne(
@@ -14215,8 +15097,8 @@ async function createAvailabilityEnquiry(customer, input) {
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + expiryMins * 60 * 1e3).toISOString();
-  const id = crypto19.randomUUID();
-  const referenceCode = `ENQ-OSG-${crypto19.randomInt(1e3, 9999)}`;
+  const id = crypto20.randomUUID();
+  const referenceCode = `ENQ-OSG-${crypto20.randomInt(1e3, 9999)}`;
   const { createdRow, staffIds } = await withTransaction(async (tx) => {
     const biz = await tx.queryOne(
       "SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = $1 AND type = 'PHARMACY' LIMIT 1",
@@ -14362,7 +15244,7 @@ async function respondToEnquiry(merchantUser, organisationId, enquiryId, input) 
         pharmacist_note = excluded.pharmacist_note,
         created_at = excluded.created_at`,
       [
-        crypto19.randomUUID(),
+        crypto20.randomUUID(),
         enquiryId,
         merchantUser.id,
         merchantUser.fullName,
@@ -14487,7 +15369,7 @@ init_demoConfig();
 init_client();
 init_migrations();
 init_errorHandler();
-import crypto21 from "node:crypto";
+import crypto22 from "node:crypto";
 
 // src/server/services/emergencyService.ts
 init_demoConfig();
@@ -14497,7 +15379,7 @@ init_jobScheduler();
 init_adminService();
 init_realtimeService();
 init_dispatchService();
-import crypto20 from "node:crypto";
+import crypto21 from "node:crypto";
 function mapEmergencyRow(r) {
   return {
     id: String(r.id),
@@ -14527,7 +15409,7 @@ function mapEmergencyRow(r) {
 }
 async function reportRiderEmergency(riderId, userId, input) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const incidentId = crypto20.randomUUID();
+  const incidentId = crypto21.randomUUID();
   const txData = await withTransaction(async (tx) => {
     const rider = await tx.queryOne(
       "SELECT id, full_name, phone, emergency_contact_name, emergency_contact_phone, is_demo FROM rider_profiles WHERE id = $1 LIMIT 1",
@@ -14619,7 +15501,7 @@ async function reportRiderEmergency(riderId, userId, input) {
         `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
          VALUES ($1, $2, $3, $4, $5, $6)`,
         [
-          crypto20.randomUUID(),
+          crypto21.randomUUID(),
           activeDelivery.order_id,
           activeDelivery.order_status,
           `Rider reported ${input.incidentType.toLowerCase().replace(/_/g, " ")}; N\xEDt\xF2s\xED emergency rescue dispatch initiated.`,
@@ -15131,9 +16013,9 @@ async function simulateReadyOrderDispatch(params) {
     [params.category === "PHARMACY" ? "PHARMACY" : "RESTAURANT"]
   );
   if (!business) throw new NotFoundError(`No verified ${params.category} found.`);
-  const orderId = crypto21.randomUUID();
-  const orderNumber = `ORD-OPS-${crypto21.randomInt(1e3, 9999)}`;
-  const paymentRef = `SIM-${crypto21.randomUUID().slice(0, 10).toUpperCase()}`;
+  const orderId = crypto22.randomUUID();
+  const orderNumber = `ORD-OPS-${crypto22.randomInt(1e3, 9999)}`;
+  const paymentRef = `SIM-${crypto22.randomUUID().slice(0, 10).toUpperCase()}`;
   if (params.category === "PHARMACY") {
     const product = await db.queryOne(
       `SELECT id, name, COALESCE(indicative_price_kobo, 180000) AS indicative_price_kobo
@@ -15170,7 +16052,7 @@ async function simulateReadyOrderDispatch(params) {
     await db.execute(
       `INSERT INTO order_items (id, order_id, menu_item_id, pharmacy_product_id, item_name, unit_price_kobo, quantity, line_total_kobo)
        VALUES ($1, $2, NULL, $3, $4, $5, 1, $5)`,
-      [crypto21.randomUUID(), orderId, product.id, product.name, price]
+      [crypto22.randomUUID(), orderId, product.id, product.name, price]
     );
   } else {
     const menuItem = await db.queryOne(
@@ -15205,7 +16087,7 @@ async function simulateReadyOrderDispatch(params) {
     await db.execute(
       `INSERT INTO order_items (id, order_id, menu_item_id, pharmacy_product_id, item_name, unit_price_kobo, quantity, line_total_kobo)
        VALUES ($1, $2, $3, NULL, $4, $5, 1, $5)`,
-      [crypto21.randomUUID(), orderId, menuItem.id, menuItem.name, price]
+      [crypto22.randomUUID(), orderId, menuItem.id, menuItem.name, price]
     );
   }
   const dispatchResult = await dispatchOrderWaveDetailed(orderId, { dispatchSource: "AUTO_WAVE" });
@@ -15485,7 +16367,7 @@ init_errorHandler();
 init_searchService();
 init_verificationService();
 init_adminService();
-import crypto22 from "node:crypto";
+import crypto23 from "node:crypto";
 async function getMerchantBusiness(organisationId) {
   const db = getDb();
   const row = await db.queryOne(
@@ -15556,7 +16438,7 @@ async function updateMerchantBusinessHours(organisationId, hours) {
            open_time = excluded.open_time,
            close_time = excluded.close_time,
            is_closed = excluded.is_closed`,
-        [crypto22.randomUUID(), biz.id, h.dayOfWeek, h.openTime, h.closeTime, Boolean(h.isClosed)]
+        [crypto23.randomUUID(), biz.id, h.dayOfWeek, h.openTime, h.closeTime, Boolean(h.isClosed)]
       );
     }
     await tx.execute("UPDATE businesses SET hours_verified = TRUE, updated_at = $1 WHERE id = $2", [
@@ -15578,7 +16460,7 @@ async function upsertMerchantPharmacyProduct(organisationId, input, actor, reque
     if (biz.type !== "PHARMACY") {
       throw new ForbiddenError("Only pharmacy accounts may manage pharmaceutical catalogue entries.");
     }
-    const id = crypto22.randomUUID();
+    const id = crypto23.randomUUID();
     const priceKobo = typeof input.indicativePriceNaira === "number" ? Math.round(input.indicativePriceNaira * 100) : null;
     const confirmedAt = input.availabilityConfidence === "PROVIDER_CONFIRMED" || input.availabilityConfidence === "UNAVAILABLE" ? nowIso : null;
     const stockQty = typeof input.stockQuantity === "number" ? Math.max(0, input.stockQuantity) : 10;
@@ -15675,7 +16557,7 @@ async function createMerchantMenuItem(organisationId, input, actor, requestId) {
     if (biz.type === "PHARMACY") {
       throw new ForbiddenError("Pharmacies manage items through the pharmaceutical catalogue rather than food menus.");
     }
-    const id = crypto22.randomUUID();
+    const id = crypto23.randomUUID();
     const priceKobo = Math.round(input.priceNaira * 100);
     await tx.execute(
       `INSERT INTO menu_items (
@@ -16065,7 +16947,7 @@ init_demoConfig();
 init_requestLogger();
 init_errorHandler();
 init_dispatchService();
-import crypto24 from "node:crypto";
+import crypto25 from "node:crypto";
 
 // src/server/services/deliveryLifecycleService.ts
 init_client();
@@ -16075,7 +16957,7 @@ init_realtimeService();
 init_requestLogger();
 init_routingService();
 init_stateMachines();
-import crypto23 from "node:crypto";
+import crypto24 from "node:crypto";
 var PICKUP_PROXIMITY_METERS = 350;
 async function getRiderActiveDelivery(riderId) {
   const db = getDb();
@@ -16249,7 +17131,7 @@ async function confirmOrderPickedUp(riderId, deliveryId, proofNote) {
       `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
        VALUES ($1, $2, 'OUT_FOR_DELIVERY', $3, $4, $5)`,
       [
-        crypto23.randomUUID(),
+        crypto24.randomUUID(),
         row.order_id,
         proofNote ? `Picked up by rider (${proofNote})` : "Picked up by rider and en route to customer.",
         row.rider_name,
@@ -16364,7 +17246,7 @@ async function completeDelivery(riderId, deliveryId, proofNote) {
       `INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at)
        VALUES ($1, $2, 'DELIVERED', $3, $4, $5)`,
       [
-        crypto23.randomUUID(),
+        crypto24.randomUUID(),
         row.order_id,
         proofNote || "Delivered to customer and confirmed by rider.",
         row.rider_name,
@@ -16512,7 +17394,7 @@ async function recordDiagnosticEvents(entries) {
       `INSERT INTO analytics_events (id, event_name, actor_role, metadata_json, created_at)
        VALUES ($1, $2, $3, $4::jsonb, $5)`,
       [
-        crypto24.randomUUID(),
+        crypto25.randomUUID(),
         eventNameForSource(item.source),
         item.source === "MOBILE_APP" ? "RIDER" : "SERVER",
         JSON.stringify(payload),
@@ -17070,7 +17952,7 @@ init_stateMachines();
 init_errorHandler();
 init_searchService();
 init_orderService();
-import crypto25 from "node:crypto";
+import crypto26 from "node:crypto";
 var INTENT_TTL_MS = 30 * 60 * 1e3;
 async function createPurchaseIntent(input, authUser) {
   const db = getDb();
@@ -17096,7 +17978,7 @@ async function createPurchaseIntent(input, authUser) {
     items: input.items,
     enquiry: input.enquiry
   };
-  const id = crypto25.randomUUID();
+  const id = crypto26.randomUUID();
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + INTENT_TTL_MS).toISOString();
@@ -17469,7 +18351,7 @@ import express2, { Router as Router10 } from "express";
 
 // src/server/services/ussd/africasTalkingAdapter.ts
 init_errorHandler();
-import crypto26 from "node:crypto";
+import crypto27 from "node:crypto";
 function normalizeNigerianPhone(raw) {
   const digits = raw.replace(/[^\d]/g, "");
   if (!digits || digits.length < 10 || digits.length > 15) {
@@ -17494,7 +18376,7 @@ function timingSafeMatch(expected, actual) {
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(actual, "utf8");
   if (a.length !== b.length) return false;
-  return crypto26.timingSafeEqual(a, b);
+  return crypto27.timingSafeEqual(a, b);
 }
 function verifyAfricasTalkingRequest(req, serviceCode) {
   const allowedServiceCode = process.env.USSD_SERVICE_CODE?.trim();
@@ -17564,7 +18446,7 @@ init_env();
 
 // src/server/services/ussd/ussdSessionManager.ts
 init_client();
-import crypto27 from "node:crypto";
+import crypto28 from "node:crypto";
 var USSD_SESSION_TTL_MS = 5 * 60 * 1e3;
 function parseSessionContext(rawJson) {
   const parsed = parseJsonColumn(rawJson, {});
@@ -17586,7 +18468,7 @@ async function recordUssdCallbackResponse(db, provider, providerSessionId, input
     ) VALUES ($1, $2, $3, $4, $5, $6, $7)
     ON CONFLICT (provider, provider_session_id, input_seq, raw_text) DO NOTHING`,
     [
-      crypto27.randomUUID(),
+      crypto28.randomUUID(),
       provider,
       providerSessionId,
       inputSeq,
@@ -17606,7 +18488,7 @@ async function createUssdSession(db, params) {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const expiresAtIso = new Date(now + USSD_SESSION_TTL_MS).toISOString();
-  const id = crypto27.randomUUID();
+  const id = crypto28.randomUUID();
   await db.execute(
     `INSERT INTO ussd_sessions (
       id, provider, provider_session_id, phone_number, service_code,
@@ -17711,7 +18593,7 @@ async function findOrCreateUssdCustomer(db, normalizedPhone, preferredArea = "Ok
     }
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const userId = crypto27.randomUUID();
+  const userId = crypto28.randomUUID();
   const displayName = `USSD Customer ${normalizedPhone.slice(-4)}`;
   await db.execute(
     `INSERT INTO users (
@@ -18782,6 +19664,7 @@ riderRouter.post(
     res.locals.failureStage = "rider_registration";
     rejectIfAuthenticated(req, "register a new delivery rider account");
     const input = registerRiderSchema.parse(req.body);
+    const requestIp = req.ip || req.socket.remoteAddress || null;
     const result = await registerRiderAccount({
       fullName: input.fullName,
       email: input.email,
@@ -18793,19 +19676,29 @@ riderRouter.post(
       plateNumber: input.plateNumber,
       vehicleModel: input.vehicleModel,
       emergencyContactName: input.emergencyContactName,
-      emergencyContactPhone: input.emergencyContactPhone
+      emergencyContactPhone: input.emergencyContactPhone,
+      requestIp,
+      requestId: req.requestId
     });
-    setSessionCookie(req, res, result.token);
     await recordAuditLogSafe({
-      actor: result.user,
-      action: "RIDER_REGISTERED",
+      actorId: result.user.id,
+      actorEmail: result.user.email,
+      actorRole: result.user.role,
+      action: "RIDER_REGISTERED_PENDING_VERIFICATION",
       entityType: "RIDER",
       entityId: result.rider.id,
       requestId: req.requestId,
-      details: `Registered rider ${result.rider.fullName} (${result.rider.operatingArea})`,
+      details: `Registered rider ${result.rider.fullName} (${result.rider.operatingArea}); awaiting email OTP verification`,
       metadata: { operatingArea: result.rider.operatingArea, vehicleType: result.rider.vehicleType }
     });
-    res.status(201).json(result);
+    res.status(201).json({
+      requiresEmailVerification: true,
+      email: result.user.email,
+      role: "RIDER",
+      expiresInSeconds: result.expiresInSeconds,
+      resendCooldownSeconds: result.resendCooldownSeconds,
+      message: result.message
+    });
   })
 );
 riderRouter.get(
@@ -19403,7 +20296,7 @@ function createApiApp() {
       if (cronSecret && bearerToken) {
         const expected = Buffer.from(cronSecret, "utf8");
         const provided = Buffer.from(bearerToken, "utf8");
-        hasValidCronSecret = expected.length === provided.length && crypto28.timingSafeEqual(expected, provided);
+        hasValidCronSecret = expected.length === provided.length && crypto29.timingSafeEqual(expected, provided);
       }
       if (!hasValidCronSecret) {
         if (req.authUser) {
